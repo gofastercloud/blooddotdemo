@@ -1,0 +1,192 @@
+/// Unit tests for deterministic sRGB PNG encoding and linear/sRGB pixel picking.
+namespace blooddotdemo.render
+
+fn read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+fn chunk_name_eq(bytes: [u8], offset: u64, expected: str) -> bool {
+    let eb = std.bytes.of_str(expected)
+    if eb.len() != 4 {
+        return false
+    }
+    bytes[offset] == eb[0]
+        && bytes[offset + 1] == eb[1]
+        && bytes[offset + 2] == eb[2]
+        && bytes[offset + 3] == eb[3]
+}
+
+fn png_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "png signature, ihdr, srgb perceptual intent, chunk order, and crc32 validation" {
+    let frame = SrgbFrame {
+        width: 4,
+        height: 3,
+        pixels: [
+            255, 0, 0, 255,      0, 255, 0, 255,      0, 0, 255, 255,      255, 255, 255, 128,
+            12, 34, 56, 255,     78, 90, 12, 200,     200, 100, 50, 255,   0, 0, 0, 0,
+            64, 128, 192, 255,   192, 128, 64, 255,   10, 20, 30, 40,      250, 240, 230, 255,
+        ],
+    }
+
+    let png = encode_png(frame)
+    let raw = png.view_of()
+    assert(raw.len() > 8)
+
+    // Verify 8-byte PNG signature.
+    let expected_sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8 {
+        assert(raw[i] == expected_sig[i])
+    }
+
+    // Walk chunks in order and validate every CRC-32 checksum.
+    let pos: u64 = 8
+    let chunk_names: Vec<str> = Vec.new<str>()
+    let idat_payload = Vec.new<u8>()
+
+    while pos < raw.len() {
+        assert(pos + 12 <= raw.len())
+        let len = read_u32_be(raw, pos).to_u64()
+        let type_start = pos + 4
+        let data_start = pos + 8
+        let crc_start = data_start + len
+        assert(crc_start + 4 <= raw.len())
+
+        let expected_crc = read_u32_be(raw, crc_start)
+        let computed_crc = std.hash.crc32(raw[type_start..crc_start])
+        assert(computed_crc == expected_crc)
+
+        if chunk_name_eq(raw, type_start, "IHDR") {
+            chunk_names.push("IHDR")
+            assert(len == 13)
+            assert(read_u32_be(raw, data_start) == 4)
+            assert(read_u32_be(raw, data_start + 4) == 3)
+            assert(raw[data_start + 8] == 8)   // bit depth 8
+            assert(raw[data_start + 9] == 6)   // colour type 6 (RGBA)
+            assert(raw[data_start + 10] == 0)  // compression 0
+            assert(raw[data_start + 11] == 0)  // filter 0
+            assert(raw[data_start + 12] == 0)  // interlace 0
+        } else if chunk_name_eq(raw, type_start, "sRGB") {
+            chunk_names.push("sRGB")
+            assert(len == 1)
+            assert(raw[data_start] == 0)       // perceptual intent
+        } else if chunk_name_eq(raw, type_start, "IDAT") {
+            chunk_names.push("IDAT")
+            for b in raw[data_start..crc_start] {
+                idat_payload.push(b)
+            }
+        } else if chunk_name_eq(raw, type_start, "IEND") {
+            chunk_names.push("IEND")
+            assert(len == 0)
+            assert(expected_crc == 0xAE426082)
+        } else {
+            // No ancillary chunks such as tIME are permitted.
+            assert(false)
+        }
+
+        pos = crc_start + 4
+    }
+
+    assert(pos == raw.len())
+    assert(chunk_names.len() == 4)
+    assert(chunk_names[0] == "IHDR")
+    assert(chunk_names[1] == "sRGB")
+    assert(chunk_names[2] == "IDAT")
+    assert(chunk_names[3] == "IEND")
+
+    // Verify IDAT zlib stream decompresses cleanly and unfilters back to the exact input pixels.
+    let inflated = std.compress.deflate.inflate_zlib(
+        idat_payload.view_of(),
+        std.compress.deflate.Options.default(),
+    ) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    let row_bytes: u64 = 4 * 4
+    let stride = 1 + row_bytes
+    assert(inflated.len() == 3 * stride)
+
+    let recon = Vec.filled<u8>(3 * row_bytes, 0)
+    for y in 0..3 {
+        let ftype = inflated[y * stride]
+        assert(ftype < 5)
+        for i in 0..row_bytes {
+            let fbyte = inflated[y * stride + 1 + i]
+            let left: u8 = if i >= 4 { recon[y * row_bytes + i - 4] } else { 0 }
+            let up: u8 = if y > 0 { recon[(y - 1) * row_bytes + i] } else { 0 }
+            let up_left: u8 = if y > 0 && i >= 4 { recon[(y - 1) * row_bytes + i - 4] } else { 0 }
+            let pred: u8 = match ftype {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => avg_pred(left, up),
+                _ => paeth_predictor(left, up, up_left),
+            }
+            let val = ((fbyte.to_u16() + pred.to_u16()) & 0xFF).to_u8()
+            recon[y * row_bytes + i] = val
+            assert(val == frame.pixels[y * row_bytes + i])
+        }
+    }
+}
+
+test "pick returns consistent linear and srgb samples and fails cleanly out of bounds" {
+    let c = canvas_new(4, 3)
+    let hdr_pixel = rgba_new(2.0, 0.5, 0.1, 1.0)
+    canvas_set_linear(mut c, 2, 1, hdr_pixel)
+
+    let sample = pick(c, .Agx, .BlueNoise, 2, 1) catch {
+        PngError.OutOfBounds => {
+            assert(false)
+            PixelSample {
+                linear: rgba_transparent(),
+                srgb: Srgb8 { r: 0, g: 0, b: 0, a: 0 },
+            }
+        }
+    }
+    assert(png_approx_eq(sample.linear.r, 2.0, 1e-6))
+    assert(png_approx_eq(sample.linear.g, 0.5, 1e-6))
+    assert(png_approx_eq(sample.linear.b, 0.1, 1e-6))
+    assert(png_approx_eq(sample.linear.a, 1.0, 1e-6))
+
+    let graded = grade_canvas(c, .Agx, .BlueNoise)
+    let frame_px = srgb_frame_get(graded, 2, 1)
+    assert(sample.srgb == frame_px)
+
+    // Out-of-bounds coordinates must fail cleanly with PngError.OutOfBounds.
+    let oob_x = try pick(c, .Agx, .None, 4, 0)
+    assert(oob_x.is_err())
+    let oob_y = try pick(c, .Agx, .None, 0, 3)
+    assert(oob_y.is_err())
+
+    let empty = canvas_new(0, 0)
+    let oob_empty = try pick(empty, .LinearClamp, .None, 0, 0)
+    assert(oob_empty.is_err())
+}
+
+test "end-to-end studio surface grades to byte-identical png across runs" {
+    let cfg = surface_config_default(.Blood, .SculptedVignette)
+    let surface_a = build_studio_surface(32, 24, cfg)
+    let surface_b = build_studio_surface(32, 24, cfg)
+
+    let png_a = encode_canvas_png(surface_a, .Agx, .BlueNoise)
+    let png_b = encode_canvas_png(surface_b, .Agx, .BlueNoise)
+
+    assert(png_a.len() > 70)
+    assert(png_a.len() == png_b.len())
+    for i in 0..png_a.len() {
+        assert(png_a[i] == png_b[i])
+    }
+
+    // Invalid / empty frames return empty byte vectors cleanly.
+    let empty_frame = SrgbFrame { width: 0, height: 0, pixels: Vec.new<u8>() }
+    assert(encode_png(empty_frame).is_empty())
+    let short_frame = SrgbFrame { width: 2, height: 2, pixels: [1, 2, 3, 4] }
+    assert(encode_png(short_frame).is_empty())
+}
