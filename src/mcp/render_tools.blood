@@ -263,15 +263,11 @@ pub fn handle_render_demo_with_services(
         let t_ns = blooddotdemo.encode.frame_timestamp_ns(f_idx, codec_plan.spec.fps) catch {
             _ => { remove_staging_files(staged_paths); return .Err(invalid_params("frame timestamp overflow")) }
         }
-        let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, f_idx, t_ns) {
-            .Ok(c) => c,
+        let frame = match blooddotdemo.encode.render_storyboard_raw_frame(sb, tl, f_idx, t_ns, args.tone_map) {
+            .Ok(f) => f,
             .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
         }
-        let graded = blooddotdemo.render.grade_canvas(canvas, args.tone_map, .BlueNoise)
-        frames.push(blooddotdemo.encode.RawFrame {
-            frame_index: f_idx, timestamp_ns: t_ns, width: codec_plan.spec.width, height: codec_plan.spec.height,
-            pixel_format: .Rgba8, bytes: graded.pixels,
-        })
+        frames.push(frame)
         let done = f_idx + 1
         let elapsed_ns = std.sys.Clock.now() - wall_start_ns
         let eta_ms = if done > 0 && tot > done && elapsed_ns > 0 { ((elapsed_ns / done) * (tot - done)) / 1_000_000 } else { 0 }

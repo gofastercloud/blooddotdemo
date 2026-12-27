@@ -84,6 +84,30 @@ pub fn evaluate_plan_frame(
     })
 }
 
+/// Renders a single storyboard frame at `(frame_index, t_ns)` and tone-maps it
+/// into an `Rgba8` `RawFrame`.
+pub fn render_storyboard_raw_frame(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    frame_index: u64,
+    t_ns: u64,
+    tone_map: blooddotdemo.render.ToneMapMode,
+) -> std.Result<RawFrame, str> {
+    let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    let graded = blooddotdemo.render.grade_canvas(canvas, tone_map, .BlueNoise)
+    .Ok(RawFrame {
+        frame_index: frame_index,
+        timestamp_ns: t_ns,
+        width: graded.width.to_u32(),
+        height: graded.height.to_u32(),
+        pixel_format: .Rgba8,
+        bytes: graded.pixels,
+    })
+}
+
 /// Complete, self-contained render and encode plan consumed by `render_poster_png`
 /// and `render_bundle`.
 pub struct RenderPlan {

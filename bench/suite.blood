@@ -15,7 +15,6 @@ priv const BENCH_SCHEMA: str = "blood.demo.bench/v1"
 priv const BLOOD_VERSION: str = "0.0.23"
 priv const DEFAULT_STORYBOARD_PATH: str = "examples/hero-launch.json"
 priv const FRAME_SEED: u64 = 1
-priv const AUDIO_SEED: u64 = 0x424c_4f4f_445f_4445
 priv const NS_PER_MS_F64: f64 = 1_000_000.0
 priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
 priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
@@ -34,15 +33,16 @@ priv struct BenchFailure {
 
 @derive(Eq)
 priv struct SuiteConfig {
-    pub storyboard_path: str,
-    pub json: bool,
-    pub warmup_iters: u64,
-    pub raster_iters: u64,
-    pub verify_iters: u64,
-    pub audio_iters: u64,
-    pub e2e_iters: u64,
-    pub raster_sample_frames: u64,
-    pub out_dir: Option<str>,
+    pub storyboard_path: str = DEFAULT_STORYBOARD_PATH,
+    pub json: bool = false,
+    pub warmup_iters: u64 = DEFAULT_WARMUP_ITERS,
+    pub raster_iters: u64 = DEFAULT_RASTER_ITERS,
+    pub verify_iters: u64 = DEFAULT_VERIFY_ITERS,
+    pub audio_iters: u64 = DEFAULT_AUDIO_ITERS,
+    pub e2e_iters: u64 = DEFAULT_E2E_ITERS,
+    pub raster_sample_frames: u64 = DEFAULT_RASTER_SAMPLE_FRAMES,
+    pub out_dir: Option<str> = .None,
+    pub force: bool = false,
 }
 
 @derive(Copy, Eq, std.Json)
@@ -156,47 +156,28 @@ priv layer NullBenchMuxProcess: blooddotdemo.encode.MuxProcess needs { std.sys.F
     }
 }
 
-priv fn default_config() -> SuiteConfig {
-    SuiteConfig {
-        storyboard_path: DEFAULT_STORYBOARD_PATH,
-        json: false,
-        warmup_iters: DEFAULT_WARMUP_ITERS,
-        raster_iters: DEFAULT_RASTER_ITERS,
-        verify_iters: DEFAULT_VERIFY_ITERS,
-        audio_iters: DEFAULT_AUDIO_ITERS,
-        e2e_iters: DEFAULT_E2E_ITERS,
-        raster_sample_frames: DEFAULT_RASTER_SAMPLE_FRAMES,
-        out_dir: .None,
-    }
-}
-
 priv fn format_usage() -> str {
-    "blood-demo bench — deterministic native Blood throughput benchmark suite\n\nUsage:\n  blood run --release blooddotdemo.bench.main -- [--json] [--storyboard <path>] [--out-dir <dir>] [--warmup <n>] [--iters <n>]\n"
+    "blood-demo bench — deterministic native Blood throughput benchmark suite\n\nUsage:\n  blood run --release blooddotdemo.bench.main -- [--json] [--storyboard <path>] [--out-dir <dir>] [--force] [--warmup <n>] [--iters <n>]\n"
 }
 
 priv fn parse_u64_flag(args: Vec<str>, idx: u64, flag: str) -> u64 fails { BenchFailure } {
-    if idx + 1 >= args.len() {
-        fail BenchFailure { message: "missing value for ${flag}" }
-    }
+    if idx + 1 >= args.len() { fail BenchFailure { message: "missing value for ${flag}" } }
     let val = std.num.parse_u64(args[idx + 1]) catch {
         _ => fail BenchFailure { message: "invalid integer for ${flag}: \"${args[idx + 1]}\"" },
     }
-    if val == 0 {
-        fail BenchFailure { message: "${flag} must be >= 1" }
-    }
+    if val == 0 { fail BenchFailure { message: "${flag} must be >= 1" } }
     val
 }
 
 priv fn parse_args(args: Vec<str>) -> Option<SuiteConfig> fails { BenchFailure } {
-    let cfg = default_config()
+    let cfg = SuiteConfig {}
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
-        if arg == "--help" || arg == "-h" {
-            return .None
-        } else if arg == "--json" {
-            cfg.json = true
-        } else if arg == "--storyboard" {
+        if arg == "--help" || arg == "-h" { return .None }
+        else if arg == "--json" { cfg.json = true }
+        else if arg == "--force" { cfg.force = true }
+        else if arg == "--storyboard" {
             if i + 1 >= args.len() { fail BenchFailure { message: "missing value for --storyboard" } }
             cfg.storyboard_path = args[i + 1].clone()
             i += 1
@@ -206,10 +187,9 @@ priv fn parse_args(args: Vec<str>) -> Option<SuiteConfig> fails { BenchFailure }
             i += 1
         } else if arg == "--warmup" {
             if i + 1 >= args.len() { fail BenchFailure { message: "missing value for --warmup" } }
-            let w = std.num.parse_u64(args[i + 1]) catch {
+            cfg.warmup_iters = std.num.parse_u64(args[i + 1]) catch {
                 _ => fail BenchFailure { message: "invalid integer for --warmup" },
             }
-            cfg.warmup_iters = w
             i += 1
         } else if arg == "--iters" {
             let n = parse_u64_flag(args, i, "--iters")?
@@ -291,13 +271,12 @@ priv fn bench_rasterisation(
                     .Ok(v) => v,
                     .Err(_) => return .Err("invalid frame timestamp"),
                 }
-                let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, target_idx, t_ns) {
-                    .Ok(c) => c,
+                let raw = match blooddotdemo.encode.render_storyboard_raw_frame(sb, tl, target_idx, t_ns, .Agx) {
+                    .Ok(f) => f,
                     .Err(msg) => return .Err(msg),
                 }
-                let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
-                let px_len = graded.pixels.len()
-                let sample_byte = if px_len > 0 { graded.pixels[0].to_u64() } else { 0 }
+                let px_len = raw.bytes.len()
+                let sample_byte = if px_len > 0 { raw.bytes[0].to_u64() } else { 0 }
                 .Ok(px_len ^ sample_byte ^ target_idx)
             },
             mut sink,
@@ -365,7 +344,7 @@ priv fn bench_audio_dsp_master(
     let total_runs = warmup_iters + iters
     for run in 0..total_runs {
         let timer = std.time.Timer.start()
-        let mastered = blooddotdemo.synthesise_demo_audio(sb, tl, AUDIO_SEED) catch {
+        let mastered = blooddotdemo.synthesise_demo_audio(sb, tl, blooddotdemo.DEMO_AUDIO_SEED) catch {
             e => fail BenchFailure { message: e.message },
         }
         let elapsed = timer.elapsed_ns()
@@ -374,10 +353,13 @@ priv fn bench_audio_dsp_master(
         if run >= warmup_iters { samples_ns.push(elapsed) }
     }
     let timing = compute_timing_stats(samples_ns, warmup_iters)?
+    let audio_metrics = blooddotdemo.measure_audio_metrics(last_buf) catch {
+        _ => fail BenchFailure { message: "failed to measure mastered audio metrics" },
+    }
     let metric = AudioMetric {
         duration_ms: round_3(total_ns.to_f64() / NS_PER_MS_F64),
         sample_rate_hz: 48_000, audio_frames: last_audio_frames,
-        integrated_lufs: sb.audio.lufs_target, timing: timing,
+        integrated_lufs: round_3(audio_metrics.integrated_lufs), timing: timing,
     }
     (metric, last_buf)
 }
@@ -394,7 +376,7 @@ priv fn resolve_codec_for_bench(
                 plan.spec.width = width
                 plan.spec.height = height
                 plan.spec.fps = fps
-                return (plan, "ffmpeg", true)
+                return (plan, "${plan.primary.program} (${plan.primary.codec})", true)
             },
             .Err(_) => (),
         }
@@ -412,6 +394,46 @@ priv fn resolve_codec_for_bench(
     (plan, "null-mux-fallback", false)
 }
 
+priv fn cleanup_bundle_paths(move paths: blooddotdemo.encode.OutputPaths) needs { std.sys.Fs } {
+    let targets: Vec<str> = [paths.video]
+    if paths.webm is .Some(w) { targets.push(w) }
+    if paths.poster is .Some(p) { targets.push(p) }
+    if paths.vtt is .Some(v) { targets.push(v) }
+    if paths.srt is .Some(s) { targets.push(s) }
+    for i in 0..targets.len() {
+        let exists = std.sys.Fs.exists(targets[i]) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let _removed: bool = match try std.sys.Fs.remove(targets[i]) { .Ok(()) => true, .Err(_) => false }
+        }
+    }
+}
+
+priv fn check_no_existing_bundle(
+    out_dir: str,
+    bundle_name: str,
+    ext: str,
+    has_vtt: bool,
+    has_srt: bool,
+) needs { std.sys.Fs } fails { BenchFailure } {
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = [
+        std.path.join_in(flavor, out_dir, "${bundle_name}${ext}"),
+        std.path.join_in(flavor, out_dir, "${bundle_name}.png"),
+    ]
+    if has_vtt { candidates.push(std.path.join_in(flavor, out_dir, "${bundle_name}.vtt")) }
+    if has_srt { candidates.push(std.path.join_in(flavor, out_dir, "${bundle_name}.srt")) }
+    for i in 0..candidates.len() {
+        let exists = std.sys.Fs.exists(candidates[i]) catch {
+            e => fail BenchFailure { message: "failed to inspect \"${candidates[i]}\": ${e.kind.message()}" },
+        }
+        if exists {
+            fail BenchFailure {
+                message: "refusing to overwrite existing benchmark output without --force: \"${candidates[i]}\"",
+            }
+        }
+    }
+}
+
 priv fn bench_end_to_end_with_service(
     sb: blooddotdemo.schema.Storyboard,
     tl: blooddotdemo.timeline.Timeline,
@@ -420,9 +442,15 @@ priv fn bench_end_to_end_with_service(
     codec_plan: blooddotdemo.encode.CodecPlan,
     backend_label: str,
     out_dir: str,
+    force: bool,
     warmup_iters: u64,
     iters: u64,
 ) -> EndToEndMetric needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { BenchFailure } {
+    let export_vtt = sb.captions.enabled && sb.captions.export_vtt
+    let export_srt = sb.captions.enabled && sb.captions.export_srt
+    if !force {
+        check_no_existing_bundle(out_dir, "bench-hero-launch", codec_plan.spec.container_ext, export_vtt, export_srt)?
+    }
     let captions = blooddotdemo.encode.extract_caption_cues(sb, tl)
     let plan = blooddotdemo.encode.RenderPlan {
         codec: codec_plan.clone(),
@@ -432,38 +460,31 @@ priv fn bench_end_to_end_with_service(
         },
         total_frames: total_frames, worker_count: 4, max_in_flight: 8, audio: audio,
         peak_lufs: sb.audio.lufs_target, captions: captions,
-        export_vtt: sb.captions.enabled && sb.captions.export_vtt,
-        export_srt: sb.captions.enabled && sb.captions.export_srt,
-    }
-    let req = blooddotdemo.encode.BundleRequest {
-        plan: plan, output_dir: out_dir.clone(), bundle_name: "bench-hero-launch",
-        poster_time_ns: .None, overwrite: true, emit_poster: true,
-        stage_tag: "stage", recovery_tag: "clot-recovery",
+        export_vtt: export_vtt, export_srt: export_srt,
     }
     let samples_ns: Vec<u64> = []
     let last_bytes: u64 = 0
     let total_runs = warmup_iters + iters
     for run in 0..total_runs {
+        let is_final = run + 1 == total_runs
+        let b_name = if is_final { "bench-hero-launch" } else { "bench-hero-launch-iter-${run}" }
+        let req = blooddotdemo.encode.BundleRequest {
+            plan: plan.clone(), output_dir: out_dir.clone(), bundle_name: b_name,
+            poster_time_ns: .None, overwrite: is_final && force, emit_poster: true,
+            stage_tag: "stage", recovery_tag: "clot-recovery",
+        }
         let timer = std.time.Timer.start()
         let tel = blooddotdemo.encode.render_bundle_with_service_and_fn(
             req,
             |frame_index, t_ns| {
-                let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns) {
-                    .Ok(c) => c,
-                    .Err(msg) => return .Err(msg),
-                }
-                let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
-                .Ok(blooddotdemo.encode.RawFrame {
-                    frame_index: frame_index, timestamp_ns: t_ns,
-                    width: graded.width.to_u32(), height: graded.height.to_u32(),
-                    pixel_format: .Rgba8, bytes: graded.pixels,
-                })
+                blooddotdemo.encode.render_storyboard_raw_frame(sb, tl, frame_index, t_ns, .Agx)
             },
         ) catch {
-            e => fail BenchFailure { message: blooddotdemo.encode.format_pipeline_error(e, "--overwrite") },
+            e => fail BenchFailure { message: blooddotdemo.encode.format_pipeline_error(e, "--force") },
         }
         let elapsed = timer.elapsed_ns()
         last_bytes = tel.output_bytes
+        if !is_final { cleanup_bundle_paths(move tel.paths) }
         if run >= warmup_iters { samples_ns.push(elapsed) }
     }
     let timing = compute_timing_stats(samples_ns, warmup_iters)?
@@ -490,16 +511,16 @@ priv fn format_table(r: SuiteReport) -> str {
     out.push("Frame rasterisation throughput          | ${format_f64_3(r.rasterisation.median_fps)} FPS | ${format_f64_3(r.rasterisation.p95_fps)} FPS | ${format_f64_3(r.rasterisation.median_ms_per_frame)} ms/frame (p95 ${format_f64_3(r.rasterisation.p95_ms_per_frame)} ms/f, ${r.rasterisation.frames_per_iter}f x ${r.rasterisation.timing.iterations})\n")
     out.push("Zero-render src/verify latency          | ${format_f64_3(r.verify.timing.median_ms)} ms   | ${format_f64_3(r.verify.timing.p95_ms)} ms   | ${r.verify.status} (${r.verify.total_frames} frames, ${r.verify.timing.iterations} iters)\n")
     out.push("Procedural audio DSP + BS.1770-4 master | ${format_f64_3(r.audio.timing.median_ms)} ms   | ${format_f64_3(r.audio.timing.p95_ms)} ms   | ${format_f64_3(r.audio.integrated_lufs)} LUFS (${r.audio.sample_rate_hz} Hz, ${r.audio.timing.iterations} iters)\n")
-    out.push("End-to-end 1080p60 render               | ${format_f64_3(r.end_to_end.median_s)} s     | ${format_f64_3(r.end_to_end.p95_s)} s     | ${format_f64_3(r.end_to_end.median_realtime_x)}x realtime (p95 ${format_f64_3(r.end_to_end.p95_realtime_x)}x, ${r.end_to_end.encoder_backend})\n")
+    out.push("End-to-end 1080p60 render               | ${format_f64_3(r.end_to_end.median_s)} s     | ${format_f64_3(r.end_to_end.p95_s)} s     | ${format_f64_3(r.end_to_end.median_realtime_x)}x realtime (p95 ${format_f64_3(r.end_to_end.p95_realtime_x)}x, ${r.end_to_end.encoder_backend}, ${r.end_to_end.output_bytes} B bundle)\n")
     out
 }
 
-priv fn resolve_bench_out_dir(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { BenchFailure } {
+priv fn resolve_bench_out_dir(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BenchFailure } {
     let raw = match explicit {
         .Some(d) => d,
         .None => {
             let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-            std.path.join_in(std.path.host_flavor(), tmp, "blood-demo-bench")
+            std.path.join_in(std.path.host_flavor(), tmp, "blood-demo-bench-${std.sys.Clock.now()}")
         },
     }
     std.sys.Fs.make_dir_all(raw) catch {
@@ -517,36 +538,24 @@ priv fn run_suite(
     out_dir: str,
 ) -> SuiteReport needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BenchFailure } {
     let (tl, total_frames) = blooddotdemo.verify.build_storyboard_timeline(sb)
-    let raster = bench_rasterisation(
-        sb, tl, total_frames, cfg.raster_sample_frames, cfg.warmup_iters, cfg.raster_iters,
-    )?
+    let raster = bench_rasterisation(sb, tl, total_frames, cfg.raster_sample_frames, cfg.warmup_iters, cfg.raster_iters)?
     let verify = bench_verify(sb, cfg.warmup_iters, cfg.verify_iters)?
     let (audio_metric, audio_buf) = bench_audio_dsp_master(sb, tl, cfg.warmup_iters, cfg.audio_iters)?
-    let (codec_plan, backend_label, use_system_mux) = resolve_codec_for_bench(
-        caps, sb.canvas.width, sb.canvas.height, sb.canvas.fps,
-    )?
+    let (codec_plan, backend_label, use_system_mux) = resolve_codec_for_bench(caps, sb.canvas.width, sb.canvas.height, sb.canvas.fps)?
     let e2e = if use_system_mux {
         provide { blooddotdemo.encode.SystemMuxProcess } {
-            bench_end_to_end_with_service(
-                sb, tl, total_frames, move audio_buf, codec_plan, backend_label,
-                out_dir, cfg.warmup_iters, cfg.e2e_iters,
-            )?
+            bench_end_to_end_with_service(sb, tl, total_frames, move audio_buf, codec_plan, backend_label, out_dir, cfg.force, cfg.warmup_iters, cfg.e2e_iters)?
         }
     } else {
         provide { NullBenchMuxProcess } {
-            bench_end_to_end_with_service(
-                sb, tl, total_frames, move audio_buf, codec_plan, backend_label,
-                out_dir, cfg.warmup_iters, cfg.e2e_iters,
-            )?
+            bench_end_to_end_with_service(sb, tl, total_frames, move audio_buf, codec_plan, backend_label, out_dir, cfg.force, cfg.warmup_iters, cfg.e2e_iters)?
         }
     }
     SuiteReport {
-        schema: BENCH_SCHEMA, blood_version: BLOOD_VERSION,
-        engine_version: blooddotdemo.cli.version_string(),
+        schema: BENCH_SCHEMA, blood_version: BLOOD_VERSION, engine_version: blooddotdemo.cli.version_string(),
         storyboard_path: cfg.storyboard_path.clone(),
-        canvas_width: sb.canvas.width, canvas_height: sb.canvas.height,
-        canvas_fps: sb.canvas.fps, total_frames: total_frames,
-        frame_seed: FRAME_SEED, audio_seed: AUDIO_SEED,
+        canvas_width: sb.canvas.width, canvas_height: sb.canvas.height, canvas_fps: sb.canvas.fps,
+        total_frames: total_frames, frame_seed: FRAME_SEED, audio_seed: blooddotdemo.DEMO_AUDIO_SEED,
         rasterisation: raster, verify: verify, audio: audio_metric, end_to_end: e2e,
     }
 }
@@ -554,39 +563,24 @@ priv fn run_suite(
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks } {
         let cfg_opt = parse_args(std.os.args()) catch {
-            e => {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
-                return 2
-            },
+            e => { std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?; return 2 },
         }
         let .Some(cfg) = cfg_opt else {
             std.sys.Stdio.write_out(std.bytes.of_str(format_usage()))?
             return 0
         }
         let raw = std.sys.Fs.read_text(cfg.storyboard_path) catch {
-            _ => {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to read storyboard: ${cfg.storyboard_path}\n"))?
-                return 1
-            },
+            _ => { std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to read storyboard: ${cfg.storyboard_path}\n"))?; return 1 },
         }
         let sb = blooddotdemo.schema.load_storyboard(raw) catch {
-            _ => {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to parse storyboard: ${cfg.storyboard_path}\n"))?
-                return 1
-            },
+            _ => { std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to parse storyboard: ${cfg.storyboard_path}\n"))?; return 1 },
         }
         let out_dir = resolve_bench_out_dir(cfg.out_dir) catch {
-            e => {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
-                return 1
-            },
+            e => { std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?; return 1 },
         }
         let caps = blooddotdemo.encode.probe_encoders()
         let report = run_suite(cfg, sb, caps, out_dir) catch {
-            e => {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
-                return 1
-            },
+            e => { std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?; return 1 },
         }
         if cfg.json {
             let pretty = std.json.format_pretty(std.json.encode(report)) catch {

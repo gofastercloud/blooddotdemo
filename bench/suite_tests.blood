@@ -51,14 +51,16 @@ test "parse_args handles defaults, flags, help, and rejects invalid inputs" {
     assert(def is .Some(_))
     let .Some(c0) = def else { fail BenchFailure { message: "expected Some" } }
     assert(!c0.json)
+    assert(!c0.force)
     assert(c0.storyboard_path == "examples/hero-launch.json")
     assert(c0.warmup_iters == 1)
 
     let custom = parse_args([
-        "--json", "--storyboard", "custom.json", "--out-dir", "/tmp/b", "--warmup", "2", "--iters", "4",
+        "--json", "--storyboard", "custom.json", "--out-dir", "/tmp/b", "--force", "--warmup", "2", "--iters", "4",
     ]) catch { e => fail e }
     let .Some(c1) = custom else { fail BenchFailure { message: "expected Some" } }
     assert(c1.json)
+    assert(c1.force)
     assert(c1.storyboard_path == "custom.json")
     assert(c1.out_dir == .Some("/tmp/b"))
     assert(c1.warmup_iters == 2)
@@ -128,20 +130,24 @@ test "micro-workload produces deterministic schema, JSON round-trip, table outpu
                 e2e_iters: 1,
                 raster_sample_frames: 2,
                 out_dir: .Some(out_dir.clone()),
+                force: false,
             }
             let sb = micro_storyboard()
+            // Set a distinct configured target (-23.0) to verify integrated_lufs
+            // reports the measured mastered StereoBuffer rather than echoing config.
+            sb.audio.lufs_target = -23.0
             let no_ffmpeg = blooddotdemo.encode.EncoderCapabilities {
                 ffmpeg_available: false, h264_videotoolbox: false, hevc_videotoolbox: false,
                 prores_videotoolbox: false, libx264: false, libvpx_vp9: false, libaom_av1: false,
             }
-            let report = run_suite(cfg, sb, no_ffmpeg, out_dir)?
+            let report = run_suite(cfg, sb, no_ffmpeg, out_dir.clone())?
             assert(report.schema == "blood.demo.bench/v1")
             assert(report.blood_version == "0.0.23")
             assert(report.canvas_width == 320)
             assert(report.canvas_height == 180)
             assert(report.total_frames == 2)
             assert(report.frame_seed == 1)
-            assert(report.audio_seed == AUDIO_SEED)
+            assert(report.audio_seed == blooddotdemo.DEMO_AUDIO_SEED)
 
             // Sanity bounds for all 4 core metrics.
             assert(report.rasterisation.frames_per_iter == 2)
@@ -153,11 +159,29 @@ test "micro-workload produces deterministic schema, JSON round-trip, table outpu
             assert(report.verify.timing.median_ms > 0.0)
             assert(report.audio.sample_rate_hz == 48_000)
             assert(report.audio.audio_frames > 0)
+            assert(report.audio.integrated_lufs > -20.0 && report.audio.integrated_lufs <= -13.0)
             assert(report.audio.timing.median_ms > 0.0)
             assert(report.end_to_end.total_frames == 2)
             assert(report.end_to_end.encoder_backend == "null-mux-fallback")
             assert(report.end_to_end.output_bytes > 0)
             assert(report.end_to_end.median_realtime_x > 0.0)
+
+            // Non-overwrite invariant: running again without --force fails closed and preserves output.
+            let target_mp4 = std.path.join_in(std.path.host_flavor(), out_dir, "bench-hero-launch.mp4")
+            let sentinel = std.bytes.of_str("USER_EXISTING_BENCH_MP4")
+            std.sys.Fs.write(target_mp4, sentinel) catch { _ => fail BenchFailure { message: "fs write failed" } }
+            let blocked = try run_suite(cfg, sb, no_ffmpeg, out_dir.clone())
+            assert(blocked is .Err(_))
+            let preserved = std.sys.Fs.read_text(target_mp4) catch { _ => fail BenchFailure { message: "fs read failed" } }
+            assert(preserved == "USER_EXISTING_BENCH_MP4")
+
+            // With force: true, overwriting is explicitly permitted.
+            let force_cfg = cfg.clone()
+            force_cfg.force = true
+            let forced = run_suite(force_cfg, sb, no_ffmpeg, out_dir)?
+            assert(forced.end_to_end.output_bytes > 0)
+            let overwritten = std.sys.Fs.read_text(target_mp4) catch { _ => fail BenchFailure { message: "fs read failed" } }
+            assert(overwritten.contains("BENCH_NULL_MUX"))
 
             // JSON schema round-trip.
             let encoded = std.json.encode(report)
