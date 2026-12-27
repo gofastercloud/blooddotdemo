@@ -1,0 +1,216 @@
+/// Deterministic unit and handler tests for `verify_frames`, `inspect_frame`,
+/// and `render_stills` (`src/mcp/inspect_tools.blood`).
+namespace blooddotdemo.mcp
+
+priv fn make_inspect_ctx(name: str, arguments_json: str, output_root: Option<OutputRoot>) -> ToolCallContext {
+    ToolCallContext {
+        name: name.clone(),
+        arguments_json: arguments_json.clone(),
+        output_root: output_root.clone(),
+        capture_allowlist: CaptureAllowlist.empty(),
+        progress_token: .None,
+    }
+}
+
+priv fn clean_storyboard_json() -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Clean Test\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"intro\",\"kind\":{\"type\":\"card\",\"title\":\"Hello\",\"subtitle\":\"World\"},\"duration_beats\":4.0},{\"id\":\"term\",\"kind\":{\"type\":\"terminal\",\"command\":\"echo ok\",\"lines\":[\"ok\"]},\"duration_beats\":4.0}]}"
+}
+
+priv fn defect_storyboard_json() -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Defect Test\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"bad\",\"kind\":{\"type\":\"card\",\"title\":\"Oops\"},\"duration_beats\":2.0,\"transition\":{\"kind\":\"whip\",\"duration_beats\":4.0},\"highlights\":[{\"kind\":\"callout\",\"x\":0.9,\"y\":0.9,\"width\":0.3,\"height\":0.3,\"at_beat\":0.0,\"duration_beats\":2.0}]}]}"
+}
+
+priv fn assert_png_magic(bytes: Vec<u8>) {
+    assert(bytes.len() > 8)
+    assert(bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71)
+    assert(bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10)
+}
+
+test "inspect tool specs and register_inspect_tools wire pure handlers on McpServer" {
+    let srv = McpServer.new(
+        ServerInfo { name: "inspect-test", version: ENGINE_VERSION, instructions: "" },
+        .None,
+        CaptureAllowlist.empty(),
+    )
+    register_inspect_tools(mut srv)
+
+    let specs = [verify_frames_spec(), inspect_frame_spec(), render_stills_spec()]
+    for i in 0..specs.len() {
+        let doc = std.json.Value.parse(specs[i].input_schema_json)?
+        assert(doc.get("type")?.as_str() == .Some("object"))
+        assert(doc.get("additionalProperties")?.as_bool() == .Some(false))
+    }
+
+    let sb_json = std.json.encode(clean_storyboard_json())
+    let req_verify = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_frames\",\"arguments\":{\"storyboard_json\":${sb_json}}}}"
+    let resp_verify = std.json.Value.parse(srv.handle_line(req_verify) ?? "")?
+    let sc_verify = resp_verify.get("result")?.get("structuredContent")?
+    assert(sc_verify.get("status")?.as_str() == .Some("CLEAN"))
+
+    let req_insp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_frame\",\"arguments\":{\"storyboard_json\":${sb_json},\"at\":\"f0\"}}}"
+    let resp_insp = std.json.Value.parse(srv.handle_line(req_insp) ?? "")?
+    let sc_insp = resp_insp.get("result")?.get("structuredContent")?
+    assert(sc_insp.get("frame_index")?.as_u64() == .Some(0))
+}
+
+test "verify_frames reports CLEAN on valid storyboards and bounded FAILED defects on violations" {
+    let clean_args = "{\"storyboard_json\":${std.json.encode(clean_storyboard_json())}}"
+    let clean_res = handle_verify_frames_pure(make_inspect_ctx("verify_frames", clean_args, .None))?
+    let clean_doc = std.json.Value.parse(clean_res.structured_content_json ?? "")?
+    assert(clean_doc.get("status")?.as_str() == .Some("CLEAN"))
+    assert(clean_doc.get("error_count")?.as_u64() == .Some(0))
+    assert(clean_doc.get("defects")?.len() == 0)
+
+    let bad_args = "{\"storyboard_json\":${std.json.encode(defect_storyboard_json())},\"max_defects\":10}"
+    let bad_res = handle_verify_frames_pure(make_inspect_ctx("verify_frames", bad_args, .None))?
+    let bad_doc = std.json.Value.parse(bad_res.structured_content_json ?? "")?
+    assert(bad_doc.get("status")?.as_str() == .Some("FAILED"))
+    let err_count = bad_doc.get("error_count")?.as_u64() ?? 0
+    assert(err_count >= 1)
+    let defect_len = bad_doc.get("defects")?.len()
+    assert(defect_len >= 1 && defect_len <= 10)
+
+    let pure_path_err = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"path\":\"demo.json\"}", .None))
+    assert(pure_path_err is .Err(_))
+}
+
+test "inspect_frame parses deterministic selectors and returns layout, metadata, camera, and pick pixels" {
+    let sb_enc = std.json.encode(clean_storyboard_json())
+
+    let r_f0 = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"f0\",\"pick\":\"160,90\"}", .None))?
+    let d_f0 = std.json.Value.parse(r_f0.structured_content_json ?? "")?
+    assert(d_f0.get("frame_index")?.as_u64() == .Some(0))
+    assert(d_f0.get("t_ns")?.as_u64() == .Some(0))
+    assert(d_f0.get("metadata")?.get("active_scene")?.as_str() == .Some("intro"))
+    assert(d_f0.get("camera")?.get("zoom")?.as_f64() == .Some(1.0))
+    assert(d_f0.get("layout")?.get("boxes")?.len() >= 2)
+    let pick0 = d_f0.get("pick")?
+    assert(pick0.get("x")?.as_u64() == .Some(160))
+    assert(pick0.get("y")?.as_u64() == .Some(90))
+    assert(pick0.get("linear")?.is_object())
+    assert(pick0.get("srgb")?.get("a")?.as_u64() == .Some(255))
+
+    // Equivalent deterministic time selectors (1.5s, 1500ms, 00:01.500) at 60 fps -> frame 90
+    let selectors = ["1.5s", "1500ms", "00:01.500"]
+    for i in 0..selectors.len() {
+        let args = "{\"storyboard_json\":${sb_enc},\"at\":${std.json.encode(selectors[i])},\"pick\":\"160,90\"}"
+        let res = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", args, .None))?
+        let doc = std.json.Value.parse(res.structured_content_json ?? "")?
+        assert(doc.get("frame_index")?.as_u64() == .Some(90))
+        assert(doc.get("t_ns")?.as_u64() == .Some(1_500_000_000))
+    }
+
+    // Out-of-bounds pick and invalid selector fail closed
+    let oob = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"f0\",\"pick\":\"9999,9999\"}", .None))
+    assert(oob is .Err(_))
+    let bad_sel = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"not-a-time\"}", .None))
+    assert(bad_sel is .Err(_))
+}
+
+priv fn check_render_stills_and_confinement(root_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, ConfinementError, std.json.Bad, std.NotFound } {
+    let out_dir = "${root_dir}/out"
+    let outside_dir = "${root_dir}/outside"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.symlink(outside_dir, "${out_dir}/escape_link")?
+    let confined = OutputRoot.new(out_dir)?
+
+    // Seed confined storyboard file and verify via path
+    let _ = confined.write_text_atomic("storyboards/demo.json", clean_storyboard_json(), false)?
+    let verify_res = handle_verify_frames(make_inspect_ctx("verify_frames", "{\"path\":\"storyboards/demo.json\"}", .Some(confined.clone())))
+    assert(verify_res is .Ok(_))
+
+    // Render keyframe still with inline base64 PNG
+    let still_args = "{\"path\":\"storyboards/demo.json\",\"at\":\"f0\",\"output_path\":\"stills/frame0.png\",\"include_png\":true}"
+    let still_res = handle_render_stills(make_inspect_ctx("render_stills", still_args, .Some(confined.clone())))
+    let .Ok(still_ok) = still_res else {
+        assert(false)
+        return
+    }
+    assert(still_ok.content.len() == 2)
+    assert(still_ok.content[1].kind == "image")
+    assert(still_ok.content[1].mime_type == .Some("image/png"))
+    let b64 = still_ok.content[1].data ?? ""
+    let decoded: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        _ => { assert(false); [] }
+    }
+    assert_png_magic(decoded)
+    let on_disk = confined.read_bytes_confined("stills/frame0.png", MAX_INLINE_PNG_BYTES)?
+    assert(decoded.len() == on_disk.len())
+
+    // Non-overwrite rejection by default, and explicit overwrite: true succeeds
+    let clobber = handle_render_stills(make_inspect_ctx("render_stills", still_args, .Some(confined.clone())))
+    assert(clobber is .Err(_))
+    let ow_args = "{\"path\":\"storyboards/demo.json\",\"at\":\"f0\",\"output_path\":\"stills/frame0.png\",\"overwrite\":true}"
+    let ow_res = handle_render_stills(make_inspect_ctx("render_stills", ow_args, .Some(confined.clone())))
+    assert(ow_res is .Ok(_))
+
+    // Render tiled contact sheet with inline base64 PNG
+    let sheet_args = "{\"path\":\"storyboards/demo.json\",\"sheet\":true,\"columns\":2,\"output_path\":\"sheets/contact.png\",\"include_png\":true}"
+    let sheet_res = handle_render_stills(make_inspect_ctx("render_stills", sheet_args, .Some(confined.clone())))
+    let .Ok(sheet_ok) = sheet_res else {
+        assert(false)
+        return
+    }
+    let sheet_doc = std.json.Value.parse(sheet_ok.structured_content_json ?? "")?
+    assert(sheet_doc.get("mode")?.as_str() == .Some("sheet"))
+    assert(sheet_doc.get("columns")?.as_u64() == .Some(2))
+    assert((sheet_doc.get("tile_count")?.as_u64() ?? 0) >= 1)
+    assert(sheet_ok.content.len() == 2 && sheet_ok.content[1].mime_type == .Some("image/png"))
+
+    // Fail-closed OutputRoot security rejections: traversal, out-of-root absolute, symlink escape
+    let trav = handle_render_stills(make_inspect_ctx("render_stills", "{\"path\":\"storyboards/demo.json\",\"at\":\"f0\",\"output_path\":\"../outside/bad.png\"}", .Some(confined.clone())))
+    assert(trav is .Err(_))
+    let abs_out = handle_render_stills(make_inspect_ctx("render_stills", "{\"path\":\"storyboards/demo.json\",\"at\":\"f0\",\"output_path\":${std.json.encode("${outside_dir}/abs.png")}}", .Some(confined.clone())))
+    assert(abs_out is .Err(_))
+    let sym = handle_render_stills(make_inspect_ctx("render_stills", "{\"path\":\"storyboards/demo.json\",\"at\":\"f0\",\"output_path\":\"escape_link/sym.png\"}", .Some(confined.clone())))
+    assert(sym is .Err(_))
+
+    // Pure fallback fails closed
+    let pure_err = handle_render_stills_pure(make_inspect_ctx("render_stills", still_args, .None))
+    assert(pure_err is .Err(_))
+}
+
+test "render_stills writes keyframe and contact-sheet PNGs and enforces OutputRoot confinement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-inspect-")?
+        let res: Option<()> = try check_render_stills_and_confinement(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+test "inspect_frame handles off-screen camera pan bounds without integer wraparound panic" {
+    let pan_cases: Vec<(f64, f64)> = [
+        (2.0, 0.0),
+        (0.0, 2.0),
+        (-2.0, -2.0),
+        (1.0e308, -1.0e308),
+    ]
+    for i in 0..pan_cases.len() {
+        let (px, py) = pan_cases[i]
+        let sb_raw = "{\"schema\":\"blood.demo/v2\",\"title\":\"Pan Clamp\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"panned\",\"kind\":{\"type\":\"card\",\"title\":\"Offscreen\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0,\"pan_x\":${px},\"pan_y\":${py}}]}]}"
+        let sb_enc = std.json.encode(sb_raw)
+        let res = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"f0\",\"pick\":\"160,90\"}", .None))?
+        let doc = std.json.Value.parse(res.structured_content_json ?? "")?
+        assert(doc.get("pick")?.get("srgb")?.get("a")?.as_u64() == .Some(255))
+    }
+}
+
+test "verify_frames enforces schema bounds on safe_title_margin_ratio and max_defects" {
+    let sb_enc = std.json.encode(clean_storyboard_json())
+
+    let neg_margin = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":-0.1}", .None))
+    assert(neg_margin is .Err(_))
+    let high_margin = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.6}", .None))
+    assert(high_margin is .Err(_))
+    let zero_defects = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"max_defects\":0}", .None))
+    assert(zero_defects is .Err(_))
+    let high_defects = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"max_defects\":65}", .None))
+    assert(high_defects is .Err(_))
+
+    let ok_min = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.0,\"max_defects\":1}", .None))
+    assert(ok_min is .Ok(_))
+    let ok_max = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.5,\"max_defects\":64}", .None))
+    assert(ok_max is .Ok(_))
+}

@@ -1,0 +1,513 @@
+/// Native Blood MCP tools for zero-render storyboard verification, frame
+/// inspection, and deterministic PNG still / contact-sheet export
+/// (`verify_frames`, `inspect_frame`, and `render_stills`).
+///
+/// Enforces fail-closed `--output-dir` canonical path confinement via
+/// `OutputRoot` and non-destructive atomic PNG writes (`overwrite` defaults
+/// to `false`).
+namespace blooddotdemo.mcp
+
+priv const NS_PER_SEC_U64: u64 = 1_000_000_000
+priv const MAX_VERIFY_SAMPLE_FRAMES: u64 = 600
+
+/// Structured output payload returned by `render_stills`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+@derive(Eq, std.Json)
+pub struct RenderStillsOutput {
+    pub mode: str,
+    pub path: str,
+    pub width: u64,
+    pub height: u64,
+    pub byte_len: u64,
+    @std.Json(omit_empty) pub frame_index: Option<u64> = .None,
+    @std.Json(omit_empty) pub t_ns: Option<u64> = .None,
+    @std.Json(omit_empty) pub columns: Option<u32> = .None,
+    @std.Json(omit_empty) pub rows: Option<u32> = .None,
+    @std.Json(omit_empty) pub tile_count: Option<u64> = .None,
+    pub include_png: bool = false,
+    @std.Json(omit_empty) pub png_base64_len: Option<u64> = .None,
+}
+
+priv enum StoryboardSource { Inline(str), FilePath(str) }
+
+priv struct VerifyFramesArgs { source: StoryboardSource, config: blooddotdemo.verify.VerifyConfig }
+
+priv struct InspectFrameArgs {
+    source: StoryboardSource,
+    at: str,
+    pick: Option<str>,
+    tone_map: blooddotdemo.render.ToneMapMode,
+}
+
+priv struct RenderStillsArgs {
+    source: StoryboardSource,
+    at: Option<str>,
+    sheet: bool,
+    output_path: str,
+    overwrite: bool,
+    include_png: bool,
+    tone_map: blooddotdemo.render.ToneMapMode,
+    columns: u32,
+}
+
+priv fn invalid_params(msg: str) -> RpcError {
+    RpcError { code: JSONRPC_INVALID_PARAMS, message: msg.clone() }
+}
+
+priv fn expect_bool_arg(val: std.json.Value, name: str, fallback: bool) -> bool fails { RpcError } {
+    match val { .Null => fallback, .Bool { value } => value, _ => fail invalid_params("${name} must be a boolean") }
+}
+
+priv fn expect_f64_arg(val: std.json.Value, name: str) -> f64 fails { RpcError } {
+    let .Some(v) = val.as_f64() else { fail invalid_params("${name} must be a number") }
+    v
+}
+
+priv fn expect_u64_arg(val: std.json.Value, name: str) -> u64 fails { RpcError } {
+    let .Some(v) = val.as_u64() else { fail invalid_params("${name} must be a non-negative integer") }
+    v
+}
+
+priv fn parse_tone_map_arg(raw: str) -> blooddotdemo.render.ToneMapMode fails { RpcError } {
+    match raw {
+        "agx" => .Agx, "filmic" => .Filmic, "linear_clamp" => .LinearClamp,
+        _ => fail invalid_params("unsupported tone_map '${raw}' (expected agx, filmic, or linear_clamp)"),
+    }
+}
+
+priv fn resolve_source_pair(inline_opt: Option<str>, path_opt: Option<str>) -> StoryboardSource fails { RpcError } {
+    match (inline_opt, path_opt) {
+        (.Some(s), .None) => .Inline(s.clone()),
+        (.None, .Some(p)) => .FilePath(p.clone()),
+        (.Some(_), .Some(_)) => fail invalid_params("provide either storyboard_json or path, not both"),
+        (.None, .None) => fail invalid_params("one of storyboard_json or path is required"),
+    }
+}
+
+priv fn parse_verify_frames_args(arguments_json: str) -> VerifyFramesArgs fails { RpcError } {
+    let (keys, values) = parse_json_object(arguments_json)?
+    let inline_opt: Option<str> = .None
+    let path_opt: Option<str> = .None
+    let cfg = blooddotdemo.verify.VerifyConfig.default()
+    for i in 0..keys.len() {
+        let k = keys[i]; let v = values[i]
+        if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
+        else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
+        else if k == "safe_title_margin_ratio" && !(v is .Null) {
+            let ratio = expect_f64_arg(v, "safe_title_margin_ratio")?
+            if !std.f64.is_finite(ratio) || ratio < 0.0 || ratio > 0.5 {
+                fail invalid_params("safe_title_margin_ratio must be between 0.0 and 0.5")
+            }
+            cfg.safe_title_margin_ratio = ratio
+        }
+        else if k == "dead_air_threshold_ns" && !(v is .Null) { cfg.dead_air_threshold_ns = expect_u64_arg(v, "dead_air_threshold_ns")? }
+        else if k == "max_defects" && !(v is .Null) {
+            let limit = expect_u64_arg(v, "max_defects")?
+            if limit < 1 || limit > 64 {
+                fail invalid_params("max_defects must be between 1 and 64")
+            }
+            cfg.max_defects = limit
+        }
+        else if k != "storyboard_json" && k != "path" && k != "safe_title_margin_ratio" && k != "dead_air_threshold_ns" && k != "max_defects" {
+            fail invalid_params("unknown argument: ${k}")
+        }
+    }
+    VerifyFramesArgs { source: resolve_source_pair(inline_opt, path_opt)?, config: cfg }
+}
+
+priv fn parse_inspect_frame_args(arguments_json: str) -> InspectFrameArgs fails { RpcError } {
+    let (keys, values) = parse_json_object(arguments_json)?
+    let inline_opt: Option<str> = .None; let path_opt: Option<str> = .None
+    let at_opt: Option<str> = .None; let pick_opt: Option<str> = .None
+    let tone_map: blooddotdemo.render.ToneMapMode = .Agx
+    for i in 0..keys.len() {
+        let k = keys[i]; let v = values[i]
+        if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
+        else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
+        else if k == "at" { at_opt = .Some(expect_str_arg(v, "at")?) }
+        else if k == "pick" && !(v is .Null) { pick_opt = .Some(expect_str_arg(v, "pick")?) }
+        else if k == "tone_map" && !(v is .Null) { tone_map = parse_tone_map_arg(expect_str_arg(v, "tone_map")?)? }
+        else if k != "storyboard_json" && k != "path" && k != "pick" && k != "tone_map" { fail invalid_params("unknown argument: ${k}") }
+    }
+    let .Some(at_val) = at_opt else { fail invalid_params("missing required argument: at") }
+    InspectFrameArgs { source: resolve_source_pair(inline_opt, path_opt)?, at: at_val, pick: pick_opt, tone_map }
+}
+
+priv fn parse_render_stills_args(arguments_json: str) -> RenderStillsArgs fails { RpcError } {
+    let (keys, values) = parse_json_object(arguments_json)?
+    let inline_opt: Option<str> = .None; let path_opt: Option<str> = .None
+    let at_opt: Option<str> = .None; let out_opt: Option<str> = .None
+    let sheet = false; let overwrite = false; let include_png = false
+    let tone_map: blooddotdemo.render.ToneMapMode = .Agx; let columns: u32 = 4
+    for i in 0..keys.len() {
+        let k = keys[i]; let v = values[i]
+        if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
+        else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
+        else if k == "at" && !(v is .Null) { at_opt = .Some(expect_str_arg(v, "at")?) }
+        else if k == "sheet" { sheet = expect_bool_arg(v, "sheet", false)? }
+        else if k == "output_path" { out_opt = .Some(expect_str_arg(v, "output_path")?) }
+        else if k == "overwrite" { overwrite = expect_bool_arg(v, "overwrite", false)? }
+        else if k == "include_png" { include_png = expect_bool_arg(v, "include_png", false)? }
+        else if k == "tone_map" && !(v is .Null) { tone_map = parse_tone_map_arg(expect_str_arg(v, "tone_map")?)? }
+        else if k == "columns" && !(v is .Null) {
+            let c = expect_u64_arg(v, "columns")?
+            if c == 0 || c > 16 { fail invalid_params("columns must be between 1 and 16") }
+            columns = c.to_u32()
+        } else if k != "storyboard_json" && k != "path" && k != "at" && k != "tone_map" && k != "columns" {
+            fail invalid_params("unknown argument: ${k}")
+        }
+    }
+    let .Some(output_path) = out_opt else { fail invalid_params("missing required argument: output_path") }
+    if sheet && at_opt.is_some() { fail invalid_params("provide either at or sheet=true, not both") }
+    if !sheet && at_opt.is_none() { fail invalid_params("one of at or sheet=true is required") }
+    RenderStillsArgs { source: resolve_source_pair(inline_opt, path_opt)?, at: at_opt, sheet, output_path, overwrite, include_png, tone_map, columns }
+}
+
+priv fn load_storyboard_from_text(raw: str) -> blooddotdemo.schema.Storyboard fails { RpcError } {
+    match try blooddotdemo.schema.load_storyboard(raw) {
+        .Ok(sb) => sb,
+        .Err(err) => match err {
+            .Parse(pe) => fail invalid_params("invalid storyboard JSON: ${pe.message}"),
+            .Validation(diags) => fail invalid_params(if diags.is_empty() { "storyboard validation failed" } else { "storyboard validation failed: ${diags[0].message}" }),
+        },
+    }
+}
+
+priv fn load_storyboard_source(source: StoryboardSource, output_root: Option<OutputRoot>) -> blooddotdemo.schema.Storyboard needs { std.sys.Fs } fails { RpcError } {
+    match source {
+        .Inline(raw) => load_storyboard_from_text(raw)?,
+        .FilePath(rel_or_abs) => {
+            let .Some(root) = output_root else { fail invalid_params("path loading requires --output-dir confinement to be configured") }
+            let bytes = root.read_bytes_confined(rel_or_abs, blooddotdemo.schema.MAX_PAYLOAD_BYTES) catch { e => fail invalid_params(ConfinementError.message(e)) }
+            let text = bytes.to_str() catch { std.Malformed => fail invalid_params("storyboard file is not valid UTF-8") }
+            load_storyboard_from_text(text)?
+        },
+    }
+}
+
+priv fn scene_id_at(sc: blooddotdemo.schema.Scene, idx: u64) -> str {
+    match sc.id { .Some(id) => id.clone(), .None => "scene-${idx}" }
+}
+
+priv fn scene_dur_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
+    if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 1 }
+    let ns_f = (sc.duration_beats * NS_PER_MIN_F64) / bpm
+    if !std.f64.is_finite(ns_f) || ns_f < 1.0 { 1 } else { std.f64.round(ns_f).to_u64() }
+}
+
+priv fn map_transition_kind(k: blooddotdemo.schema.TransitionKind) -> blooddotdemo.timeline.TransitionKind {
+    match k { .Cut => .Cut, .Whip => .Whip, .Dissolve => .Dissolve, .Morph => .Morph }
+}
+
+priv fn storyboard_to_timeline(sb: blooddotdemo.schema.Storyboard) -> blooddotdemo.timeline.Timeline {
+    let fps = std.num.max(1, sb.canvas.fps.to_u64())
+    let bpm_f = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
+    let bpm = std.num.max(1, std.f64.round(bpm_f).to_u64())
+    let entries: Vec<blooddotdemo.timeline.SceneEntry> = []
+    let markers: Vec<blooddotdemo.timeline.BeatMarker> = []
+    let cursor_ns: u64 = 0; let cursor_beats: f64 = 0.0
+    for i in 0..sb.scenes.len() {
+        let sc = sb.scenes[i]; let sid = scene_id_at(sc, i); let dur_ns = scene_dur_ns(sc, bpm_f)
+        let trans_ns = if sc.transition.kind == .Cut || sc.transition.duration_beats <= 0.0 { 0 }
+            else { std.f64.round((sc.transition.duration_beats * NS_PER_MIN_F64) / bpm_f).to_u64() }
+        entries.push(blooddotdemo.timeline.SceneEntry {
+            id: sid.clone(), duration_ns: dur_ns, hold_duration_ns: 0,
+            transition_in_kind: map_transition_kind(sc.transition.kind), transition_in_ns: trans_ns,
+        })
+        markers.push(blooddotdemo.timeline.BeatMarker { label: sid, t_ns: cursor_ns, beat: std.f64.round(cursor_beats).to_u64() })
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+        cursor_beats += sc.duration_beats
+    }
+    blooddotdemo.timeline.Timeline { fps, bpm, scenes: entries, beat_markers: markers, cues: [] }
+}
+
+priv fn total_frames_for_timeline(tl: blooddotdemo.timeline.Timeline) -> u64 {
+    std.num.max(1, ((tl.total_duration_ns().to_f64() * tl.fps.to_f64()) / NS_PER_SEC_F64).to_u64())
+}
+
+priv fn eval_camera_pose(kfs: Vec<blooddotdemo.schema.CameraKeyframe>, beat: f64) -> (f64, f64, f64, f64) {
+    if kfs.is_empty() { return (1.0, 0.0, 0.0, 0.0) }
+    if kfs.len() == 1 || beat <= kfs[0].at_beat {
+        return (std.f64.clamp(kfs[0].zoom, 0.01, 100.0), kfs[0].pan_x, kfs[0].pan_y, kfs[0].dolly)
+    }
+    let prev = kfs[0]
+    for i in 1..kfs.len() {
+        let curr = kfs[i]
+        if beat <= curr.at_beat {
+            let span = curr.at_beat - prev.at_beat
+            let u = if span <= 0.0 { 1.0 } else { std.f64.clamp((beat - prev.at_beat) / span, 0.0, 1.0) }
+            let t = match curr.motion { .Linear => u, _ => u * u * (3.0 - 2.0 * u) }
+            return (std.f64.clamp(prev.zoom + (curr.zoom - prev.zoom) * t, 0.01, 100.0), prev.pan_x + (curr.pan_x - prev.pan_x) * t, prev.pan_y + (curr.pan_y - prev.pan_y) * t, prev.dolly + (curr.dolly - prev.dolly) * t)
+        }
+        prev = curr
+    }
+    let last = kfs[kfs.len() - 1]
+    (std.f64.clamp(last.zoom, 0.01, 100.0), last.pan_x, last.pan_y, last.dolly)
+}
+
+priv fn eval_camera_state(sb: blooddotdemo.schema.Storyboard, scene_idx: u64, local_ns: u64) -> blooddotdemo.CameraState {
+    let sc = sb.scenes[scene_idx]
+    let beat = (local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
+    let (zoom, pan_x, pan_y, dolly) = eval_camera_pose(sc.camera, beat)
+    blooddotdemo.CameraState {
+        pan_x, pan_y, zoom, dolly, tilt_x: sc.stage.tilt_x_deg, tilt_y: sc.stage.tilt_y_deg, focus_depth: 0.0,
+        vx: 0.0, vy: 0.0, vzoom: 0.0, vdolly: 0.0, angular_vx: 0.0, angular_vy: 0.0, linear_speed: 0.0, angular_speed: 0.0,
+    }
+}
+
+priv fn eval_layout_snapshot(sb: blooddotdemo.schema.Storyboard, frame_index: u64, t_ns: u64, scene_idx: u64, local_ns: u64) -> blooddotdemo.verify.LayoutSnapshot {
+    let sc = sb.scenes[scene_idx]; let sid = scene_id_at(sc, scene_idx)
+    let vw = sb.canvas.width.to_u64(); let vh = sb.canvas.height.to_u64()
+    let wf = vw.to_f64(); let hf = vh.to_f64()
+    let local_beat = (local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
+    let (zoom, pan_x, pan_y, _) = eval_camera_pose(sc.camera, local_beat)
+    let sw = wf * 0.72 * zoom; let sh = hf * 0.72 * zoom
+    let x0 = wf * 0.5 - pan_x * wf * zoom - sw * 0.5
+    let y0 = hf * 0.5 - pan_y * hf * zoom - sh * 0.5
+    let boxes: Vec<blooddotdemo.verify.LayoutBox> = [
+        blooddotdemo.verify.LayoutBox { id: "${sid}-slab", kind: .Slab, parent_id: .None, group_id: .None, bounds: blooddotdemo.verify.BoxBounds { min_x: x0, min_y: y0, max_x: x0 + sw, max_y: y0 + sh } },
+        blooddotdemo.verify.LayoutBox { id: "${sid}-content", kind: .Text, parent_id: .Some("${sid}-slab"), group_id: .None, bounds: blooddotdemo.verify.BoxBounds { min_x: x0 + sw * 0.08, min_y: y0 + sh * 0.12, max_x: x0 + sw * 0.92, max_y: y0 + sh * 0.88 } },
+    ]
+    for h_idx in 0..sc.highlights.len() {
+        let hl = sc.highlights[h_idx]
+        if local_beat >= hl.at_beat && local_beat <= (hl.at_beat + hl.duration_beats) {
+            let kind: blooddotdemo.verify.BoxKind = match hl.kind { .Callout => .Callout, _ => .Other }
+            let hx = wf * hl.x; let hy = hf * hl.y
+            boxes.push(blooddotdemo.verify.LayoutBox {
+                id: "${sid}-hl-${h_idx}", kind, parent_id: .None, group_id: .None,
+                bounds: blooddotdemo.verify.BoxBounds { min_x: hx, min_y: hy, max_x: hx + wf * hl.width, max_y: hy + hf * hl.height },
+            })
+        }
+    }
+    blooddotdemo.verify.LayoutSnapshot { frame_index, t_ns, viewport_w: vw, viewport_h: vh, scene_id: sid, boxes, visual_hash: .None }
+}
+
+priv fn eval_frame_luminance(sb: blooddotdemo.schema.Storyboard, frame_index: u64, t_ns: u64, scene_idx: u64) -> blooddotdemo.verify.FrameLuminanceSample {
+    let (core, _, accent) = theme_palette(sb.theme)
+    let boost: f64 = if scene_idx % 2 == 0 { 0.0 } else { 0.04 }
+    blooddotdemo.verify.FrameLuminanceSample.from_linear(
+        frame_index, t_ns,
+        std.f64.clamp((core.r.to_f64() + accent.r.to_f64()) * 0.5 + boost, 0.0, 1.0),
+        std.f64.clamp((core.g.to_f64() + accent.g.to_f64()) * 0.5 + boost, 0.0, 1.0),
+        std.f64.clamp((core.b.to_f64() + accent.b.to_f64()) * 0.5 + boost, 0.0, 1.0),
+    )
+}
+
+priv fn finite_or(val: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(val) { val } else { fallback }
+}
+
+priv fn clamp_px_coord(val: f64, limit: u64) -> u64 {
+    if !std.f64.is_finite(val) {
+        return if val > 0.0 { limit } else { 0 }
+    }
+    let lim_i = limit.to_i64()
+    let clamped_f = std.f64.clamp(std.f64.round(val), 0.0, limit.to_f64())
+    std.num.clamp(clamped_f.to_i64(), 0, lim_i).to_u64()
+}
+
+priv fn render_storyboard_canvas(sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline, t_ns: u64) -> std.Result<blooddotdemo.render.LinearCanvas, str> {
+    let w = sb.canvas.width.to_u64(); let h = sb.canvas.height.to_u64()
+    if w == 0 || h == 0 { return .Err("canvas dimensions must be positive") }
+    let sched = tl.evaluate(t_ns) catch { _ => return .Err("timeline evaluation failed") }
+    let total_px = std.u64.checked_mul(w, h) catch { std.Overflow => return .Err("canvas pixel overflow") }
+    let (core, edge, accent) = theme_palette(sb.theme)
+    let pixels = Vec.filled<blooddotdemo.render.LinearRgba>(total_px, lin_rgba(edge.r, edge.g, edge.b, 1.0))
+    let inv_w: f32 = if w <= 1 { 1.0 } else { 1.0 / (w - 1).to_f32() }
+    let inv_h: f32 = if h <= 1 { 1.0 } else { 1.0 / (h - 1).to_f32() }
+    for py in 0..h {
+        let dy = (py.to_f32() * inv_h) - 0.5; let row = py * w
+        for px in 0..w {
+            let dx = (px.to_f32() * inv_w) - 0.5
+            let k = std.f32.clamp((dx * dx + dy * dy) * 2.2, 0.0, 1.0); let inv = 1.0 - k
+            pixels[row + px] = lin_rgba(core.r * inv + edge.r * k, core.g * inv + edge.g * k, core.b * inv + edge.b * k, 1.0)
+        }
+    }
+    let sc = sb.scenes[sched.scene_index]
+    let (raw_zoom, raw_pan_x, raw_pan_y, _) = eval_camera_pose(sc.camera, (sched.local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64)
+    let zoom = std.f64.clamp(finite_or(raw_zoom, 1.0), 0.01, 100.0)
+    let pan_x = finite_or(raw_pan_x, 0.0)
+    let pan_y = finite_or(raw_pan_y, 0.0)
+    let wf = w.to_f64(); let hf = h.to_f64()
+    let sw = wf * 0.72 * zoom; let sh = hf * 0.72 * zoom
+    let cx = wf * 0.5 - pan_x * wf * zoom; let cy = hf * 0.5 - pan_y * hf * zoom
+    let x0 = clamp_px_coord(cx - sw * 0.5, w)
+    let y0 = clamp_px_coord(cy - sh * 0.5, h)
+    let x1 = clamp_px_coord(cx + sw * 0.5, w)
+    let y1 = clamp_px_coord(cy + sh * 0.5, h)
+    if x0 < x1 && y0 < y1 {
+        for py in y0..y1 {
+            let row = py * w; let col = if py < y0 + std.num.max(2, (y1 - y0) / 10) { accent } else { lin_rgba(0.05, 0.06, 0.08, 1.0) }
+            for px in x0..x1 { pixels[row + px] = col }
+        }
+    }
+    .Ok(blooddotdemo.render.LinearCanvas { width: w, height: h, pixels })
+}
+
+priv fn run_verify_frames(sb: blooddotdemo.schema.Storyboard, cfg: blooddotdemo.verify.VerifyConfig) -> std.Result<ToolCallResult, RpcError> {
+    let tl = storyboard_to_timeline(sb)
+    let tot = total_frames_for_timeline(tl)
+    let step = if tot <= MAX_VERIFY_SAMPLE_FRAMES { 1 } else { (tot + MAX_VERIFY_SAMPLE_FRAMES - 1) / MAX_VERIFY_SAMPLE_FRAMES }
+    let snaps: Vec<blooddotdemo.verify.LayoutSnapshot> = []
+    let lums: Vec<blooddotdemo.verify.FrameLuminanceSample> = []
+    let f_idx: u64 = 0
+    while f_idx < tot {
+        let t_ns = (f_idx * NS_PER_SEC_U64) / tl.fps
+        let sched = match try tl.evaluate(t_ns) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(invalid_params("timeline evaluation failed during verification")),
+        }
+        snaps.push(eval_layout_snapshot(sb, f_idx, t_ns, sched.scene_index, sched.local_ns))
+        lums.push(eval_frame_luminance(sb, f_idx, t_ns, sched.scene_index))
+        f_idx += step
+    }
+    let json_str = blooddotdemo.verify.report_to_json(blooddotdemo.verify.verify_frames(snaps, lums, .Some(tl), cfg))
+    .Ok(ToolCallResult { content: [ToolContent.text(json_str)], is_error: false, structured_content_json: .Some(json_str) })
+}
+
+priv fn run_inspect_frame(sb: blooddotdemo.schema.Storyboard, args: InspectFrameArgs) -> std.Result<ToolCallResult, RpcError> {
+    let tl = storyboard_to_timeline(sb); let tot = total_frames_for_timeline(tl)
+    let sel = blooddotdemo.verify.parse_time_selector(args.at, tl.fps, .Some(tot)) catch { _ => return .Err(invalid_params("invalid frame selector: ${args.at}")) }
+    let pick_coord: Option<blooddotdemo.verify.PickCoord> = match args.pick {
+        .Some(raw) => .Some(blooddotdemo.verify.parse_pick_coord(raw) catch { _ => return .Err(invalid_params("invalid pick coordinate: ${raw} (expected x,y)")) }),
+        .None => .None,
+    }
+    let sched = tl.evaluate(sel.t_ns) catch { _ => return .Err(invalid_params("timeline evaluation failed")) }
+    let cam = eval_camera_state(sb, sched.scene_index, sched.local_ns)
+    let layout = eval_layout_snapshot(sb, sel.frame_index, sel.t_ns, sched.scene_index, sched.local_ns)
+    let canvas_opt: Option<blooddotdemo.render.LinearCanvas> = match pick_coord {
+        .Some(_) => match render_storyboard_canvas(sb, tl, sel.t_ns) { .Ok(c) => .Some(c), .Err(m) => return .Err(invalid_params(m)) },
+        .None => .None,
+    }
+    let insp = match try blooddotdemo.verify.inspect_frame(sel, tl, cam, layout, canvas_opt, args.tone_map, pick_coord) {
+        .Ok(v) => v,
+        .Err(e) => match e { .PixelOutOfBounds => return .Err(invalid_params("pick coordinate is outside canvas bounds")), _ => return .Err(invalid_params("frame inspection failed")) },
+    }
+    let json_str = blooddotdemo.verify.inspection_to_json(insp)
+    .Ok(ToolCallResult { content: [ToolContent.text(json_str)], is_error: false, structured_content_json: .Some(json_str) })
+}
+
+/// Returns the JSON `ToolSpec` for `verify_frames`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn verify_frames_spec() -> ToolSpec {
+    ToolSpec {
+        name: "verify_frames",
+        description: "Run deterministic zero-render layout, pacing, transition, and WCAG 2.3.1 flash verification across a storyboard, returning CLEAN/FAILED status and bounded defects (<= 64).",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"storyboard_json\":{\"type\":\"string\",\"description\":\"Inline JSON storyboard payload.\"},\"path\":{\"type\":\"string\",\"description\":\"Storyboard JSON file path confined inside --output-dir.\"},\"safe_title_margin_ratio\":{\"type\":\"number\",\"minimum\":0.0,\"maximum\":0.5},\"dead_air_threshold_ns\":{\"type\":\"integer\",\"minimum\":0},\"max_defects\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}},\"additionalProperties\":false}",
+    }
+}
+
+/// Returns the JSON `ToolSpec` for `inspect_frame`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn inspect_frame_spec() -> ToolSpec {
+    ToolSpec {
+        name: "inspect_frame",
+        description: "Inspect a deterministic storyboard frame by selector (fN, 1.5s, 1500ms, MM:SS.mmm) with layout bounding boxes, active beat/scene metadata, camera telemetry, and optional pick (x,y) linear + sRGB RGBA pixel sampling.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"at\"],\"properties\":{\"storyboard_json\":{\"type\":\"string\",\"description\":\"Inline JSON storyboard payload.\"},\"path\":{\"type\":\"string\",\"description\":\"Storyboard JSON file path confined inside --output-dir.\"},\"at\":{\"type\":\"string\",\"description\":\"Deterministic frame selector (fN, 1.5s, 1500ms, or MM:SS.mmm).\"},\"pick\":{\"type\":\"string\",\"description\":\"Optional pixel coordinate x,y for linear-light and 8-bit sRGB RGBA sampling.\"},\"tone_map\":{\"type\":\"string\",\"enum\":[\"agx\",\"filmic\",\"linear_clamp\"]}},\"additionalProperties\":false}",
+    }
+}
+
+/// Returns the JSON `ToolSpec` for `render_stills`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn render_stills_spec() -> ToolSpec {
+    ToolSpec {
+        name: "render_stills",
+        description: "Render a deterministic keyframe PNG still (at) or tiled contact sheet PNG (sheet=true) inside --output-dir without clobbering existing files unless overwrite=true, with optional inline base64 PNG output.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"output_path\"],\"properties\":{\"storyboard_json\":{\"type\":\"string\",\"description\":\"Inline JSON storyboard payload.\"},\"path\":{\"type\":\"string\",\"description\":\"Storyboard JSON file path confined inside --output-dir.\"},\"at\":{\"type\":\"string\",\"description\":\"Keyframe selector (fN, 1.5s, 1500ms, or MM:SS.mmm).\"},\"sheet\":{\"type\":\"boolean\",\"description\":\"Render a tiled contact sheet instead of a single still.\"},\"output_path\":{\"type\":\"string\",\"description\":\"Destination PNG path confined inside --output-dir.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Allow overwriting an existing file (defaults to false).\"},\"include_png\":{\"type\":\"boolean\",\"description\":\"Include base64 PNG ToolContent.image output (<= 2 MiB).\"},\"tone_map\":{\"type\":\"string\",\"enum\":[\"agx\",\"filmic\",\"linear_clamp\"]},\"columns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16}},\"additionalProperties\":false}",
+    }
+}
+
+/// Live MCP handler for `verify_frames` supporting inline JSON and `--output-dir`-confined storyboard files.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_verify_frames(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs } {
+    let args = match try parse_verify_frames_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let sb = match try load_storyboard_source(args.source, ctx.output_root) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    run_verify_frames(sb, args.config)
+}
+
+/// Pure fallback handler for `verify_frames` supporting inline JSON and failing closed on file paths.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_verify_frames_pure(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let args = match try parse_verify_frames_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    match args.source {
+        .Inline(raw) => match try load_storyboard_from_text(raw) { .Ok(sb) => run_verify_frames(sb, args.config), .Err(e) => .Err(e) },
+        .FilePath(_) => .Err(invalid_params("path loading requires host filesystem dispatch with --output-dir")),
+    }
+}
+
+/// Live MCP handler for `inspect_frame` supporting inline JSON and `--output-dir`-confined storyboard files.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_inspect_frame(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs } {
+    let args = match try parse_inspect_frame_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let sb = match try load_storyboard_source(args.source, ctx.output_root) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    run_inspect_frame(sb, args)
+}
+
+/// Pure fallback handler for `inspect_frame` supporting inline JSON and failing closed on file paths.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_inspect_frame_pure(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let args = match try parse_inspect_frame_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    match args.source {
+        .Inline(raw) => match try load_storyboard_from_text(raw) { .Ok(sb) => run_inspect_frame(sb, args), .Err(e) => .Err(e) },
+        .FilePath(_) => .Err(invalid_params("path loading requires host filesystem dispatch with --output-dir")),
+    }
+}
+
+/// Live MCP handler for `render_stills` supporting keyframe stills and tiled contact sheets with `OutputRoot` confinement.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_render_stills(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs } {
+    let args = match try parse_render_stills_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let .Some(root) = ctx.output_root else { return .Err(invalid_params("render_stills requires --output-dir confinement to be configured")) }
+    let resolved_out = root.resolve_file_path(args.output_path) catch { e => return .Err(invalid_params(ConfinementError.message(e))) }
+    if !args.overwrite {
+        let leaf_exists = match try std.sys.Fs.lstat(resolved_out) { .Ok(_) => true, .Err(_) => false }
+        if leaf_exists { return .Err(invalid_params(ConfinementError.message(.FileAlreadyExists { path: resolved_out }))) }
+    }
+    let sb = match try load_storyboard_source(args.source, ctx.output_root) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let tl = storyboard_to_timeline(sb); let tot = total_frames_for_timeline(tl)
+    let out_payload: RenderStillsOutput = if args.sheet {
+        let cfg = blooddotdemo.verify.ContactSheetConfig {
+            columns: args.columns, thumb_width: 320, thumb_height: 180, padding: 12,
+            label_height: 20, max_tiles: 64, tone_map: args.tone_map, overwrite: args.overwrite,
+        }
+        let res = match try blooddotdemo.verify.render_contact_sheet(resolved_out, tl, .Some(tot), cfg, { _f, t_ns => render_storyboard_canvas(sb, tl, t_ns) }) {
+            .Ok(v) => v,
+            .Err(e) => match e { .DestinationExists { path } => return .Err(invalid_params("refusing to overwrite existing file without overwrite=true: \"${path}\"")), _ => return .Err(invalid_params("contact sheet rendering failed")) },
+        }
+        RenderStillsOutput { mode: "sheet", path: resolved_out, width: res.width, height: res.height, byte_len: res.byte_len, columns: .Some(res.columns), rows: .Some(res.rows), tile_count: .Some(res.tile_count), include_png: args.include_png }
+    } else {
+        let sel_str = args.at ?? "f0"
+        let opts = blooddotdemo.verify.StillOptions { tone_map: args.tone_map, overwrite: args.overwrite }
+        let res = match try blooddotdemo.verify.render_still(resolved_out, sel_str, tl.fps, .Some(tot), opts, { _f, t_ns => render_storyboard_canvas(sb, tl, t_ns) }) {
+            .Ok(v) => v,
+            .Err(e) => match e { .DestinationExists { path } => return .Err(invalid_params("refusing to overwrite existing file without overwrite=true: \"${path}\"")), .Inspect(_) => return .Err(invalid_params("invalid still selector: ${sel_str}")), _ => return .Err(invalid_params("still rendering failed")) },
+        }
+        RenderStillsOutput { mode: "still", path: resolved_out, width: res.width, height: res.height, byte_len: res.byte_len, frame_index: .Some(res.frame_index), t_ns: .Some(res.t_ns), include_png: args.include_png }
+    }
+    let extra: Vec<ToolContent> = []
+    if args.include_png {
+        let png_bytes = root.read_bytes_confined(args.output_path, MAX_INLINE_PNG_BYTES) catch { e => return .Err(invalid_params(ConfinementError.message(e))) }
+        let b64 = std.enc.base64_str(png_bytes.view_of(), .Standard)
+        out_payload.png_base64_len = .Some(b64.len())
+        extra.push(ToolContent.image(b64, "image/png"))
+    }
+    let json_str = std.json.encode(out_payload)
+    let all_content: Vec<ToolContent> = [ToolContent.text(json_str)]
+    for i in 0..extra.len() { all_content.push(extra[i].clone()) }
+    .Ok(ToolCallResult { content: all_content, is_error: false, structured_content_json: .Some(json_str) })
+}
+
+/// Pure fallback handler for `render_stills` failing closed because PNG file output requires host filesystem dispatch with `--output-dir`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn handle_render_stills_pure(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let _ = match try parse_render_stills_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    .Err(invalid_params("render_stills requires host filesystem dispatch with --output-dir"))
+}
+
+/// Registers `verify_frames`, `inspect_frame`, and `render_stills` pure handlers on `srv`.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn register_inspect_tools(mut srv: McpServer) {
+    srv.register_tool(verify_frames_spec(), handle_verify_frames_pure)
+    srv.register_tool(inspect_frame_spec(), handle_inspect_frame_pure)
+    srv.register_tool(render_stills_spec(), handle_render_stills_pure)
+}
