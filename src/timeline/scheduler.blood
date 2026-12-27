@@ -1,0 +1,203 @@
+/// Pure-function multi-scene timeline scheduler.
+///
+/// Evaluates any nanosecond timestamp `t_ns` into a complete `FrameSchedule`
+/// without mutable state or cross-frame dependencies.
+namespace blooddotdemo.timeline
+
+/// Transition style between consecutive scenes.
+@derive(Copy, Eq)
+pub enum TransitionKind {
+    Cut,
+    Whip,
+    Dissolve,
+    Morph,
+}
+
+/// Ordered scene entry in a `Timeline`.
+pub struct SceneEntry {
+    pub id: str,
+    pub duration_ns: u64,
+    pub hold_duration_ns: u64,
+    pub transition_in_kind: TransitionKind,
+    pub transition_in_ns: u64,
+}
+
+/// Named beat-grid marker at an exact nanosecond timestamp and beat index.
+pub struct BeatMarker {
+    pub label: str,
+    pub t_ns: u64,
+    pub beat: u64,
+}
+
+/// Half-open cue span `[start_ns, end_ns)`.
+pub struct CueSpan {
+    pub id: str,
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+/// Active scene-to-scene transition state at `t_ns`.
+pub struct TransitionState {
+    pub from_scene: str,
+    pub to_scene: str,
+    pub kind: TransitionKind,
+    pub progress: f64,
+    pub velocity: f64,
+}
+
+/// Complete timeline definition (fps, bpm, ordered scenes, beat markers, cues).
+pub struct Timeline {
+    pub fps: u64,
+    pub bpm: u64,
+    pub scenes: Vec<SceneEntry>,
+    pub beat_markers: Vec<BeatMarker>,
+    pub cues: Vec<CueSpan>,
+}
+
+/// Pure evaluation result for `Timeline.evaluate(t_ns)`.
+pub struct FrameSchedule {
+    pub active_scene: str,
+    pub scene_index: u64,
+    pub local_ns: u64,
+    pub in_hold: bool,
+    pub transition: Option<TransitionState>,
+    pub active_cues: Vec<str>,
+    pub beat_phase: BeatPhase,
+    pub matching_markers: Vec<BeatMarker>,
+}
+
+/// Returns the total duration in nanoseconds across all scenes in `tl`.
+pub fn Timeline.total_duration_ns(tl: Timeline) -> u64 {
+    let total: u64 = 0
+    for i in 0..tl.scenes.len() {
+        total = std.u64.saturating_add(total, tl.scenes[i].duration_ns)
+    }
+    total
+}
+
+priv fn transition_curve(kind: TransitionKind) -> CurveKind {
+    match kind {
+        .Cut => .Hold,
+        .Whip => .Whip,
+        .Dissolve => .Linear,
+        .Morph => .Snap,
+    }
+}
+
+priv fn is_in_hold_window(scene: SceneEntry, local_ns: u64) -> bool {
+    if scene.hold_duration_ns == 0 || scene.duration_ns == 0 {
+        return false
+    }
+    let effective_hold = if scene.hold_duration_ns > scene.duration_ns {
+        scene.duration_ns
+    } else {
+        scene.hold_duration_ns
+    }
+    local_ns >= (scene.duration_ns - effective_hold)
+}
+
+priv fn evaluate_transition(
+    tl: Timeline,
+    scene_idx: u64,
+    local_ns: u64,
+) -> Option<TransitionState> fails { TimelineError } {
+    if scene_idx == 0 {
+        return .None
+    }
+    let scene = tl.scenes[scene_idx]
+    if scene.transition_in_kind == .Cut || scene.transition_in_ns == 0 || scene.duration_ns == 0 {
+        return .None
+    }
+    let effective_trans = if scene.transition_in_ns > scene.duration_ns {
+        scene.duration_ns
+    } else {
+        scene.transition_in_ns
+    }
+    if local_ns >= effective_trans {
+        return .None
+    }
+
+    let duration_sec = effective_trans.to_f64() / NS_PER_SECOND.to_f64()
+    let t_sec = local_ns.to_f64() / NS_PER_SECOND.to_f64()
+    let sample = eval_curve(transition_curve(scene.transition_in_kind), 0.0, 1.0, duration_sec, t_sec)?
+    .Some(TransitionState {
+        from_scene: tl.scenes[scene_idx - 1].id.clone(),
+        to_scene: scene.id.clone(),
+        kind: scene.transition_in_kind,
+        progress: sample.position,
+        velocity: sample.velocity,
+    })
+}
+
+/// Evaluates `tl` at nanosecond timestamp `t_ns` as a pure function.
+pub fn Timeline.evaluate(tl: Timeline, t_ns: u64) -> FrameSchedule fails { TimelineError } {
+    if tl.fps == 0 {
+        fail .ZeroFps
+    }
+    if tl.bpm == 0 {
+        fail .ZeroBpm
+    }
+    if tl.scenes.is_empty() {
+        fail .EmptyTimeline
+    }
+
+    let beat_phase = ns_to_beat_phase(t_ns, tl.bpm)?
+
+    // Locate active scene and local timestamp.
+    let cursor: u64 = 0
+    let active_idx: u64 = tl.scenes.len() - 1
+    let local_ns: u64 = tl.scenes[active_idx].duration_ns
+    let found = false
+    for i in 0..tl.scenes.len() {
+        if !found {
+            let dur = tl.scenes[i].duration_ns
+            let end = std.u64.saturating_add(cursor, dur)
+            if t_ns < end {
+                active_idx = i
+                local_ns = t_ns - cursor
+                found = true
+            } else {
+                cursor = end
+            }
+        }
+    }
+
+    let active_scene = tl.scenes[active_idx]
+    let in_hold = is_in_hold_window(active_scene, local_ns)
+    let transition: Option<TransitionState> = if found {
+        evaluate_transition(tl, active_idx, local_ns)?
+    } else {
+        .None
+    }
+
+    let active_cues: Vec<str> = []
+    for i in 0..tl.cues.len() {
+        let cue = tl.cues[i]
+        if cue.start_ns <= t_ns && t_ns < cue.end_ns {
+            active_cues.push(cue.id.clone())
+        }
+    }
+
+    let matching_markers: Vec<BeatMarker> = []
+    for i in 0..tl.beat_markers.len() {
+        let marker = tl.beat_markers[i]
+        if marker.t_ns == t_ns {
+            matching_markers.push(BeatMarker {
+                label: marker.label.clone(),
+                t_ns: marker.t_ns,
+                beat: marker.beat,
+            })
+        }
+    }
+
+    FrameSchedule {
+        active_scene: active_scene.id.clone(),
+        scene_index: active_idx,
+        local_ns: local_ns,
+        in_hold: in_hold,
+        transition: transition,
+        active_cues: active_cues,
+        beat_phase: beat_phase,
+        matching_markers: matching_markers,
+    }
+}
