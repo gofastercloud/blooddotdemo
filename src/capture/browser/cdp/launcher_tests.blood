@@ -87,13 +87,27 @@ test "build_launch_args enforces headless loopback invariants and rejects non-lo
     let no_dir = try { build_launch_args(LaunchConfig { user_data_dir: "  " })? }
     assert no_dir == .Err(.MissingUserDataDir)
 
-    let smuggled = try {
-        build_launch_args(LaunchConfig {
-            user_data_dir: "/tmp/cdp-profile-3",
-            extra_args: ["--remote-debugging-address=0.0.0.0"],
-        })?
+    for smuggled_flag in [
+        "--remote-debugging-address=0.0.0.0",
+        "-remote-debugging-address=0.0.0.0",
+        "-remote-debugging-address",
+        "-remote-debugging-port=9222",
+        "-user-data-dir=/tmp/evil-profile",
+        "-headless=new",
+        "-no-first-run",
+        "--remote-allow-origins=*",
+        "-remote-allow-origins=*",
+        "--remote-allow-origins",
+        "-remote-allow-origins",
+    ] {
+        let smuggled = try {
+            build_launch_args(LaunchConfig {
+                user_data_dir: "/tmp/cdp-profile-3",
+                extra_args: [smuggled_flag.clone()],
+            })?
+        }
+        assert smuggled == .Err(.ReservedLaunchFlag { flag: smuggled_flag.clone() })
     }
-    assert smuggled == .Err(.ReservedLaunchFlag { flag: "--remote-debugging-address=0.0.0.0" })
 }
 
 test "parse_devtools_listening_line allows loopback ws and rejects non-loopback or non-ws" {
@@ -140,6 +154,8 @@ priv struct MockProcessState {
     terminate_calls: u64,
     chunk_idx: u64,
     chunks: Vec<Vec<u8>>,
+    chunk_advance_ns: u64,
+    timeouts_seen: Vec<u64>,
     last_program: str,
     last_args: Vec<str>,
 }
@@ -150,17 +166,19 @@ priv enum BodyError {
 }
 
 priv service MockProcControl {
-    fn reset(chunks: Vec<Vec<u8>>);
-    fn stats() -> (u64, u64);
+    fn reset(chunks: Vec<Vec<u8>>, chunk_advance_ns: u64);
+    fn stats() -> (u64, u64, Vec<u64>);
 }
 
-priv layer MockProcLayer: MockBrowserProcess, MockProcControl {
+priv layer MockProcLayer: BrowserProcess, MockProcControl needs { std.sys.Clock.TestControl } {
     let state: std.sync.Shared<std.sync.Mutex<MockProcessState>> =
         std.sync.Shared.new_mutex<MockProcessState>(MockProcessState {
             spawn_calls: 0,
             terminate_calls: 0,
             chunk_idx: 0,
             chunks: [],
+            chunk_advance_ns: 0,
+            timeouts_seen: [],
             last_program: "",
             last_args: [],
         })
@@ -174,15 +192,20 @@ priv layer MockProcLayer: MockBrowserProcess, MockProcControl {
     }
     fn read_stderr_chunk(handle: u64, timeout_ns: u64) -> Vec<u8> fails { LaunchError } {
         let _ = handle
-        let _ = timeout_ns
-        state.with_mutex { s =>
+        let (chunk, advance_ns) = state.with_mutex { s =>
+            s.timeouts_seen.push(timeout_ns)
             if s.chunk_idx >= s.chunks.len() {
-                return []
+                let empty: Vec<u8> = []
+                return (empty, s.chunk_advance_ns)
             }
             let c = s.chunks[s.chunk_idx].clone()
             s.chunk_idx += 1
-            c
+            (c, s.chunk_advance_ns)
         }
+        if advance_ns > 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(advance_ns))
+        }
+        chunk
     }
     fn pid(handle: u64) -> u32 {
         let _ = handle
@@ -192,30 +215,37 @@ priv layer MockProcLayer: MockBrowserProcess, MockProcControl {
         let _ = handle
         state.with_mutex { s => s.terminate_calls += 1 }
     }
-    fn reset(chunks: Vec<Vec<u8>>) {
+    fn reset(chunks: Vec<Vec<u8>>, chunk_advance_ns: u64) {
         state.with_mutex { s =>
             s.spawn_calls = 0
             s.terminate_calls = 0
             s.chunk_idx = 0
             s.chunks = chunks.clone()
+            s.chunk_advance_ns = chunk_advance_ns
+            s.timeouts_seen = []
             s.last_program = ""
             s.last_args = []
         }
     }
-    fn stats() -> (u64, u64) {
-        state.with_mutex { s => (s.spawn_calls, s.terminate_calls) }
+    fn stats() -> (u64, u64, Vec<u64>) {
+        state.with_mutex { s => (s.spawn_calls, s.terminate_calls, s.timeouts_seen.clone()) }
     }
 }
 
 priv fn run_mock_lifecycle_test(
     chunks: Vec<Vec<u8>>,
     fail_body: bool,
-) -> (Result<str, str>, u64, u64) needs { std.sys.Fs, std.sys.Env } {
-    let cfg = LaunchConfig { user_data_dir: "/tmp/mock-profile" }
+    startup_timeout_ns: u64,
+    chunk_advance_ns: u64,
+) -> (Result<str, str>, u64, u64, Vec<u64>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl } {
+    let cfg = LaunchConfig {
+        user_data_dir: "/tmp/mock-profile",
+        startup_timeout_ns: startup_timeout_ns,
+    }
     provide { MockProcLayer } {
-        MockProcControl.reset(chunks)
+        MockProcControl.reset(chunks, chunk_advance_ns)
         let outcome: Result<str, str> = try {
-            .Ok(with_mock_browser_session<str, BodyError>(cfg, { sess =>
+            .Ok(with_browser_session<str, BodyError>(cfg, { sess =>
                 assert sess.pid == 4242
                 assert sess.endpoint.port == 41234
                 if fail_body {
@@ -227,20 +257,21 @@ priv fn run_mock_lifecycle_test(
             BodyError.IntentionalAbort => .Err("BodyError.IntentionalAbort"),
             e => .Err("${e}"),
         }
-        let (spawns, terms) = MockProcControl.stats()
-        (outcome, spawns, terms)
+        let (spawns, terms, timeouts) = MockProcControl.stats()
+        (outcome, spawns, terms, timeouts)
     }
 }
 
-test "with_mock_browser_session cleans up via defer on normal, body-error, and startup-error paths" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+test "with_browser_session cleans up via defer on normal, body-error, and startup-error paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         touch_memfs_file("/usr/bin/chromium")?
 
         let normal_chunks: Vec<Vec<u8>> = [
             std.bytes.of_str("Starting headless\nDevTools listening on "),
             std.bytes.of_str("ws://127.0.0.1:41234/devtools/browser/test\n"),
         ]
-        let (ok_res, ok_spawns, ok_terms) = run_mock_lifecycle_test(normal_chunks, false)
+        let (ok_res, ok_spawns, ok_terms, _) =
+            run_mock_lifecycle_test(normal_chunks, false, DEFAULT_STARTUP_TIMEOUT_NS, 0)
         assert ok_res == .Ok("ws://127.0.0.1:41234/devtools/browser/test")
         assert ok_spawns == 1
         assert ok_terms == 1
@@ -248,7 +279,8 @@ test "with_mock_browser_session cleans up via defer on normal, body-error, and s
         let err_chunks: Vec<Vec<u8>> = [
             std.bytes.of_str("DevTools listening on ws://127.0.0.1:41234/devtools/browser/test\n"),
         ]
-        let (body_err, err_spawns, err_terms) = run_mock_lifecycle_test(err_chunks, true)
+        let (body_err, err_spawns, err_terms, _) =
+            run_mock_lifecycle_test(err_chunks, true, DEFAULT_STARTUP_TIMEOUT_NS, 0)
         assert body_err.is_err()
         assert err_spawns == 1
         assert err_terms == 1
@@ -256,7 +288,8 @@ test "with_mock_browser_session cleans up via defer on normal, body-error, and s
         let bad_url_chunks: Vec<Vec<u8>> = [
             std.bytes.of_str("DevTools listening on ws://0.0.0.0:41234/devtools/browser/test\n"),
         ]
-        let (bad_res, bad_spawns, bad_terms) = run_mock_lifecycle_test(bad_url_chunks, false)
+        let (bad_res, bad_spawns, bad_terms, _) =
+            run_mock_lifecycle_test(bad_url_chunks, false, DEFAULT_STARTUP_TIMEOUT_NS, 0)
         assert bad_res.is_err()
         assert bad_spawns == 1
         assert bad_terms == 1
@@ -264,15 +297,55 @@ test "with_mock_browser_session cleans up via defer on normal, body-error, and s
         let eof_chunks: Vec<Vec<u8>> = [
             std.bytes.of_str("Chromium exited early\n"),
         ]
-        let (eof_res, eof_spawns, eof_terms) = run_mock_lifecycle_test(eof_chunks, false)
+        let (eof_res, eof_spawns, eof_terms, _) =
+            run_mock_lifecycle_test(eof_chunks, false, DEFAULT_STARTUP_TIMEOUT_NS, 0)
         assert eof_res.is_err()
         assert eof_spawns == 1
         assert eof_terms == 1
     }
 }
 
-test "with_browser_session fails cleanly under Process.Test without native spawn" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+test "with_browser_session bounds total stderr bytes and total startup deadline across multi-line stderr" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        touch_memfs_file("/usr/bin/chromium")?
+
+        // Multi-line stderr that drains after every newline must still hit MAX_STARTUP_STDERR_BYTES.
+        let line_bytes = std.bytes.Bytes.new()
+        for _ in 0..4095 {
+            line_bytes.push_byte(97)
+        }
+        line_bytes.push_byte(10)
+        let line_vec = std.bytes.Bytes.into_vec(move line_bytes)
+        let flood_chunks: Vec<Vec<u8>> = []
+        for _ in 0..33 {
+            flood_chunks.push(line_vec.clone())
+        }
+        let (flood_res, flood_spawns, flood_terms, _) =
+            run_mock_lifecycle_test(flood_chunks, false, DEFAULT_STARTUP_TIMEOUT_NS, 0)
+        assert flood_res == .Err("${LaunchError.StderrLimitExceeded { limit: MAX_STARTUP_STDERR_BYTES }}")
+        assert flood_spawns == 1
+        assert flood_terms == 1
+
+        // Multi-line stderr where each chunk advances the clock must shrink remaining timeout
+        // and fail with StartupTimeout once total elapsed time reaches startup_timeout_ns.
+        std.sys.Clock.Test.reset()
+        let slow_chunks: Vec<Vec<u8>> = [
+            std.bytes.of_str("line 1\n"),
+            std.bytes.of_str("line 2\n"),
+            std.bytes.of_str("line 3\n"),
+            std.bytes.of_str("DevTools listening on ws://127.0.0.1:41234/devtools/browser/late\n"),
+        ]
+        let (slow_res, slow_spawns, slow_terms, timeouts) =
+            run_mock_lifecycle_test(slow_chunks, false, 1_000_000_000, 400_000_000)
+        assert slow_res == .Err("${LaunchError.StartupTimeout}")
+        assert slow_spawns == 1
+        assert slow_terms == 1
+        assert timeouts == [1_000_000_000, 600_000_000, 200_000_000]
+    }
+}
+
+test "with_browser_session fails cleanly under SystemBrowserProcess and Process.Test without native spawn" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, SystemBrowserProcess } {
         touch_memfs_file("/usr/bin/chromium")?
         let res = try {
             with_browser_session<u32, BodyError>(

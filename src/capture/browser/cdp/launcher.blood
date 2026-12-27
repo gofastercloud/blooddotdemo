@@ -55,8 +55,8 @@ pub enum LaunchError {
     ProcessIo { message: str },
 }
 
-/// Mockable subprocess service for deterministic offline lifecycle testing.
-pub service MockBrowserProcess {
+/// Subprocess execution service for headless browser lifecycle management.
+pub service BrowserProcess {
     fn spawn(program: str, args: Vec<str>) -> u64 fails { LaunchError };
     fn read_stderr_chunk(handle: u64, timeout_ns: u64) -> Vec<u8> fails { LaunchError };
     fn pid(handle: u64) -> u32;
@@ -116,16 +116,30 @@ pub fn discover_browser_binary() -> DiscoveredBrowser needs { std.sys.Env, std.s
     fail .BrowserNotFound
 }
 
+priv fn strip_flag_prefix(arg: str) -> Option<str> {
+    if arg.starts_with("--") {
+        return .Some(arg[2..arg.len()].clone())
+    }
+    if arg.starts_with("-") {
+        return .Some(arg[1..arg.len()].clone())
+    }
+    .None
+}
+
 priv fn is_reserved_flag(arg: str) -> bool {
-    let prefixes = [
-        "--headless",
-        "--remote-debugging-address",
-        "--remote-debugging-port",
-        "--user-data-dir",
-        "--no-first-run",
+    let .Some(name) = strip_flag_prefix(arg) else {
+        return false
+    }
+    let reserved = [
+        "headless",
+        "remote-debugging-address",
+        "remote-debugging-port",
+        "remote-allow-origins",
+        "user-data-dir",
+        "no-first-run",
     ]
-    for p in prefixes {
-        if arg == p || arg.starts_with("${p}=") {
+    for p in reserved {
+        if name == p || name.starts_with("${p}=") {
             return true
         }
     }
@@ -246,6 +260,7 @@ priv fn read_child_stderr_chunk(mut child: std.sys.IoChild, timeout_ns: u64) -> 
 
 priv fn step_devtools_buffer(
     mut buf: std.bytes.Bytes,
+    mut total_bytes: u64,
     chunk: Vec<u8>,
 ) -> Option<CdpEndpoint> fails { LaunchError } {
     if chunk.is_empty() {
@@ -259,44 +274,135 @@ priv fn step_devtools_buffer(
         }
         fail .MissingDevToolsUrl
     }
-    if buf.len() + chunk.len() > MAX_STARTUP_STDERR_BYTES {
+    if chunk.len() > MAX_STARTUP_STDERR_BYTES - total_bytes {
         fail .StderrLimitExceeded { limit: MAX_STARTUP_STDERR_BYTES }
     }
+    total_bytes += chunk.len()
     buf.push_bytes(chunk.view_of())
     drain_complete_lines(mut buf)?
 }
 
-/// Launches a headless browser via `std.sys.Process`, waits for its
-/// loopback-validated DevTools URL, and guarantees child process termination
-/// via `defer` on both normal and error return paths.
+priv fn release_children(
+    move children: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.IoChild>>>>,
+) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move children, { move v =>
+        v.drain_with { move opt =>
+            match opt {
+                .Some(child) => std.sys.IoChild.abort(move child),
+                .None => (),
+            }
+        }
+    })
+}
+
+priv fn take_child(
+    children: view std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.IoChild>>>>,
+    handle: u64,
+) -> Option<std.sys.IoChild> {
+    children.with_mutex { list =>
+        if handle >= list.len() {
+            return .None
+        }
+        std.mem.replace<Option<std.sys.IoChild>>(mut list[handle], .None)
+    }
+}
+
+priv fn put_child(
+    children: view std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.IoChild>>>>,
+    handle: u64,
+    move child: std.sys.IoChild,
+) needs { std.sys.Process } {
+    let leftover = children.with_mutex { list =>
+        if handle < list.len() {
+            std.mem.replace<Option<std.sys.IoChild>>(mut list[handle], Option.Some(move child))
+        } else {
+            Option.Some(move child)
+        }
+    }
+    match leftover {
+        .Some(prev) => std.sys.IoChild.abort(move prev),
+        .None => (),
+    }
+}
+
+/// Live `BrowserProcess` layer backed by `std.sys.Process` (`std.sys.spawn_io`).
+pub layer SystemBrowserProcess: BrowserProcess needs { std.sys.Process } {
+    let children: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.IoChild>>>> =
+        std.sync.Shared.new_mutex<Vec<Option<std.sys.IoChild>>>(Vec.new_linear<Option<std.sys.IoChild>>())
+    defer release_children(move children)
+
+    fn spawn(program: str, args: Vec<str>) -> u64 fails { LaunchError } {
+        let cmd = std.sys.command(program)
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: false,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            e => fail .SpawnFailed { message: e.kind.message() }
+        }
+        children.with_mutex { list =>
+            let handle = list.len()
+            list.push_linear(.Some(move child))
+            handle
+        }
+    }
+
+    fn read_stderr_chunk(handle: u64, timeout_ns: u64) -> Vec<u8> fails { LaunchError } {
+        let .Some(child) = take_child(children, handle) else {
+            fail .ProcessIo { message: "invalid browser process handle" }
+        }
+        let res = try { read_child_stderr_chunk(mut child, timeout_ns)? }
+        put_child(children, handle, move child)
+        res?
+    }
+
+    fn pid(handle: u64) -> u32 {
+        let .Some(child) = take_child(children, handle) else {
+            return 0
+        }
+        let p = child.pid()
+        put_child(children, handle, move child)
+        p
+    }
+
+    fn terminate(handle: u64) {
+        if take_child(children, handle) is .Some(child) {
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+/// Launches a headless browser via `BrowserProcess`, waits for its
+/// loopback-validated DevTools URL within a total startup deadline and stderr
+/// byte budget, and guarantees child process termination via `defer` on both
+/// normal and error return paths.
 pub fn with_browser_session<R, E>(
     config: LaunchConfig,
     body: (BrowserSession) -> R fails E,
-) -> R needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { LaunchError, E } {
+) -> R needs { BrowserProcess, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { LaunchError, E } {
     let browser = resolve_browser(config)?
     let args = build_launch_args(config)?
-    let cmd = std.sys.command(browser.path)
-    for a in args {
-        std.sys.arg(mut cmd, a)
-    }
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: false,
-        detached: false,
-    }
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        e => fail .SpawnFailed { message: e.kind.message() }
-    }
-    let pid = child.pid()
-    defer std.sys.IoChild.abort(move child)
+    let handle = BrowserProcess.spawn(browser.path, args)?
+    defer BrowserProcess.terminate(handle)
 
+    let timer = std.time.Timer.start()
     let buf = std.bytes.Bytes.new()
+    let total_stderr_bytes: u64 = 0
     let endpoint = loop {
-        let chunk = read_child_stderr_chunk(mut child, config.startup_timeout_ns)?
-        if step_devtools_buffer(mut buf, chunk)? is .Some(ep) {
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= config.startup_timeout_ns {
+            fail .StartupTimeout
+        }
+        let remaining_ns = config.startup_timeout_ns - elapsed
+        let chunk = BrowserProcess.read_stderr_chunk(handle, remaining_ns)?
+        if step_devtools_buffer(mut buf, mut total_stderr_bytes, chunk)? is .Some(ep) {
             break ep
         }
     }
@@ -304,34 +410,7 @@ pub fn with_browser_session<R, E>(
     let session = BrowserSession {
         browser: browser,
         endpoint: endpoint,
-        pid: pid,
-    }
-    body(session)?
-}
-
-/// Launches a headless browser using `MockBrowserProcess` for deterministic
-/// offline lifecycle and `defer` cleanup verification.
-pub fn with_mock_browser_session<R, E>(
-    config: LaunchConfig,
-    body: (BrowserSession) -> R fails E,
-) -> R needs { MockBrowserProcess, std.sys.Fs, std.sys.Env } fails { LaunchError, E } {
-    let browser = resolve_browser(config)?
-    let args = build_launch_args(config)?
-    let handle = MockBrowserProcess.spawn(browser.path, args)?
-    defer MockBrowserProcess.terminate(handle)
-
-    let buf = std.bytes.Bytes.new()
-    let endpoint = loop {
-        let chunk = MockBrowserProcess.read_stderr_chunk(handle, config.startup_timeout_ns)?
-        if step_devtools_buffer(mut buf, chunk)? is .Some(ep) {
-            break ep
-        }
-    }
-
-    let session = BrowserSession {
-        browser: browser,
-        endpoint: endpoint,
-        pid: MockBrowserProcess.pid(handle),
+        pid: BrowserProcess.pid(handle),
     }
     body(session)?
 }
