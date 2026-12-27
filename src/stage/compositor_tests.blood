@@ -1,0 +1,361 @@
+/// Integration, determinism, and security-ordering tests for `src/stage/layout.blood`
+/// and `src/stage/compositor.blood`.
+namespace blooddotdemo
+
+priv fn approx_eq_comp(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn make_comp_plate(width: u64, height: u64, px: LinearPixel) -> LinearBuffer {
+    linear_buffer_filled(width, height, px) catch {
+        _ => {
+            assert(false)
+            LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+}
+
+priv fn make_checker_secret_plate(width: u64, height: u64) -> LinearBuffer {
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let in_x = x >= width / 4 && x < (width * 3) / 4
+            let in_y = y >= height / 4 && y < (height * 3) / 4
+            if in_x && in_y {
+                let v = if ((x + y) % 2) == 0 { 1.0 } else { 0.0 }
+                pixels.push(LinearPixel { r: v, g: v, b: v, a: 1.0 })
+            } else {
+                pixels.push(LinearPixel { r: 0.15, g: 0.35, b: 0.75, a: 1.0 })
+            }
+        }
+    }
+    LinearBuffer { width: width, height: height, pixels: pixels }
+}
+
+priv fn make_default_scene(width: u64, height: u64) -> StageScene {
+    StageScene {
+        width: width,
+        height: height,
+        background: LinearPixel { r: 0.02, g: 0.02, b: 0.03, a: 1.0 },
+        slabs: [],
+        camera: camera_rig_new([]),
+        spotlights: [],
+        callouts: [],
+        pips: [],
+        cursor: .None,
+        cursor_z_order: 100,
+        shutter: shutter_config_default_180(5, 100.0),
+    }
+}
+
+priv fn assert_buffers_bit_identical(a: LinearBuffer, b: LinearBuffer) {
+    assert(a.width == b.width)
+    assert(a.height == b.height)
+    assert(a.pixels.len() == b.pixels.len())
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        assert(pa.r == pb.r)
+        assert(pa.g == pb.g)
+        assert(pa.b == pb.b)
+        assert(pa.a == pb.a)
+    }
+}
+
+priv fn rendered_frame_peak_luminance(buf: LinearBuffer) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..buf.pixels.len() {
+        let lum = linear_luminance(buf.pixels[i])
+        if lum > peak {
+            peak = lum
+        }
+    }
+    peak
+}
+
+test "privacy-blurred source pixels never leak under aggressive camera zoom, pan, and 2.5D tilt" {
+    let plate = make_checker_secret_plate(48, 48)
+    let style = slab_style_default(.Frameless, 80.0, 60.0, 60.0, 60.0)
+    let slab = StageSlab {
+        id: "secret-slab",
+        plate: plate,
+        privacy_rects: [privacy_blur_rect_new(0.25, 0.25, 0.5, 0.5, 4.0)],
+        style: style,
+        z_order: 0,
+    }
+
+    // Aggressive camera zoom (3.5x), pan onto slab centre, and 2.5D tilt.
+    let cam_kf = CameraKeyframe {
+        t_ns: 0,
+        pan_x: 80.0,
+        pan_y: 60.0,
+        zoom: 3.5,
+        dolly: 120.0,
+        tilt_x: 0.32,
+        tilt_y: -0.22,
+        focus_depth: 1.0,
+        curve: .Step,
+    }
+
+    let scene = make_default_scene(160, 120)
+    scene.slabs = [slab]
+    scene.camera = camera_rig_new([cam_kf])
+
+    let res = compose_stage_frame(scene, 0, 16_666_667) catch {
+        _ => {
+            assert(false)
+            StageFrame {
+                frame: make_comp_plate(1, 1, linear_pixel_zero()),
+                layout: layout_snapshot_empty(0, 1, 1, camera_rig_evaluate(camera_rig_new([]), 0)),
+                shutter_taps_used: 0,
+            }
+        }
+    }
+
+    // Central zoomed/tilted region around (80, 60) must contain only smoothed mid-grey values,
+    // never unblurred binary 0.0 or 1.0 checkerboard pixels.
+    for y in 52..68 {
+        for x in 72..88 {
+            let px = res.frame.pixels[y * 160 + x]
+            assert(px.r > 0.2 && px.r < 0.8)
+            assert(px.g > 0.2 && px.g < 0.8)
+            assert(px.b > 0.2 && px.b < 0.8)
+        }
+    }
+}
+
+test "arbitrary out-of-order t_ns renders are bit-identical" {
+    let plate = make_comp_plate(32, 24, LinearPixel { r: 0.2, g: 0.6, b: 0.9, a: 1.0 })
+    let style = slab_style_default(.BrowserMac, 80.0, 60.0, 80.0, 50.0)
+    let slab = StageSlab {
+        id: "app",
+        plate: plate,
+        privacy_rects: [],
+        style: style,
+        z_order: 1,
+    }
+
+    let rig = camera_rig_new([
+        camera_keyframe_new(0, 80.0, 60.0, 1.0, .Linear),
+        camera_keyframe_new(500_000_000, 100.0, 55.0, 1.4, .Spring {
+            stiffness: 180.0,
+            damping: 20.0,
+            mass: 1.0,
+        }),
+    ])
+
+    let cursor = CursorTrack {
+        keyframes: [
+            CursorKeyframe { t_ns: 0, x: 40.0, y: 40.0, curve: .Linear, glow: 0.5 },
+            CursorKeyframe { t_ns: 500_000_000, x: 110.0, y: 80.0, curve: .Whip, glow: 1.0 },
+        ],
+        clicks: [
+            ClickEvent {
+                t_ns: 200_000_000,
+                x: 75.0,
+                y: 60.0,
+                duration_ns: 300_000_000,
+                max_radius_px: 18.0,
+                color: LinearPixel { r: 1.0, g: 0.8, b: 0.2, a: 1.0 },
+            },
+        ],
+        scale: 1.0,
+        glow_color: LinearPixel { r: 0.3, g: 0.7, b: 1.0, a: 0.8 },
+    }
+
+    let scene = make_default_scene(160, 120)
+    scene.slabs = [slab]
+    scene.camera = rig
+    scene.cursor = .Some(cursor)
+    scene.shutter = shutter_config_default_180(3, 50.0)
+
+    let dt: i64 = 16_666_667
+    let t0: i64 = 0
+    let t1: i64 = 250_000_000
+    let t2: i64 = 500_000_000
+
+    let f0_a = compose_stage_frame(scene, t0, dt) catch { _ => { assert(false); return } }
+    let f1_a = compose_stage_frame(scene, t1, dt) catch { _ => { assert(false); return } }
+    let f2_a = compose_stage_frame(scene, t2, dt) catch { _ => { assert(false); return } }
+
+    // Scrambled evaluation order: t2 -> t0 -> t1.
+    let f2_b = compose_stage_frame(scene, t2, dt) catch { _ => { assert(false); return } }
+    let f0_b = compose_stage_frame(scene, t0, dt) catch { _ => { assert(false); return } }
+    let f1_b = compose_stage_frame(scene, t1, dt) catch { _ => { assert(false); return } }
+
+    assert_buffers_bit_identical(f0_a.frame, f0_b.frame)
+    assert_buffers_bit_identical(f1_a.frame, f1_b.frame)
+    assert_buffers_bit_identical(f2_a.frame, f2_b.frame)
+    assert(f0_a.layout == f0_b.layout)
+    assert(f1_a.layout == f1_b.layout)
+    assert(f2_a.layout == f2_b.layout)
+}
+
+test "shutter blur activates above velocity threshold and short-circuits below it" {
+    let plate = make_comp_plate(16, 16, LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    let style = slab_style_default(.Frameless, 280.0, 40.0, 30.0, 30.0)
+    let slab = StageSlab {
+        id: "mover",
+        plate: plate,
+        privacy_rects: [],
+        style: style,
+        z_order: 0,
+    }
+
+    // Stationary on [0, 500ms], then fast pan (800 px/s) on [500ms, 1000ms].
+    let rig = camera_rig_new([
+        camera_keyframe_new(0, 80.0, 40.0, 1.0, .Linear),
+        camera_keyframe_new(500_000_000, 80.0, 40.0, 1.0, .Linear),
+        camera_keyframe_new(1_000_000_000, 480.0, 40.0, 1.0, .Linear),
+    ])
+
+    let scene = make_default_scene(160, 80)
+    scene.slabs = [slab]
+    scene.camera = rig
+    scene.shutter = shutter_config_default_180(5, 100.0)
+
+    let dt: i64 = 33_333_333
+
+    // Below threshold at t = 250ms: must short-circuit to 1 tap.
+    let still_res = compose_stage_frame(scene, 250_000_000, dt) catch { _ => { assert(false); return } }
+    assert(still_res.shutter_taps_used == 1)
+
+    // Above threshold at t = 750ms: must use 5 Hann taps.
+    let fast_res = compose_stage_frame(scene, 750_000_000, dt) catch { _ => { assert(false); return } }
+    assert(fast_res.shutter_taps_used == 5)
+
+    // Compare against a 1-tap reference at the exact same timestamp t = 750ms.
+    scene.shutter = shutter_config_default_180(5, 10_000.0)
+    let ref_res = compose_stage_frame(scene, 750_000_000, dt) catch { _ => { assert(false); return } }
+    assert(ref_res.shutter_taps_used == 1)
+
+    // Multi-tap shutter blur must differ from the 1-tap frame along motion edges.
+    let diff_count: u64 = 0
+    for i in 0..fast_res.frame.pixels.len() {
+        if std.f64.abs(fast_res.frame.pixels[i].r - ref_res.frame.pixels[i].r) > 1.0e-4 {
+            diff_count += 1
+        }
+    }
+    assert(diff_count > 0)
+}
+
+test "cursor velocity alone triggers shutter blur when camera is stationary" {
+    let cursor = CursorTrack {
+        keyframes: [
+            CursorKeyframe { t_ns: 0, x: 20.0, y: 40.0, curve: .Linear, glow: 0.0 },
+            CursorKeyframe { t_ns: 500_000_000, x: 140.0, y: 40.0, curve: .Linear, glow: 0.0 },
+        ],
+        clicks: [],
+        scale: 1.0,
+        glow_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+    }
+    let scene = make_default_scene(160, 80)
+    scene.cursor = .Some(cursor)
+    // Cursor speed is 240 px/s > 100 px/s threshold.
+    scene.shutter = shutter_config_default_180(5, 100.0)
+
+    let res = compose_stage_frame(scene, 250_000_000, 33_333_333) catch { _ => { assert(false); return } }
+    assert(res.shutter_taps_used == 5)
+}
+
+test "zero-render LayoutSnapshot matches rendered bounds, clipping, and peak luminance" {
+    let hdr_plate = make_comp_plate(24, 24, LinearPixel { r: 2.0, g: 1.5, b: 1.0, a: 1.0 })
+    let slab_style = slab_style_default(.Frameless, 90.0, 60.0, 60.0, 40.0)
+    let slab = StageSlab {
+        id: "hero-slab",
+        plate: hdr_plate,
+        privacy_rects: [],
+        style: slab_style,
+        z_order: 1,
+    }
+
+    let callout = CalloutBox {
+        x: 70.0,
+        y: 50.0,
+        width: 50.0,
+        height: 30.0,
+        corner_radius: 4.0,
+        border_thickness: 2.0,
+        border_color: LinearPixel { r: 0.2, g: 0.8, b: 0.4, a: 1.0 },
+        fill_color: LinearPixel { r: 0.1, g: 0.2, b: 0.3, a: 0.8 },
+        shadow_opacity: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_spread_near: 0.0,
+        shadow_spread_far: 0.0,
+        opacity: 1.0,
+    }
+
+    let clipped_pip_src = make_comp_plate(16, 16, LinearPixel { r: 0.4, g: 0.4, b: 0.4, a: 1.0 })
+    let clipped_pip = PipOverlay {
+        x: 150.0,
+        y: 95.0,
+        width: 30.0,
+        height: 30.0,
+        corner_radius: 4.0,
+        border_thickness: 1.0,
+        border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+        shadow_opacity: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_spread_near: 0.0,
+        shadow_spread_far: 0.0,
+        opacity: 1.0,
+    }
+
+    let scene = make_default_scene(180, 120)
+    scene.camera = camera_rig_new([camera_keyframe_new(0, 90.0, 60.0, 1.0, .Step)])
+    scene.slabs = [slab]
+    scene.callouts = [StageCallout { id: "note", callout: callout, z_order: 2, camera_space: false }]
+    scene.pips = [StagePip { id: "cam-pip", source: clipped_pip_src, privacy_rects: [], pip: clipped_pip, z_order: 3 }]
+    scene.shutter = shutter_config_default_180(1, 100.0)
+
+    let snap = compute_layout_snapshot(scene, 0) catch { _ => { assert(false); return } }
+    let composed = compose_stage_frame(scene, 0, 16_666_667) catch { _ => { assert(false); return } }
+
+    assert(snap == composed.layout)
+    assert(snap.elements.len() == 3)
+
+    // Element 0: hero-slab centred at (90, 60) with size 60x40 -> [60, 40, 120, 80].
+    let e_slab = snap.elements[0]
+    assert(e_slab.kind == .Slab)
+    assert(!e_slab.clipped)
+    assert(approx_eq_comp(e_slab.bounds.min_x, 60.0, 1.0e-6))
+    assert(approx_eq_comp(e_slab.bounds.min_y, 40.0, 1.0e-6))
+    assert(approx_eq_comp(e_slab.bounds.max_x, 120.0, 1.0e-6))
+    assert(approx_eq_comp(e_slab.bounds.max_y, 80.0, 1.0e-6))
+
+    // Element 1: callout overlaps hero-slab.
+    let e_callout = snap.elements[1]
+    assert(e_callout.kind == .Callout)
+    assert(element_bounds_overlaps(e_slab.bounds, e_callout.bounds))
+
+    // Element 2: PiP extends past y=120 -> clipped == true.
+    let e_pip = snap.elements[2]
+    assert(e_pip.kind == .Pip)
+    assert(e_pip.clipped)
+
+    // Snapshot peak luminance matches rendered frame's actual peak luminance.
+    let rendered_peak = rendered_frame_peak_luminance(composed.frame)
+    assert(approx_eq_comp(snap.peak_luminance, rendered_peak, 1.0e-3))
+}
+
+test "compositor fails closed on invalid dimensions, non-finite background, and invalid privacy rect" {
+    let bad_dim = make_default_scene(0, 100)
+    let r1 = try compose_stage_frame(bad_dim, 0, 16_666_667)
+    assert(r1.is_err())
+
+    let bad_bg = make_default_scene(64, 64)
+    bad_bg.background = LinearPixel { r: std.f64.NAN, g: 0.0, b: 0.0, a: 1.0 }
+    let r2 = try compute_layout_snapshot(bad_bg, 0)
+    assert(r2.is_err())
+
+    let bad_priv_scene = make_default_scene(64, 64)
+    bad_priv_scene.slabs = [StageSlab {
+        id: "bad-priv",
+        plate: make_comp_plate(16, 16, linear_pixel_zero()),
+        privacy_rects: [privacy_blur_rect_new(0.5, 0.5, -0.2, 0.2, 4.0)],
+        style: slab_style_default(.Frameless, 32.0, 32.0, 16.0, 16.0),
+        z_order: 0,
+    }]
+    let r3 = try compose_stage_frame(bad_priv_scene, 0, 16_666_667)
+    assert(r3.is_err())
+}
