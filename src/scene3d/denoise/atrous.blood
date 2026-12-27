@@ -28,6 +28,10 @@ pub fn atrous_config_default() -> AtrousConfig {
     }
 }
 
+priv fn sanitise_finite_f64(x: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { 0.0 }
+}
+
 priv fn sanitise_nonneg_f64(x: f64) -> f64 {
     if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 }
 }
@@ -86,9 +90,9 @@ priv fn edge_stopping_weight(
         1.0
     }
 
-    let dar = ap.albedo_r.to_f64() - aq.albedo_r.to_f64()
-    let dag = ap.albedo_g.to_f64() - aq.albedo_g.to_f64()
-    let dab = ap.albedo_b.to_f64() - aq.albedo_b.to_f64()
+    let dar = sanitise_finite_f64(ap.albedo_r.to_f64()) - sanitise_finite_f64(aq.albedo_r.to_f64())
+    let dag = sanitise_finite_f64(ap.albedo_g.to_f64()) - sanitise_finite_f64(aq.albedo_g.to_f64())
+    let dab = sanitise_finite_f64(ap.albedo_b.to_f64()) - sanitise_finite_f64(aq.albedo_b.to_f64())
     let d_alb = dar * dar + dag * dag + dab * dab
     let w_a = if sigma_albedo > 0.0 {
         gaussian_weight(d_alb, 2.0 * sigma_albedo * sigma_albedo + 1.0e-6)
@@ -96,9 +100,9 @@ priv fn edge_stopping_weight(
         1.0
     }
 
-    let dnx = ap.normal_x.to_f64() - aq.normal_x.to_f64()
-    let dny = ap.normal_y.to_f64() - aq.normal_y.to_f64()
-    let dnz = ap.normal_z.to_f64() - aq.normal_z.to_f64()
+    let dnx = sanitise_finite_f64(ap.normal_x.to_f64()) - sanitise_finite_f64(aq.normal_x.to_f64())
+    let dny = sanitise_finite_f64(ap.normal_y.to_f64()) - sanitise_finite_f64(aq.normal_y.to_f64())
+    let dnz = sanitise_finite_f64(ap.normal_z.to_f64()) - sanitise_finite_f64(aq.normal_z.to_f64())
     let d_nrm = dnx * dnx + dny * dny + dnz * dnz
     let w_n = if sigma_normal > 0.0 {
         gaussian_weight(d_nrm, 2.0 * sigma_normal * sigma_normal + 1.0e-6)
@@ -106,7 +110,7 @@ priv fn edge_stopping_weight(
         1.0
     }
 
-    let dd = ap.depth.to_f64() - aq.depth.to_f64()
+    let dd = sanitise_finite_f64(ap.depth.to_f64()) - sanitise_finite_f64(aq.depth.to_f64())
     let d_dep = dd * dd
     let p_dep = sanitise_nonneg_f64(ap.depth.to_f64())
     let w_d = if sigma_depth > 0.0 {

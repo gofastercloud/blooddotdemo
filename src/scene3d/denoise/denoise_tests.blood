@@ -250,6 +250,7 @@ test "retina temporal accumulation stabilises noise and clips ghosting" {
     // Accumulate 4 frames of spatial+temporal checkerboard +/-0.3 noise around 0.6.
     let pre_hist: Option<blooddotdemo.scene3d.trace.HdrFrame> = .None
     let post_hist: Option<blooddotdemo.scene3d.trace.HdrFrame> = .None
+    let first_cur = new_uniform_frame(w, h, 0.0, 0.0, 0.0)
     let last_frame = new_uniform_frame(w, h, 0.0, 0.0, 0.0)
 
     for f in 0..4 {
@@ -266,6 +267,9 @@ test "retina temporal accumulation stabilises noise and clips ghosting" {
                 }
             }
         }
+        if f == 0 {
+            first_cur = cur.clone()
+        }
         let res = retina_denoise(cur, pre_hist, post_hist, cfg)
         assert_frame_finite_nonneg(res.frame)
         pre_hist = .Some(res.pre_history)
@@ -275,6 +279,13 @@ test "retina temporal accumulation stabilises noise and clips ghosting" {
 
     let centre_r = last_frame.pixels[5 * w + 5].r.to_f64()
     assert(centre_r > 0.48 && centre_r < 0.72)
+
+    // Multi-frame Retina accumulation must reduce variance strictly below a single spatial pass.
+    let single_spatial = atrous_denoise(first_cur, cfg.spatial)
+    let var_single = region_luminance_variance(single_spatial, 2, 2, w - 2, h - 2)
+    let var_accum = region_luminance_variance(last_frame, 2, 2, w - 2, h - 2)
+    assert(var_single > 1.0e-5)
+    assert(var_accum < var_single * 0.5)
 
     // Sudden step change to 2.0 everywhere: 3x3 colour-box clamping clips old history so ghosting is suppressed.
     let step_frame = new_uniform_frame(w, h, 2.0, 2.0, 2.0)
@@ -304,4 +315,71 @@ test "exact mode bypasses spatial and temporal filtering bit-identically" {
     r_cfg.exact = true
     let r_res = retina_denoise(raw, .Some(prev.clone()), .Some(prev), r_cfg)
     assert_frames_bit_identical(raw, r_res.frame)
+}
+
+test "temporal blend shifts toward in-box previous and clips out-of-box history" {
+    let w: u64 = 5
+    let h: u64 = 5
+    let cur = new_uniform_frame(w, h, 0.5, 0.5, 0.5)
+    for y in 0..h {
+        for x in 0..w {
+            let v: f32 = if ((x + y) % 2) == 0 { 0.2 } else { 0.8 }
+            cur.pixels[y * w + x] = blooddotdemo.scene3d.trace.HdrPixel { r: v, g: v, b: v, a: 1.0 }
+        }
+    }
+    // Centre (2, 2) = 0.5 with 4 neighbours at 0.2 and 4 at 0.8 -> mean 0.5, std ~0.283,
+    // giving 3x3 colour box [~0.076, ~0.924] at gamma 1.5.
+    let idx = 2 * w + 2
+    cur.pixels[idx] = blooddotdemo.scene3d.trace.HdrPixel { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
+
+    let tcfg = temporal_config_default()
+    tcfg.clamp_fireflies = false
+
+    let out_none = temporal_blend(cur, .None, tcfg)
+    assert_frame_finite_nonneg(out_none)
+    let none_r = out_none.pixels[idx].r.to_f64()
+    assert(none_r > 0.49 && none_r < 0.51)
+
+    // In-box previous (0.2) must pull output strictly toward 0.2 compared to .None.
+    let prev_in = new_uniform_frame(w, h, 0.2, 0.2, 0.2)
+    let out_in = temporal_blend(cur, .Some(prev_in), tcfg)
+    assert_frame_finite_nonneg(out_in)
+    let in_r = out_in.pixels[idx].r.to_f64()
+    assert(in_r < none_r - 0.15)
+    assert(in_r < 0.30)
+
+    // Out-of-box previous (10.0) must pull output above .None (showing history is used)
+    // while remaining clipped to the 3x3 colour box (< 0.95, far below unclipped 8.1).
+    let prev_far = new_uniform_frame(w, h, 10.0, 10.0, 10.0)
+    let out_far = temporal_blend(cur, .Some(prev_far), tcfg)
+    assert_frame_finite_nonneg(out_far)
+    let far_r = out_far.pixels[idx].r.to_f64()
+    assert(far_r > none_r + 0.20)
+    assert(far_r < 0.95)
+}
+
+test "denoise sanitises non-finite AOVs and non-finite pixels when firefly clamping is off" {
+    let w: u64 = 4
+    let h: u64 = 4
+    let frame = new_uniform_frame(w, h, 0.5, 0.5, 0.5)
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let nan_f32: f32 = zero / zero
+    let neg_inf_f32: f32 = -one / zero
+    frame.pixels[0] = blooddotdemo.scene3d.trace.HdrPixel {
+        r: nan_f32, g: -2.0, b: neg_inf_f32, a: 2.5,
+    }
+    frame.aovs[0] = blooddotdemo.scene3d.trace.AovPixel {
+        albedo_r: nan_f32, albedo_g: 0.5, albedo_b: 0.5,
+        normal_x: nan_f32, normal_y: 1.0, normal_z: 0.0,
+        depth: nan_f32,
+    }
+
+    let tcfg = temporal_config_default()
+    tcfg.clamp_fireflies = false
+    let t_out = temporal_blend(frame, .None, tcfg)
+    assert_frame_finite_nonneg(t_out)
+
+    let a_out = atrous_denoise(frame, atrous_config_default())
+    assert_frame_finite_nonneg(a_out)
 }

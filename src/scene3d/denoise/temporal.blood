@@ -115,34 +115,37 @@ priv fn clamp_firefly_pixels(
                 dy += 1
             }
 
+            let scale: f64 = 1.0
             if nb_count > 0.0 && lum_p > 1.0e-6 {
                 let nb_mean = nb_sum / nb_count
                 let lum_cap = std.num.max(nb_max, nb_mean * thresh) + 0.05
                 if lum_p > lum_cap {
-                    let scale = lum_cap / lum_p
-                    out.push(blooddotdemo.scene3d.trace.HdrPixel {
-                        r: (pr * scale).to_f32(),
-                        g: (pg * scale).to_f32(),
-                        b: (pb * scale).to_f32(),
-                        a: sanitise_alpha_f32(cp.a),
-                    })
-                } else {
-                    out.push(blooddotdemo.scene3d.trace.HdrPixel {
-                        r: pr.to_f32(),
-                        g: pg.to_f32(),
-                        b: pb.to_f32(),
-                        a: sanitise_alpha_f32(cp.a),
-                    })
+                    scale = lum_cap / lum_p
                 }
-            } else {
-                out.push(blooddotdemo.scene3d.trace.HdrPixel {
-                    r: pr.to_f32(),
-                    g: pg.to_f32(),
-                    b: pb.to_f32(),
-                    a: sanitise_alpha_f32(cp.a),
-                })
             }
+            out.push(blooddotdemo.scene3d.trace.HdrPixel {
+                r: (pr * scale).to_f32(),
+                g: (pg * scale).to_f32(),
+                b: (pb * scale).to_f32(),
+                a: sanitise_alpha_f32(cp.a),
+            })
         }
+    }
+    out
+}
+
+priv fn sanitise_pixels(
+    pixels: Vec<blooddotdemo.scene3d.trace.HdrPixel>,
+) -> Vec<blooddotdemo.scene3d.trace.HdrPixel> {
+    let out: Vec<blooddotdemo.scene3d.trace.HdrPixel> = Vec.with_capacity<blooddotdemo.scene3d.trace.HdrPixel>(pixels.len())
+    for i in 0..pixels.len() {
+        let p = pixels[i]
+        out.push(blooddotdemo.scene3d.trace.HdrPixel {
+            r: sanitise_nonneg_f64(p.r.to_f64()).to_f32(),
+            g: sanitise_nonneg_f64(p.g.to_f64()).to_f32(),
+            b: sanitise_nonneg_f64(p.b.to_f64()).to_f32(),
+            a: sanitise_alpha_f32(p.a),
+        })
     }
     out
 }
@@ -168,7 +171,7 @@ pub fn temporal_blend(
     let clamped_cur = if config.clamp_fireflies {
         clamp_firefly_pixels(current.pixels, w, h, config.firefly_threshold)
     } else {
-        current.pixels.clone()
+        sanitise_pixels(current.pixels)
     }
 
     let .Some(prev) = previous else {
