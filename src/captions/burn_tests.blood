@@ -1,0 +1,225 @@
+/// Unit tests for pure antialiased burned-in caption layout and rendering.
+namespace blooddotdemo.captions
+
+fn new_test_canvas(width: u64, height: u64, bg: blooddotdemo.render.LinearRgba) -> blooddotdemo.render.LinearCanvas {
+    let total = width * height
+    let pixels = Vec.filled(total, bg)
+    blooddotdemo.render.LinearCanvas { width: width, height: height, pixels: pixels }
+}
+
+fn new_cue_item(
+    index: u64,
+    cue_id: str,
+    start_ns: u64,
+    end_ns: u64,
+    lines_text: Vec<str>,
+) -> CaptionCue {
+    let wrapped: Vec<WrappedLine> = []
+    let max_c: u64 = 0
+    for i in 0..lines_text.len() {
+        let t = lines_text[i].clone()
+        let cc: u64 = 0
+        for _ in t.chars() { cc += 1 }
+        if cc > max_c { max_c = cc }
+        wrapped.push(WrappedLine { text: t.clone(), char_count: cc, byte_len: t.len() })
+    }
+    let lc = wrapped.len()
+    CaptionCue {
+        index: index,
+        cue_id: cue_id.clone(),
+        step_id: "step_1",
+        subcue_index: 0,
+        subcue_count: 1,
+        start_ns: start_ns,
+        end_ns: end_ns,
+        layout: CaptionLineLayout {
+            lines: wrapped,
+            max_line_chars: max_c,
+            line_count: lc,
+        },
+    }
+}
+
+fn canvases_bit_identical(a: blooddotdemo.render.LinearCanvas, b: blooddotdemo.render.LinearCanvas) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa.r != pb.r || pa.g != pb.g || pa.b != pb.b || pa.a != pb.a {
+            return false
+        }
+    }
+    true
+}
+
+test "active cue lookup uses half-open intervals and handles gaps" {
+    let cues: Vec<CaptionCue> = [
+        new_cue_item(1, "c1", 1_000_000_000, 2_000_000_000, ["First line"]),
+        new_cue_item(2, "c2", 2_000_000_000, 3_500_000_000, ["Second line"]),
+        new_cue_item(3, "c3", 4_000_000_000, 5_000_000_000, ["Third line"]),
+    ]
+    let style = CaptionBurnStyle.default()
+
+    assert(layout_caption_overlay(cues.view_of(), 999_999_999, 1280, 720, style).is_none())
+
+    let ov1 = layout_caption_overlay(cues.view_of(), 1_000_000_000, 1280, 720, style)
+    assert(ov1 is .Some(o1) && o1.cue_id == "c1")
+
+    // Exact boundary 2_000_000_000 activates c2, not c1.
+    let ov2 = layout_caption_overlay(cues.view_of(), 2_000_000_000, 1280, 720, style)
+    assert(ov2 is .Some(o2) && o2.cue_id == "c2")
+
+    // Gap between c2 and c3 yields None.
+    assert(layout_caption_overlay(cues.view_of(), 3_500_000_000, 1280, 720, style).is_none())
+    assert(layout_caption_overlay(cues.view_of(), 3_999_999_999, 1280, 720, style).is_none())
+
+    let ov3 = layout_caption_overlay(cues.view_of(), 4_500_000_000, 1280, 720, style)
+    assert(ov3 is .Some(o3) && o3.cue_id == "c3")
+
+    // Past end or zero canvas returns None.
+    assert(layout_caption_overlay(cues.view_of(), 5_000_000_000, 1280, 720, style).is_none())
+    assert(layout_caption_overlay(cues.view_of(), 1_500_000_000, 0, 720, style).is_none())
+}
+
+test "out-of-order evaluation produces bit-identical framebuffers" {
+    let cues: Vec<CaptionCue> = [
+        new_cue_item(1, "c1", 0, 2_000_000_000, ["Native Blood", "deterministic captions"]),
+        new_cue_item(2, "c2", 2_000_000_000, 4_000_000_000, ["Second cue active"]),
+    ]
+    let style = CaptionBurnStyle.default()
+    let bg = blooddotdemo.render.LinearRgba { r: 0.05, g: 0.08, b: 0.12, a: 1.0 }
+
+    // Forward pass: t1 then t2.
+    let fwd_t1 = new_test_canvas(360, 200, bg)
+    let _b1 = burn_captions_at(mut fwd_t1, cues.view_of(), 500_000_000, style)
+    let fwd_t2 = new_test_canvas(360, 200, bg)
+    let _b2 = burn_captions_at(mut fwd_t2, cues.view_of(), 2_500_000_000, style)
+
+    // Reverse / interleaved pass: t2 then t1, then t1 again.
+    let rev_t2 = new_test_canvas(360, 200, bg)
+    let _rb2 = burn_captions_at(mut rev_t2, cues.view_of(), 2_500_000_000, style)
+    let rev_t1 = new_test_canvas(360, 200, bg)
+    let _rb1 = burn_captions_at(mut rev_t1, cues.view_of(), 500_000_000, style)
+    let rev_t1_again = new_test_canvas(360, 200, bg)
+    let _rb1b = burn_captions_at(mut rev_t1_again, cues.view_of(), 500_000_000, style)
+
+    assert(canvases_bit_identical(fwd_t1, rev_t1))
+    assert(canvases_bit_identical(fwd_t1, rev_t1_again))
+    assert(canvases_bit_identical(fwd_t2, rev_t2))
+    assert(!canvases_bit_identical(fwd_t1, fwd_t2))
+}
+
+test "safe-area clamping across 16:9, 9:16, 1:1 aspect ratios and positions" {
+    let cues: Vec<CaptionCue> = [
+        new_cue_item(1, "c1", 0, 3_000_000_000, ["Build deterministic demos with zero external tools"]),
+    ]
+    let dims = [(1280u64, 720u64), (720u64, 1280u64), (720u64, 720u64), (320u64, 180u64)]
+    let positions = [CaptionPosition.Bottom, CaptionPosition.Top, CaptionPosition.Center]
+
+    for di in 0..dims.len() {
+        let (w, h) = dims[di]
+        for pi in 0..positions.len() {
+            let style = CaptionBurnStyle.default()
+            style.position = positions[pi]
+            let .Some(ov) = layout_caption_overlay(cues.view_of(), 1_000_000_000, w, h, style) else {
+                assert(false)
+                continue
+            }
+            assert(ov.bounds.within_safe_area)
+            assert(!ov.bounds.clipped)
+            assert(ov.bounds.safe_area.contains_rect(ov.bounds.pill_bounds))
+            assert(ov.bounds.line_count >= 1)
+        }
+    }
+
+    // Extreme tiny canvas with oversized font flags safe-area violation and clipping.
+    let cramped_style = CaptionBurnStyle.default()
+    cramped_style.font_size = .Some(42.0)
+    let .Some(cramped) = layout_caption_overlay(cues.view_of(), 1_000_000_000, 64, 64, cramped_style) else {
+        assert(false)
+        return
+    }
+    assert(!cramped.bounds.within_safe_area)
+    assert(cramped.bounds.clipped)
+}
+
+test "backdrop pill and glyph pixel coverage on linear framebuffer" {
+    let cues: Vec<CaptionCue> = [
+        new_cue_item(1, "c1", 0, 2_000_000_000, ["HELLO"]),
+    ]
+    let style = CaptionBurnStyle.default()
+    style.font_size = .Some(24.0)
+    style.backdrop_color = blooddotdemo.typography.core.LinearColor.rgba(0.0, 0.0, 0.0, 0.75)
+    style.text_color = blooddotdemo.typography.core.LinearColor.white()
+
+    let bg = blooddotdemo.render.LinearRgba { r: 0.2, g: 0.4, b: 0.6, a: 1.0 }
+    let canvas = new_test_canvas(320, 180, bg)
+    let .Some(bounds) = burn_captions_at(mut canvas, cues.view_of(), 500_000_000, style) else {
+        assert(false)
+        return
+    }
+
+    // Top-left pixel far outside caption pill remains exact background.
+    let corner_px = canvas.pixels[0]
+    assert(corner_px.r == bg.r && corner_px.g == bg.g && corner_px.b == bg.b && corner_px.a == bg.a)
+
+    // Inspect pixels inside pill_bounds: must contain darkened backdrop pixels
+    // and brighter foreground glyph pixels.
+    let x0 = bounds.pill_bounds.x.to_u64()
+    let y0 = bounds.pill_bounds.y.to_u64()
+    let x1 = std.num.min(bounds.pill_bounds.right().to_u64(), 320)
+    let y1 = std.num.min(bounds.pill_bounds.bottom().to_u64(), 180)
+    let saw_darkened_backdrop = false
+    let saw_bright_glyph = false
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let p = canvas.pixels[py * 320 + px]
+            if p.b < bg.b - 0.1 {
+                saw_darkened_backdrop = true
+            }
+            if p.r > 0.5 && p.g > 0.5 && p.b > 0.5 {
+                saw_bright_glyph = true
+            }
+        }
+    }
+    assert(saw_darkened_backdrop)
+    assert(saw_bright_glyph)
+}
+
+test "contrast metadata and Layer 1 CaptionConfig bridge accuracy" {
+    let cues: Vec<CaptionCue> = [
+        new_cue_item(1, "c1", 0, 2_000_000_000, ["Contrast check"]),
+    ]
+
+    let cfg = blooddotdemo.schema.CaptionConfig {
+        enabled: true,
+        style: "high_contrast",
+        position: "top",
+        burn_in: true,
+        export_vtt: true,
+        export_srt: true,
+    }
+    let hc_style = CaptionBurnStyle.from_config(cfg)
+    assert(hc_style.position == .Top)
+
+    let .Some(hc_ov) = layout_caption_overlay(cues.view_of(), 500_000_000, 1280, 720, hc_style) else {
+        assert(false)
+        return
+    }
+    assert(hc_ov.bounds.foreground_luminance > 0.99)
+    assert(hc_ov.bounds.backdrop_luminance < 0.01)
+    assert(hc_ov.bounds.contrast_ratio > 20.0)
+    assert(hc_ov.bounds.line_count == 1)
+
+    // Low-contrast white-on-white yields ~1.0 contrast ratio for src/verify/ detection.
+    let low_style = CaptionBurnStyle.default()
+    low_style.backdrop_color = blooddotdemo.typography.core.LinearColor.white()
+    low_style.text_color = blooddotdemo.typography.core.LinearColor.white()
+    let .Some(low_ov) = layout_caption_overlay(cues.view_of(), 500_000_000, 1280, 720, low_style) else {
+        assert(false)
+        return
+    }
+    assert(low_ov.bounds.contrast_ratio >= 0.99 && low_ov.bounds.contrast_ratio <= 1.01)
+}
