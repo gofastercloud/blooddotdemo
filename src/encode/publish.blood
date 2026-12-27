@@ -213,6 +213,18 @@ pub fn canonicalise_output_dir(output_dir: str) -> str needs { std.sys.Fs } fail
         tail.push(name)
         cursor = parent
     }
+    if !is_absolute_path(norm) {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            e => fail .IoFailure {
+                operation: "resolve_cwd",
+                path: output_dir.clone(),
+                message: e.kind.message(),
+            },
+        }
+        return trim_trailing_slashes(
+            std.path.normalize_in(flavour, std.path.join_in(flavour, trim_trailing_slashes(cwd), norm)),
+        )
+    }
     trim_trailing_slashes(norm)
 }
 
@@ -261,10 +273,9 @@ pub fn resolve_confined_output_path(
     cur
 }
 
-/// Resolve an already-joined or relative staging path and verify it is strictly
-/// confined within `output_dir`.
+/// Resolve an already-joined or CWD-relative staging path and verify it is
+/// strictly confined within `canon_root`.
 priv fn verify_confined_staged_path(
-    output_dir: str,
     canon_root: str,
     staged_path: str,
 ) -> str needs { std.sys.Fs } fails { PublishError } {
@@ -272,24 +283,32 @@ priv fn verify_confined_staged_path(
     if has_parent_traversal(staged_path) {
         fail .PathTraversal { path: staged_path.clone() }
     }
-    if !is_absolute_path(staged_path) {
-        return resolve_confined_output_path(output_dir, staged_path)?
-    }
     let flavour = std.path.host_flavor()
-    let norm = std.path.normalize_in(flavour, staged_path)
-    if path_exists_or_symlink(norm) {
-        let resolved = std.sys.Fs.resolve(norm) catch {
-            _ => fail .SymlinkEscape { path: staged_path.clone(), resolved: norm.clone() },
+    let candidate = if is_absolute_path(staged_path) {
+        std.path.normalize_in(flavour, staged_path)
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            e => fail .IoFailure {
+                operation: "resolve_cwd",
+                path: staged_path.clone(),
+                message: e.kind.message(),
+            },
+        }
+        std.path.normalize_in(flavour, std.path.join_in(flavour, trim_trailing_slashes(cwd), staged_path))
+    }
+    if path_exists_or_symlink(candidate) {
+        let resolved = std.sys.Fs.resolve(candidate) catch {
+            _ => fail .SymlinkEscape { path: staged_path.clone(), resolved: candidate.clone() },
         }
         if !is_under_root(resolved, canon_root) {
             fail .SymlinkEscape { path: staged_path.clone(), resolved: resolved }
         }
         return trim_trailing_slashes(resolved)
     }
-    if !is_under_root(norm, canon_root) {
+    if !is_under_root(candidate, canon_root) {
         fail .AbsoluteEscape { path: staged_path.clone() }
     }
-    trim_trailing_slashes(norm)
+    trim_trailing_slashes(candidate)
 }
 
 /// Compute a deterministic staging path inside the target directory on the same
@@ -429,7 +448,7 @@ pub fn publish_bundle(req: PublishRequest) -> PublishResult needs { std.sys.Fs }
     let resolved: Vec<ResolvedArtefact> = Vec.with_capacity(raw_artefacts.len())
     for art in raw_artefacts {
         let target_path = resolve_confined_output_path(req.output_dir, art.target_rel_path)?
-        let staged_path = verify_confined_staged_path(req.output_dir, canon_root, art.staged_path)?
+        let staged_path = verify_confined_staged_path(canon_root, art.staged_path)?
         for prev in resolved {
             if prev.target_path == target_path {
                 fail .DuplicateTarget { path: target_path }

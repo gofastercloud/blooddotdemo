@@ -226,3 +226,67 @@ test "publish_bundle replaces existing artefacts when overwrite is true" {
         assert(res is .Some(_))
     }
 }
+
+test "canonicalise_output_dir resolves relative path with missing top-level dir to absolute path under Host" {
+    provide { std.sys.Host } {
+        let canon = canonicalise_output_dir("nonexistent_top_host_check/demo")?
+        assert(canon.starts_with("/"))
+        assert(canon.ends_with("/nonexistent_top_host_check/demo"))
+    }
+}
+
+test "canonicalise_output_dir and publish_bundle handle relative output_dir and CWD-relative staged_path" {
+    provide { std.sys.MemFs } {
+        // Relative output_dir whose top-level directory does not yet exist must
+        // canonicalise identically before and after directory creation.
+        let rel_out = "nonexistent_top/demo"
+        let pre_canon = canonicalise_output_dir(rel_out.clone())?
+        assert(pre_canon.ends_with("nonexistent_top/demo"))
+
+        let staged_rel = "nonexistent_top/demo/.stage-t1-demo.mp4"
+        std.sys.Fs.make_dir_all(rel_out.clone())?
+        let post_canon = canonicalise_output_dir(rel_out.clone())?
+        assert(pre_canon == post_canon)
+
+        write_bytes(staged_rel, "relative-mp4")?
+        let req = PublishRequest {
+            output_dir: rel_out.clone(),
+            overwrite: false,
+            recovery_tag: "clot-recovery",
+            video: PublishArtefact {
+                kind: "video",
+                staged_path: staged_rel.clone(),
+                target_rel_path: "demo.mp4",
+            },
+            webm: .None,
+            poster: .None,
+            vtt: .None,
+            srt: .None,
+        }
+        let res = publish_bundle(req)?
+        assert(res.output_dir == post_canon)
+        assert(res.paths.video == "${post_canon}/demo.mp4")
+        assert(read_text_file(res.paths.video)? == "relative-mp4")
+        assert(!std.sys.Fs.exists(staged_rel)?)
+
+        // CWD-relative staged_path outside output_dir must fail confinement.
+        std.sys.Fs.make_dir_all("outside_rel")?
+        write_bytes("outside_rel/evil.mp4", "evil")?
+        let bad_req = PublishRequest {
+            output_dir: rel_out,
+            overwrite: false,
+            recovery_tag: "clot-recovery",
+            video: PublishArtefact {
+                kind: "video",
+                staged_path: "outside_rel/evil.mp4",
+                target_rel_path: "evil.mp4",
+            },
+            webm: .None,
+            poster: .None,
+            vtt: .None,
+            srt: .None,
+        }
+        let bad_res = try publish_bundle(bad_req)
+        assert(bad_res is .Err(.SymlinkEscape { .. }) || bad_res is .Err(.AbsoluteEscape { .. }))
+    }
+}

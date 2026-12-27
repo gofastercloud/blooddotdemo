@@ -143,6 +143,19 @@ priv fn validate_render_plan(plan: RenderPlan) -> () fails { PipelineError } {
     if !std.f64.is_finite(plan.peak_lufs) {
         fail .InvalidConfig { reason: "peak_lufs must be finite" }
     }
+    if plan.frame_spec.width == 0 || plan.frame_spec.height == 0 {
+        fail .InvalidConfig { reason: "frame_spec dimensions must be positive" }
+    }
+    if plan.frame_spec.width != plan.codec.spec.width || plan.frame_spec.height != plan.codec.spec.height {
+        fail .InvalidConfig {
+            reason: "frame_spec dimensions ${plan.frame_spec.width}x${plan.frame_spec.height} do not match codec preset ${plan.codec.spec.width}x${plan.codec.spec.height}",
+        }
+    }
+    if plan.frame_spec.fps != plan.codec.spec.fps {
+        fail .InvalidConfig {
+            reason: "frame_spec fps ${plan.frame_spec.fps} does not match codec preset ${plan.codec.spec.fps}",
+        }
+    }
     let cfg = RasterConfig {
         total_frames: plan.total_frames,
         fps: plan.codec.spec.fps,
@@ -393,6 +406,25 @@ priv fn ensure_stage_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Pi
     }
 }
 
+priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return false
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn cleanup_staged_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = remove_if_present(p)
+    }
+}
+
 /// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
 /// captions -> atomic `publish` using the active `MuxProcess` service layer,
 /// returning a populated `RenderTelemetry`.
@@ -454,8 +486,23 @@ pub fn render_bundle_with_service(
         srt_stage_opt = .Some(ss)
     }
 
+    let staged_paths: Vec<str> = [video_stage.clone()]
+    if webm_stage_opt is .Some(ws) {
+        staged_paths.push(ws.clone())
+    }
+    if poster_stage_opt is .Some(ps) {
+        staged_paths.push(ps.clone())
+    }
+    if vtt_stage_opt is .Some(vs) {
+        staged_paths.push(vs.clone())
+    }
+    if srt_stage_opt is .Some(ss) {
+        staged_paths.push(ss.clone())
+    }
+
     // Create the confined target directory only after all confinement checks succeed.
     ensure_stage_parent_dir(video_stage)?
+    errdefer cleanup_staged_files(staged_paths)
 
     let raster_cfg = RasterConfig {
         total_frames: request.plan.total_frames,

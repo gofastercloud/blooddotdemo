@@ -248,3 +248,75 @@ test "render_bundle_with_service orchestrates pipeline and populates RenderTelem
         assert(res is .Some(_))
     }
 }
+
+test "render_bundle_with_service succeeds with new relative output_dir" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMuxProcess } {
+        let req = BundleRequest {
+            plan: test_plan(4),
+            output_dir: "out/rel_demo",
+            bundle_name: "launch",
+            poster_time_ns: .None,
+            overwrite: false,
+            emit_poster: true,
+            stage_tag: "rel1",
+            recovery_tag: "clot-recovery",
+        }
+        let tel = render_bundle_with_service(req)?
+        assert(tel.frames == 4)
+        assert(tel.paths.video.ends_with("out/rel_demo/launch.mp4"))
+        assert(std.sys.Fs.read_text(tel.paths.video)? == "MUXED:primary:frames=4")
+    }
+}
+
+test "render_bundle_with_service rejects frame_spec mismatch and cleans up staged files on post-mux error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMuxProcess } {
+        let bad_dim_plan = test_plan(4)
+        bad_dim_plan.frame_spec.width = 16
+        let bad_dim_req = BundleRequest {
+            plan: bad_dim_plan,
+            output_dir: "out/mismatch_dim",
+            bundle_name: "launch",
+            poster_time_ns: .None,
+            overwrite: false,
+            emit_poster: false,
+            stage_tag: "m1",
+            recovery_tag: "clot-recovery",
+        }
+        assert((try render_bundle_with_service(bad_dim_req)) is .Err(.InvalidConfig { .. }))
+
+        let bad_fps_plan = test_plan(4)
+        bad_fps_plan.frame_spec.fps = 60
+        let bad_fps_req = BundleRequest {
+            plan: bad_fps_plan,
+            output_dir: "out/mismatch_fps",
+            bundle_name: "launch",
+            poster_time_ns: .None,
+            overwrite: false,
+            emit_poster: false,
+            stage_tag: "m2",
+            recovery_tag: "clot-recovery",
+        }
+        assert((try render_bundle_with_service(bad_fps_req)) is .Err(.InvalidConfig { .. }))
+
+        // Trigger post-mux PublishError (empty recovery_tag) and verify staged files are removed.
+        let fail_pub_req = BundleRequest {
+            plan: test_plan(4),
+            output_dir: "out/cleanup_check",
+            bundle_name: "launch",
+            poster_time_ns: .None,
+            overwrite: false,
+            emit_poster: true,
+            stage_tag: "c1",
+            recovery_tag: "",
+        }
+        assert((try render_bundle_with_service(fail_pub_req)) is .Err(.Publish(_)))
+        let video_stage = stage_path_for("out/cleanup_check", "launch.mp4", "c1")?
+        let poster_stage = stage_path_for("out/cleanup_check", "launch.png", "c1")?
+        let vtt_stage = stage_path_for("out/cleanup_check", "launch.vtt", "c1")?
+        let srt_stage = stage_path_for("out/cleanup_check", "launch.srt", "c1")?
+        assert(!std.sys.Fs.exists(video_stage)?)
+        assert(!std.sys.Fs.exists(poster_stage)?)
+        assert(!std.sys.Fs.exists(vtt_stage)?)
+        assert(!std.sys.Fs.exists(srt_stage)?)
+    }
+}
