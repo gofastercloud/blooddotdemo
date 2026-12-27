@@ -22,6 +22,55 @@ pub enum Command {
     Doctor { json: bool },
     Presets { json: bool },
     Validate { path: str, json: bool },
+    Verify { path: str, json: bool },
+    Inspect {
+        path: str,
+        at: str,
+        pick: Option<str>,
+        json: bool,
+    },
+    Still {
+        path: str,
+        at: str,
+        output_dir: str,
+        out_path: Option<str>,
+        overwrite: bool,
+        json: bool,
+    },
+    Beats {
+        path: str,
+        output_dir: str,
+        out_dir: str,
+        overwrite: bool,
+        json: bool,
+    },
+    Sheet {
+        path: str,
+        output_dir: str,
+        out_path: Option<str>,
+        columns: u32,
+        overwrite: bool,
+        json: bool,
+    },
+    PlanMedia {
+        path: str,
+        output_dir: str,
+        out_path: Option<str>,
+        overwrite: bool,
+        json: bool,
+    },
+    Render {
+        path: str,
+        output_dir: str,
+        name: Option<str>,
+        preset: Option<str>,
+        poster_at: Option<str>,
+        emit_poster: bool,
+        export_vtt: Option<bool>,
+        export_srt: Option<bool>,
+        overwrite: bool,
+        json: bool,
+    },
     Scaffold {
         template: str,
         out_path: Option<str>,
@@ -39,7 +88,7 @@ pub struct ParseArgsError {
 
 /// Returns the canonical `blood-demo` CLI usage text.
 pub fn format_usage() -> str {
-    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo doctor [--json]\n  blood-demo presets [--json]\n  blood-demo validate <storyboard.json> [--json]\n  blood-demo scaffold <template> [--out <path>] [--force] [--json]\n  blood-demo mcp [--output-dir <dir>] [--allow-window <id>]... [--allow-app <bundle>]...\n  blood-demo --version | -V | version\n  blood-demo help | --help | -h\n\nTemplates:\n  launch-teaser, saas-walkthrough, cli-showcase, vertical-reel\n"
+    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo doctor [--json]\n  blood-demo presets [--json]\n  blood-demo validate <storyboard.json> [--json]\n  blood-demo verify <storyboard.json> [--json]\n  blood-demo inspect <storyboard.json> [--at <selector>] [--pick <x,y>] [--json]\n  blood-demo still <storyboard.json> [--output-dir <dir>] [--at <selector>] [--out <path>] [--overwrite] [--json]\n  blood-demo beats <storyboard.json> [--output-dir <dir>] [--out-dir <subdir>] [--overwrite] [--json]\n  blood-demo sheet <storyboard.json> [--output-dir <dir>] [--out <path>] [--columns <n>] [--overwrite] [--json]\n  blood-demo plan-media <storyboard.json> [--output-dir <dir>] [--out <path>] [--overwrite] [--json]\n  blood-demo render <storyboard.json> [--output-dir <dir>] [--name <bundle>] [--preset <preset>] [--poster-at <selector>] [--no-poster] [--no-vtt] [--no-srt] [--overwrite] [--json]\n  blood-demo scaffold <template> [--out <path>] [--force] [--json]\n  blood-demo mcp [--output-dir <dir>] [--allow-window <id>]... [--allow-app <bundle>]...\n  blood-demo --version | -V | version\n  blood-demo help | --help | -h\n\nTemplates:\n  launch-teaser, saas-walkthrough, cli-showcase, vertical-reel\n"
 }
 
 priv fn usage_error(reason: str) -> ParseArgsError {
@@ -72,7 +121,7 @@ priv fn parse_json_only_subcommand(args: Vec<str>, name: str) -> bool fails { Pa
     json
 }
 
-priv fn parse_validate_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+priv fn parse_path_and_json_args(args: Vec<str>, name: str) -> (str, bool) fails { ParseArgsError } {
     let json = false
     let path_opt: Option<str> = .None
     for i in 1..args.len() {
@@ -80,20 +129,326 @@ priv fn parse_validate_args(args: Vec<str>) -> Command fails { ParseArgsError } 
         if arg == "--json" {
             json = true
         } else if arg.starts_with("-") {
-            fail usage_error("unknown flag for validate: ${arg}")
+            fail usage_error("unknown flag for ${name}: ${arg}")
         } else if path_opt is .Some(_) {
-            fail usage_error("validate accepts a single <storyboard.json> path, got extra argument: ${arg}")
+            fail usage_error("${name} accepts a single <storyboard.json> path, got extra argument: ${arg}")
         } else {
             path_opt = .Some(arg.clone())
         }
     }
     let .Some(path) = path_opt else {
-        fail usage_error("validate requires <storyboard.json>")
+        fail usage_error("${name} requires <storyboard.json>")
     }
     if path.is_empty() {
-        fail usage_error("validate requires a non-empty <storyboard.json> path")
+        fail usage_error("${name} requires a non-empty <storyboard.json> path")
     }
+    (path, json)
+}
+
+priv fn parse_validate_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let (path, json) = parse_path_and_json_args(args, "validate")?
     .Validate { path: path, json: json }
+}
+
+priv fn parse_verify_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let (path, json) = parse_path_and_json_args(args, "verify")?
+    .Verify { path: path, json: json }
+}
+
+priv fn parse_inspect_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let at = "f0"
+    let pick: Option<str> = .None
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--at" {
+            at = require_flag_value(args, i, "--at")?
+            i += 2
+        } else if arg == "--pick" {
+            let raw = require_flag_value(args, i, "--pick")?
+            let _ = blooddotdemo.verify.parse_pick_coord(raw) catch {
+                _ => fail usage_error("invalid --pick coordinate \"${raw}\" (expected x,y)"),
+            }
+            pick = .Some(raw)
+            i += 2
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for inspect: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("inspect accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("inspect requires <storyboard.json>")
+    }
+    .Inspect { path: path, at: at, pick: pick, json: json }
+}
+
+priv fn parse_still_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let at = "f0"
+    let output_dir = "."
+    let out_path: Option<str> = .None
+    let overwrite = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--at" {
+            at = require_flag_value(args, i, "--at")?
+            i += 2
+        } else if arg == "--output-dir" {
+            output_dir = require_flag_value(args, i, "--output-dir")?
+            i += 2
+        } else if arg == "--out" {
+            out_path = .Some(require_flag_value(args, i, "--out")?)
+            i += 2
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for still: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("still accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("still requires <storyboard.json>")
+    }
+    .Still {
+        path: path,
+        at: at,
+        output_dir: output_dir,
+        out_path: out_path,
+        overwrite: overwrite,
+        json: json,
+    }
+}
+
+priv fn parse_beats_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let output_dir = "."
+    let out_dir = "beats"
+    let overwrite = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--output-dir" {
+            output_dir = require_flag_value(args, i, "--output-dir")?
+            i += 2
+        } else if arg == "--out-dir" {
+            out_dir = require_flag_value(args, i, "--out-dir")?
+            i += 2
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for beats: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("beats accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("beats requires <storyboard.json>")
+    }
+    .Beats {
+        path: path,
+        output_dir: output_dir,
+        out_dir: out_dir,
+        overwrite: overwrite,
+        json: json,
+    }
+}
+
+priv fn parse_positive_u32(raw: str, flag: str) -> u32 fails { ParseArgsError } {
+    let parsed = std.num.parse_u64(raw) catch {
+        _ => fail usage_error("invalid ${flag} value \"${raw}\" (expected positive integer)"),
+    }
+    if parsed == 0 || parsed > 4_294_967_295 {
+        fail usage_error("invalid ${flag} value \"${raw}\" (must be in 1..=4294967295)")
+    }
+    parsed.to_u32()
+}
+
+priv fn parse_sheet_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let output_dir = "."
+    let out_path: Option<str> = .None
+    let columns: u32 = 4
+    let overwrite = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--output-dir" {
+            output_dir = require_flag_value(args, i, "--output-dir")?
+            i += 2
+        } else if arg == "--out" {
+            out_path = .Some(require_flag_value(args, i, "--out")?)
+            i += 2
+        } else if arg == "--columns" {
+            let raw = require_flag_value(args, i, "--columns")?
+            columns = parse_positive_u32(raw, "--columns")?
+            i += 2
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for sheet: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("sheet accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("sheet requires <storyboard.json>")
+    }
+    .Sheet {
+        path: path,
+        output_dir: output_dir,
+        out_path: out_path,
+        columns: columns,
+        overwrite: overwrite,
+        json: json,
+    }
+}
+
+priv fn parse_plan_media_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let output_dir = "."
+    let out_path: Option<str> = .None
+    let overwrite = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--output-dir" {
+            output_dir = require_flag_value(args, i, "--output-dir")?
+            i += 2
+        } else if arg == "--out" {
+            out_path = .Some(require_flag_value(args, i, "--out")?)
+            i += 2
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for plan-media: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("plan-media accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("plan-media requires <storyboard.json>")
+    }
+    .PlanMedia {
+        path: path,
+        output_dir: output_dir,
+        out_path: out_path,
+        overwrite: overwrite,
+        json: json,
+    }
+}
+
+priv fn parse_render_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let path_opt: Option<str> = .None
+    let output_dir = "."
+    let name: Option<str> = .None
+    let preset: Option<str> = .None
+    let poster_at: Option<str> = .None
+    let emit_poster = true
+    let export_vtt: Option<bool> = .None
+    let export_srt: Option<bool> = .None
+    let overwrite = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--output-dir" {
+            output_dir = require_flag_value(args, i, "--output-dir")?
+            i += 2
+        } else if arg == "--name" {
+            name = .Some(require_flag_value(args, i, "--name")?)
+            i += 2
+        } else if arg == "--preset" {
+            let p = require_flag_value(args, i, "--preset")?
+            if p != "web" && p != "master" && p != "social-9x16" && p != "prores" {
+                fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)")
+            }
+            preset = .Some(p)
+            i += 2
+        } else if arg == "--poster-at" {
+            poster_at = .Some(require_flag_value(args, i, "--poster-at")?)
+            i += 2
+        } else if arg == "--no-poster" {
+            emit_poster = false
+            i += 1
+        } else if arg == "--no-vtt" {
+            export_vtt = .Some(false)
+            i += 1
+        } else if arg == "--no-srt" {
+            export_srt = .Some(false)
+            i += 1
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for render: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("render accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("render requires <storyboard.json>")
+    }
+    .Render {
+        path: path,
+        output_dir: output_dir,
+        name: name,
+        preset: preset,
+        poster_at: poster_at,
+        emit_poster: emit_poster,
+        export_vtt: export_vtt,
+        export_srt: export_srt,
+        overwrite: overwrite,
+        json: json,
+    }
 }
 
 priv fn parse_scaffold_args(args: Vec<str>) -> Command fails { ParseArgsError } {
@@ -218,6 +573,27 @@ pub fn parse_args(args: Vec<str>) -> Command fails { ParseArgsError } {
     }
     if cmd == "validate" {
         return parse_validate_args(args)?
+    }
+    if cmd == "verify" {
+        return parse_verify_args(args)?
+    }
+    if cmd == "inspect" {
+        return parse_inspect_args(args)?
+    }
+    if cmd == "still" {
+        return parse_still_args(args)?
+    }
+    if cmd == "beats" {
+        return parse_beats_args(args)?
+    }
+    if cmd == "sheet" {
+        return parse_sheet_args(args)?
+    }
+    if cmd == "plan-media" {
+        return parse_plan_media_args(args)?
+    }
+    if cmd == "render" {
+        return parse_render_args(args)?
     }
     if cmd == "scaffold" {
         return parse_scaffold_args(args)?

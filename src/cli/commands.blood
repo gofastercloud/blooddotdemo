@@ -305,13 +305,52 @@ pub fn run_mcp(
 /// Executes a parsed `Command` and returns its `Output`.
 pub fn execute_command(
     cmd: Command,
-) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, blooddotdemo.CaptureHost } {
     match cmd {
         .Version => ok_out("${version_string()}\n"),
         .Help => ok_out(format_usage()),
         .Doctor { json } => run_doctor(json),
         .Presets { json } => run_presets(json),
         .Validate { path, json } => run_validate(path, json),
+        .Verify { path, json } => run_verify(path, json),
+        .Inspect { path, at, pick, json } => run_inspect(path, at, pick, json),
+        .Still { path, at, output_dir, out_path, overwrite, json } => {
+            run_still(path, at, output_dir, out_path, overwrite, json)
+        },
+        .Beats { path, output_dir, out_dir, overwrite, json } => {
+            run_beats(path, output_dir, out_dir, overwrite, json)
+        },
+        .Sheet { path, output_dir, out_path, columns, overwrite, json } => {
+            run_sheet(path, output_dir, out_path, columns, overwrite, json)
+        },
+        .PlanMedia { path, output_dir, out_path, overwrite, json } => {
+            run_plan_media(path, output_dir, out_path, overwrite, json)
+        },
+        .Render {
+            path,
+            output_dir,
+            name,
+            preset,
+            poster_at,
+            emit_poster,
+            export_vtt,
+            export_srt,
+            overwrite,
+            json,
+        } => {
+            run_render(
+                path,
+                output_dir,
+                name,
+                preset,
+                poster_at,
+                emit_poster,
+                export_vtt,
+                export_srt,
+                overwrite,
+                json,
+            )
+        },
         .Scaffold { template, out_path, force, json } => run_scaffold(template, out_path, force, json),
         .Mcp(options) => run_mcp(options),
     }
@@ -320,7 +359,7 @@ pub fn execute_command(
 /// Parses and executes `std.os.args()` and returns the resulting `Output`.
 pub fn run_cli(
     args: Vec<str>,
-) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, blooddotdemo.CaptureHost } {
     let cmd = match try parse_args(args) {
         .Ok(c) => c,
         .Err(e) => return err_out(2, e.message),

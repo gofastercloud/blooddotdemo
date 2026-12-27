@@ -1,0 +1,153 @@
+/// CLI handlers for `still`, `beats`, and `sheet`.
+///
+/// Layer 5 CLI module (`blooddotdemo.cli`). Delegates keyframe PNG, beat-strip,
+/// and tiled contact-sheet export to `blooddotdemo.verify` while enforcing
+/// `--output-dir` canonical path confinement and atomic non-clobbering writes.
+namespace blooddotdemo.cli
+
+priv fn format_stills_error(e: blooddotdemo.verify.StillsError) -> str {
+    match e {
+        .InvalidPath => "invalid output path",
+        .InvalidConfig => "invalid still or sheet configuration",
+        .EmptyTimeline => "storyboard timeline has no scenes",
+        .TooManyBeats => "storyboard exceeds maximum beat still count",
+        .DestinationExists { path } => "refusing to overwrite existing file without --overwrite: \"${path}\"",
+        .RenderFailed { frame_index, message } => "render failed at frame f${frame_index}: ${message}",
+        .EncodeFailed => "PNG encoding failed",
+        .Inspect(_) => "invalid frame selector",
+        .Timeline(_) => "timeline evaluation failed",
+        .Io(ioe) => "I/O error: ${ioe.kind.message()}",
+    }
+}
+
+priv fn resolve_confined_target(
+    output_dir: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
+        e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
+    }
+    root.resolve_file_path(rel_path) catch {
+        e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
+    }
+}
+
+/// Runs `blood-demo still <storyboard.json> [--output-dir <dir>] [--at <sel>] [--out <path>] [--overwrite] [--json]`.
+priv fn run_still(
+    path: str,
+    at: str,
+    output_dir: str,
+    out_path: Option<str>,
+    overwrite: bool,
+    json: bool,
+) -> Output needs { std.sys.Fs } {
+    let sb = load_storyboard_file(path) catch { e => return cli_err(e.message, json) }
+    let (tl, total_frames) = build_storyboard_timeline(sb)
+    let rel_out = out_path ?? "still.png"
+    let confined = resolve_confined_target(output_dir, rel_out) catch {
+        e => return cli_err(e.message, json),
+    }
+
+    let opts = blooddotdemo.verify.StillOptions {
+        tone_map: .Agx,
+        overwrite: overwrite,
+    }
+    let res = blooddotdemo.verify.render_still(
+        confined,
+        at,
+        tl.fps,
+        .Some(total_frames),
+        opts,
+        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+    ) catch {
+        e => return cli_err(format_stills_error(e), json),
+    }
+
+    if json {
+        return ok_out("${std.json.encode(res)}\n")
+    }
+    ok_out("wrote still f${res.frame_index} (${res.width}x${res.height}, ${res.byte_len} bytes) to ${res.path}\n")
+}
+
+/// Runs `blood-demo beats <storyboard.json> [--output-dir <dir>] [--out-dir <subdir>] [--overwrite] [--json]`.
+priv fn run_beats(
+    path: str,
+    output_dir: str,
+    out_dir: str,
+    overwrite: bool,
+    json: bool,
+) -> Output needs { std.sys.Fs } {
+    let sb = load_storyboard_file(path) catch { e => return cli_err(e.message, json) }
+    let (tl, total_frames) = build_storyboard_timeline(sb)
+    let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
+        e => return cli_err(blooddotdemo.mcp.ConfinementError.message(e), json),
+    }
+    let confined_dir = if out_dir == "." {
+        root.canonical.clone()
+    } else {
+        root.resolve_file_path(out_dir) catch {
+            e => return cli_err(blooddotdemo.mcp.ConfinementError.message(e), json),
+        }
+    }
+
+    let opts = blooddotdemo.verify.StillOptions {
+        tone_map: .Agx,
+        overwrite: overwrite,
+    }
+    let res = blooddotdemo.verify.render_beats(
+        confined_dir,
+        tl,
+        .Some(total_frames),
+        opts,
+        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+    ) catch {
+        e => return cli_err(format_stills_error(e), json),
+    }
+
+    if json {
+        return ok_out("${std.json.encode(res)}\n")
+    }
+    ok_out("wrote ${res.stills.len()} beat still(s) to ${res.out_dir}\n")
+}
+
+/// Runs `blood-demo sheet <storyboard.json> [--output-dir <dir>] [--out <path>] [--columns <n>] [--overwrite] [--json]`.
+priv fn run_sheet(
+    path: str,
+    output_dir: str,
+    out_path: Option<str>,
+    columns: u32,
+    overwrite: bool,
+    json: bool,
+) -> Output needs { std.sys.Fs } {
+    let sb = load_storyboard_file(path) catch { e => return cli_err(e.message, json) }
+    let (tl, total_frames) = build_storyboard_timeline(sb)
+    let rel_out = out_path ?? "sheet.png"
+    let confined = resolve_confined_target(output_dir, rel_out) catch {
+        e => return cli_err(e.message, json),
+    }
+
+    let cfg = blooddotdemo.verify.ContactSheetConfig {
+        columns: columns,
+        thumb_width: 320,
+        thumb_height: 180,
+        padding: 12,
+        label_height: 20,
+        max_tiles: 64,
+        tone_map: .Agx,
+        overwrite: overwrite,
+    }
+    let res = blooddotdemo.verify.render_contact_sheet(
+        confined,
+        tl,
+        .Some(total_frames),
+        cfg,
+        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+    ) catch {
+        e => return cli_err(format_stills_error(e), json),
+    }
+
+    if json {
+        return ok_out("${std.json.encode(res)}\n")
+    }
+    ok_out("wrote contact sheet (${res.width}x${res.height}, ${res.tile_count} tile(s), ${res.byte_len} bytes) to ${res.path}\n")
+}
