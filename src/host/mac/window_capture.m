@@ -15,8 +15,7 @@
 __attribute__((visibility("hidden")))
 @interface BlooddemoStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 
-- (instancetype)initWithLock:(pthread_mutex_t *)lock
-                   semaphore:(dispatch_semaphore_t)semaphore;
+- (instancetype)initWithSemaphore:(dispatch_semaphore_t)semaphore;
 - (int32_t)copyLatestFrameWithTimeoutMs:(uint32_t)timeoutMs
                                outFrame:(blooddemo_capture_frame_t *)outFrame;
 - (void)invalidate;
@@ -24,7 +23,8 @@ __attribute__((visibility("hidden")))
 @end
 
 @implementation BlooddemoStreamDelegate {
-    pthread_mutex_t *_lock;
+    pthread_mutex_t _lock;
+    bool _lockInitialized;
     dispatch_semaphore_t _frameSemaphore;
     CVPixelBufferRef _latestBuffer;
     uint64_t _latestPtsNs;
@@ -32,11 +32,13 @@ __attribute__((visibility("hidden")))
     bool _stopped;
 }
 
-- (instancetype)initWithLock:(pthread_mutex_t *)lock
-                   semaphore:(dispatch_semaphore_t)semaphore {
+- (instancetype)initWithSemaphore:(dispatch_semaphore_t)semaphore {
     self = [super init];
     if (self != nil) {
-        _lock = lock;
+        if (pthread_mutex_init(&_lock, NULL) != 0) {
+            return nil;
+        }
+        _lockInitialized = true;
         _frameSemaphore = semaphore;
         _latestBuffer = NULL;
         _latestPtsNs = 0;
@@ -47,17 +49,24 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)dealloc {
-    [self invalidate];
+    if (_lockInitialized) {
+        [self invalidate];
+        pthread_mutex_destroy(&_lock);
+        _lockInitialized = false;
+    }
 }
 
 - (void)invalidate {
-    pthread_mutex_lock(_lock);
+    if (!_lockInitialized) {
+        return;
+    }
+    pthread_mutex_lock(&_lock);
     _stopped = true;
     if (_latestBuffer != NULL) {
         CVPixelBufferRelease(_latestBuffer);
         _latestBuffer = NULL;
     }
-    pthread_mutex_unlock(_lock);
+    pthread_mutex_unlock(&_lock);
 }
 
 - (void)stream:(SCStream *)stream
@@ -86,9 +95,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     CVPixelBufferRetain(imageBuffer);
-    pthread_mutex_lock(_lock);
+    pthread_mutex_lock(&_lock);
     if (_stopped) {
-        pthread_mutex_unlock(_lock);
+        pthread_mutex_unlock(&_lock);
         CVPixelBufferRelease(imageBuffer);
         return;
     }
@@ -98,7 +107,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     _latestBuffer = imageBuffer;
     _latestPtsNs = ptsNs;
     _frameCounter += 1;
-    pthread_mutex_unlock(_lock);
+    pthread_mutex_unlock(&_lock);
 
     dispatch_semaphore_signal(_frameSemaphore);
 }
@@ -106,9 +115,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
     (void)error;
-    pthread_mutex_lock(_lock);
+    pthread_mutex_lock(&_lock);
     _stopped = true;
-    pthread_mutex_unlock(_lock);
+    pthread_mutex_unlock(&_lock);
     dispatch_semaphore_signal(_frameSemaphore);
 }
 
@@ -118,28 +127,28 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ? DISPATCH_TIME_NOW
         : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC);
 
-    pthread_mutex_lock(_lock);
+    pthread_mutex_lock(&_lock);
     CVPixelBufferRef pixelBuffer = _latestBuffer;
     bool stopped = _stopped;
     if (pixelBuffer == NULL && !stopped) {
-        pthread_mutex_unlock(_lock);
+        pthread_mutex_unlock(&_lock);
         if (dispatch_semaphore_wait(_frameSemaphore, deadline) != 0) {
             return BLOODDEMO_CAPTURE_TIMEOUT;
         }
-        pthread_mutex_lock(_lock);
+        pthread_mutex_lock(&_lock);
         pixelBuffer = _latestBuffer;
         stopped = _stopped;
     }
 
     if (stopped || pixelBuffer == NULL) {
-        pthread_mutex_unlock(_lock);
+        pthread_mutex_unlock(&_lock);
         return BLOODDEMO_CAPTURE_INTERNAL_ERROR;
     }
 
     CVPixelBufferRetain(pixelBuffer);
     uint64_t ptsNs = _latestPtsNs;
     uint64_t frameIdx = _frameCounter;
-    pthread_mutex_unlock(_lock);
+    pthread_mutex_unlock(&_lock);
 
     CVReturn lockRc = CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
     if (lockRc != kCVReturnSuccess) {
@@ -192,7 +201,6 @@ struct blooddemo_capture_session {
     void *stream_ref;
     void *delegate_ref;
     void *queue_ref;
-    pthread_mutex_t lock;
 };
 
 static int32_t map_av_auth_status(AVAuthorizationStatus status) {
@@ -220,20 +228,21 @@ static bool scope_is_valid(const blooddemo_capture_scope_t *scope) {
 
 static SCWindow *select_scoped_window(
     NSArray<SCWindow *> *windows,
-    const blooddemo_capture_scope_t *scope) API_AVAILABLE(macos(12.3)) {
-    bool hasWindowId = (scope->allow_window_id != 0);
-    bool hasBundle = (scope->allow_app_bundle != NULL && scope->allow_app_bundle[0] != '\0');
-    NSString *targetBundle = hasBundle
-        ? [NSString stringWithUTF8String:scope->allow_app_bundle]
-        : nil;
+    uint32_t allowWindowId,
+    NSString *allowAppBundle) API_AVAILABLE(macos(12.3)) {
+    bool hasWindowId = (allowWindowId != 0);
+    bool hasBundle = (allowAppBundle != nil && allowAppBundle.length > 0);
+    if (!hasWindowId && !hasBundle) {
+        return nil;
+    }
 
     for (SCWindow *win in windows) {
-        if (hasWindowId && win.windowID != (CGWindowID)scope->allow_window_id) {
+        if (hasWindowId && win.windowID != (CGWindowID)allowWindowId) {
             continue;
         }
         if (hasBundle) {
             NSString *winBundle = win.owningApplication.bundleIdentifier;
-            if (winBundle == nil || ![winBundle isEqualToString:targetBundle]) {
+            if (winBundle == nil || ![winBundle isEqualToString:allowAppBundle]) {
                 continue;
             }
         }
@@ -279,6 +288,16 @@ int32_t blooddemo_capture_open(
             return BLOODDEMO_CAPTURE_PERMISSION_DENIED;
         }
 
+        // Copy scope fields before the async call so a timeout never leaves a dangling pointer.
+        uint32_t allowWindowId = scope->allow_window_id;
+        bool hasBundle = (scope->allow_app_bundle != NULL && scope->allow_app_bundle[0] != '\0');
+        NSString *allowAppBundle = hasBundle
+            ? [NSString stringWithUTF8String:scope->allow_app_bundle]
+            : nil;
+        if (hasBundle && allowAppBundle == nil) {
+            return BLOODDEMO_CAPTURE_INVALID_SCOPE;
+        }
+
         __block SCWindow *matchedWindow = nil;
         __block NSError *contentError = nil;
         dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
@@ -289,7 +308,7 @@ int32_t blooddemo_capture_open(
             if (error != nil) {
                 contentError = error;
             } else if (content != nil) {
-                matchedWindow = select_scoped_window(content.windows, scope);
+                matchedWindow = select_scoped_window(content.windows, allowWindowId, allowAppBundle);
             }
             dispatch_semaphore_signal(contentSem);
         }];
@@ -307,10 +326,6 @@ int32_t blooddemo_capture_open(
 
         blooddemo_capture_session_t *session = calloc(1, sizeof(blooddemo_capture_session_t));
         if (session == NULL) {
-            return BLOODDEMO_CAPTURE_INTERNAL_ERROR;
-        }
-        if (pthread_mutex_init(&session->lock, NULL) != 0) {
-            free(session);
             return BLOODDEMO_CAPTURE_INTERNAL_ERROR;
         }
 
@@ -335,7 +350,11 @@ int32_t blooddemo_capture_open(
 
         dispatch_semaphore_t frameSem = dispatch_semaphore_create(0);
         BlooddemoStreamDelegate *delegate =
-            [[BlooddemoStreamDelegate alloc] initWithLock:&session->lock semaphore:frameSem];
+            [[BlooddemoStreamDelegate alloc] initWithSemaphore:frameSem];
+        if (delegate == nil) {
+            free(session);
+            return BLOODDEMO_CAPTURE_INTERNAL_ERROR;
+        }
         dispatch_queue_t sampleQueue =
             dispatch_queue_create("dev.blooddotdemo.capture.sample", DISPATCH_QUEUE_SERIAL);
 
@@ -348,7 +367,7 @@ int32_t blooddemo_capture_open(
                   sampleHandlerQueue:sampleQueue
                                error:&outputError]) {
             (void)outputError;
-            pthread_mutex_destroy(&session->lock);
+            [delegate invalidate];
             free(session);
             return BLOODDEMO_CAPTURE_INTERNAL_ERROR;
         }
@@ -363,7 +382,6 @@ int32_t blooddemo_capture_open(
         dispatch_time_t startTimeout = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
         if (dispatch_semaphore_wait(startSem, startTimeout) != 0 || startError != nil) {
             [delegate invalidate];
-            pthread_mutex_destroy(&session->lock);
             free(session);
             return startError != nil ? BLOODDEMO_CAPTURE_INTERNAL_ERROR : BLOODDEMO_CAPTURE_TIMEOUT;
         }
@@ -428,6 +446,5 @@ void blooddemo_capture_close(blooddemo_capture_session_t *session) {
         }
     }
 
-    pthread_mutex_destroy(&session->lock);
     free(session);
 }
