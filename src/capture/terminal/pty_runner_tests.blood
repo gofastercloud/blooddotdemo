@@ -271,8 +271,243 @@ test "fail-closed cwd, env allowlist, and timeout validation" {
     let bad_wait: Vec<TerminalStep> = [
         .Wait { pattern: "never", timeout_ns: cfg.step_timeout_ns + 1 },
     ]
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let r_wait = try run_pty_session("/bin/true", [], cfg, bad_wait)
         assert(r_wait.is_err())
+    }
+}
+
+priv fn snapshot_row_text(snap: TerminalSnapshot, row: u32) -> str {
+    let out = ""
+    for col in 0..snap.cols {
+        let .Some(cell) = TerminalSnapshot.cell_at(snap, col, row) else {
+            continue
+        }
+        if cell.codepoint >= 0x20 && cell.codepoint <= 0x7e {
+            let b: Vec<u8> = [cell.codepoint.to_u8()]
+            let s = std.text.from_utf8(b) catch {
+                Malformed => "?",
+            }
+            out.push(s)
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+priv fn snapshot_contains(snap: TerminalSnapshot, needle: str) -> bool {
+    for row in 0..snap.rows {
+        if snapshot_row_text(snap, row).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "utf8 decoder rejects overlong, surrogate, and out-of-range sequences" {
+    let bad_chunks: VtStreamEvent = .Output {
+        t_ns: 10,
+        bytes: [
+            // Overlong 2-byte NUL (0xC0 0x80) -> U+FFFD
+            0xc0, 0x80,
+            // Overlong 3-byte '/' (0xE0 0x80 0xAF) -> U+FFFD
+            0xe0, 0x80, 0xaf,
+            // Overlong 4-byte '/' (0xF0 0x80 0x80 0xAF) -> U+FFFD
+            0xf0, 0x80, 0x80, 0xaf,
+            // UTF-16 surrogates U+D800 (0xED 0xA0 0x80) and U+DFFF (0xED 0xBF 0xBF) -> U+FFFD
+            0xed, 0xa0, 0x80,
+            0xed, 0xbf, 0xbf,
+            // Above U+10FFFF: U+110000 (0xF4 0x90 0x80 0x80) -> U+FFFD
+            0xf4, 0x90, 0x80, 0x80,
+            // Valid boundary codepoints: U+0080, U+0800, U+10FFFF
+            0xc2, 0x80,
+            0xe0, 0xa0, 0x80,
+            0xf4, 0x8f, 0xbf, 0xbf,
+        ],
+    }
+    let rec = record_vt_stream(20, 4, [bad_chunks])?
+    let .Some(snap) = snapshot_at(rec, 10) else {
+        assert(false)
+        return
+    }
+    for col in 0..6 {
+        let .Some(cell) = TerminalSnapshot.cell_at(snap, col.to_u32(), 0) else {
+            assert(false)
+            return
+        }
+        assert(cell.codepoint == 0xfffd)
+    }
+    let .Some(c6) = TerminalSnapshot.cell_at(snap, 6, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(c7) = TerminalSnapshot.cell_at(snap, 7, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(c8) = TerminalSnapshot.cell_at(snap, 8, 0) else {
+        assert(false)
+        return
+    }
+    assert(c6.codepoint == 0x0080)
+    assert(c7.codepoint == 0x0800)
+    assert(c8.codepoint == 0x10ffff)
+}
+
+test "pty session spawns real tty with cols/rows and allowlisted env" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    env.insert("ALLOW_CHECK", "blood_pty")
+    let cfg = TerminalSessionConfig {
+        cols: 52,
+        rows: 14,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 2_000_000_000,
+        total_timeout_ns: 5_000_000_000,
+        seed: 7,
+        cadence: .Brisk,
+    }
+    let steps: Vec<TerminalStep> = [
+        .Wait { pattern: "TTY_OK", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "stty size; echo ENV=$$ALLOW_CHECK:$$HOME; test -t 0 && echo TTY_OK",
+            ],
+            cfg,
+            steps,
+        )?
+        assert(res.exit == .Code { code: 0 })
+        let .Some(snap) = snapshot_at(res.recording, res.recording.total_duration_ns) else {
+            assert(false)
+            return
+        }
+        assert(snapshot_contains(snap, "14 52"))
+        assert(snapshot_contains(snap, "ENV=blood_pty:"))
+        assert(snapshot_contains(snap, "TTY_OK"))
+    }
+}
+
+test "pty wait consumes matched output and does not match stale prompts" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    let cfg = make_test_config("/tmp", env)
+
+    // Positive: two identical "PROMPT>" markers separated by input/output both succeed.
+    let steps_ok: Vec<TerminalStep> = [
+        .Wait { pattern: "PROMPT>", timeout_ns: 2_000_000_000 },
+        .Type { text: "alpha" },
+        .Enter,
+        .Wait { pattern: "PROMPT>", timeout_ns: 2_000_000_000 },
+        .Hide,
+        .Type { text: "beta" },
+        .Enter,
+        .Pause { duration_ns: 25_000_000 },
+        .Show,
+        .Wait { pattern: "DONE:beta", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "printf 'PROMPT>'; read a; printf 'GOT:%s\\nPROMPT>' \"$$a\"; read b; printf 'DONE:%s\\n' \"$$b\"",
+            ],
+            cfg,
+            steps_ok,
+        )?
+        assert(res.exit == .Code { code: 0 })
+        let .Some(snap) = snapshot_at(res.recording, res.recording.total_duration_ns) else {
+            assert(false)
+            return
+        }
+        assert(!snap.hidden)
+        assert(snapshot_contains(snap, "GOT:alpha"))
+        assert(snapshot_contains(snap, "DONE:beta"))
+    }
+
+    // Negative: a second Wait for "PROMPT>" must time out instead of matching the first one.
+    let short_cfg = TerminalSessionConfig {
+        cols: 40,
+        rows: 10,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 80_000_000,
+        total_timeout_ns: 1_000_000_000,
+        seed: 1,
+        cadence: .Brisk,
+    }
+    let steps_stale: Vec<TerminalStep> = [
+        .Wait { pattern: "PROMPT>", timeout_ns: 80_000_000 },
+        .Wait { pattern: "PROMPT>", timeout_ns: 50_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let timer = std.time.Timer.start()
+        let res = try run_pty_session(
+            "/bin/sh",
+            ["-c", "printf 'PROMPT>'; sleep 2"],
+            short_cfg,
+            steps_stale,
+        )
+        let elapsed = timer.elapsed_ns()
+        assert(elapsed < 1_000_000_000)
+        assert(res is .Err(.StepTimedOut { step_index: 1, pattern: _ }))
+    }
+}
+
+test "pty keystroke cadence pacing holds despite early echo and handles large wait tail" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    let cfg = TerminalSessionConfig {
+        cols: 80,
+        rows: 24,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 2_000_000_000,
+        total_timeout_ns: 5_000_000_000,
+        seed: 9,
+        cadence: .Smooth,
+    }
+    // 5 keystrokes ('a','b','c','d', Enter) at .Smooth (~42ms each -> ~200ms).
+    // Even though the PTY echoes each character immediately, send_next_keystroke
+    // must wait the full cadence delta between keystrokes.
+    let steps: Vec<TerminalStep> = [
+        .Type { text: "abcd" },
+        .Enter,
+        .Wait { pattern: "READ:abcd", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let timer = std.time.Timer.start()
+        let res = run_pty_session(
+            "/bin/sh",
+            ["-c", "read line; printf 'READ:%s\\n' \"$$line\""],
+            cfg,
+            steps,
+        )?
+        let elapsed = timer.elapsed_ns()
+        assert(res.exit == .Code { code: 0 })
+        assert(elapsed >= 120_000_000)
+    }
+
+    // Large output (> 64 KiB MAX_WAIT_TAIL_BYTES) followed by marker exercises tail trimming.
+    let tail_steps: Vec<TerminalStep> = [
+        .Wait { pattern: "TAIL_END_MARKER", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "head -c 70000 /dev/zero | tr '\\0' 'x'; printf '\\nTAIL_END_MARKER\\n'",
+            ],
+            cfg,
+            tail_steps,
+        )?
+        assert(res.exit == .Code { code: 0 })
     }
 }

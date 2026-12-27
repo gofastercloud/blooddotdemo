@@ -1,9 +1,10 @@
-/// Controlled subprocess terminal session runner on pure Blood `std.sys`.
+/// Controlled pseudo-terminal (PTY) session runner.
 ///
-/// Executes a validated `TerminalStep` schedule with explicit `cwd` and `env`
+/// Executes a validated `TerminalStep` schedule inside a real OS pseudo-terminal
+/// sized to `(config.cols, config.rows)` with explicit `cwd` and `env`
 /// allowlists (clearing ambient host environment variables by default),
-/// bounded per-step and total timeouts, `Wait` pattern matching, `Hide`/`Show`
-/// gating, and guaranteed child-process termination and reaping.
+/// bounded per-step and total timeouts, non-stale `Wait` pattern matching,
+/// `Hide`/`Show` gating, and guaranteed child-process termination and reaping.
 namespace blooddotdemo
 
 /// Maximum rolling output tail retained for `Wait` pattern matching (64 KiB).
@@ -11,6 +12,47 @@ priv const MAX_WAIT_TAIL_BYTES: u64 = 65_536
 
 /// Maximum poll slice duration while waiting or pausing (20 ms).
 priv const POLL_SLICE_NS: u64 = 20_000_000
+
+priv const PTY_OK: i32 = 0
+priv const PTY_INVALID_ARG: i32 = 1
+priv const PTY_SPAWN_FAILED: i32 = 2
+priv const PTY_IO_FAILED: i32 = 3
+priv const PTY_EXIT_CODE: i32 = 0
+priv const PTY_EXIT_SIGNAL: i32 = 1
+
+pub extern service PtyFfi {
+    fn spawn(
+        program: std.ffi.CStr,
+        @ptr argv: [u64],
+        cwd: std.ffi.CStr,
+        @ptr envp: [u64],
+        cols: u32,
+        rows: u32,
+        mut out_session: std.ffi.MutPtr<u8>,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> i32 = "blooddemo_pty_spawn";
+    fn read(
+        session: std.ffi.MutPtr<u8>,
+        @ptr mut buf: [u8],
+        cap: std.ffi.CSize,
+        timeout_ms: u32,
+        mut out_read: std.ffi.CSize,
+        mut out_eof: bool,
+    ) -> i32 = "blooddemo_pty_read";
+    fn write(
+        session: std.ffi.MutPtr<u8>,
+        @ptr buf: [u8],
+        len: std.ffi.CSize,
+    ) -> i32 = "blooddemo_pty_write";
+    fn wait_exit(
+        session: std.ffi.MutPtr<u8>,
+        mut out_kind: i32,
+        mut out_val: u8,
+    ) -> i32 = "blooddemo_pty_wait_exit";
+    fn abort(session: std.ffi.MutPtr<u8>) = "blooddemo_pty_abort";
+    fn close(session: std.ffi.MutPtr<u8>) = "blooddemo_pty_close";
+}
 
 /// Typed errors raised by `run_pty_session` and session command builders.
 @derive(Eq)
@@ -29,6 +71,8 @@ pub struct TerminalSessionResult {
     pub exit: std.sys.Exit,
     pub cadence: CadenceSchedule,
 }
+
+priv fn keep<T>(_v: T) {}
 
 priv fn program_has_control_byte(s: str) -> bool {
     for i in 0..s.len() {
@@ -94,12 +138,26 @@ priv fn append_wait_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
     }
 }
 
-priv fn bytes_contains_pattern(haystack: [u8], needle: [u8]) -> bool {
+priv fn consume_wait_tail_prefix(mut tail: std.bytes.Bytes, prefix_len: u64) {
+    if prefix_len == 0 {
+        return
+    }
+    if prefix_len >= tail.len() {
+        tail.clear()
+        return
+    }
+    let kept = tail.view_of()[prefix_len..tail.len()]
+    let next = std.bytes.Bytes.with_capacity(kept.len())
+    next.push_bytes(kept)
+    tail = next
+}
+
+priv fn bytes_find_pattern(haystack: [u8], needle: [u8]) -> Option<u64> {
     if needle.is_empty() {
-        return true
+        return .Some(0)
     }
     if haystack.len() < needle.len() {
-        return false
+        return .None
     }
     let limit = haystack.len() - needle.len() + 1
     for i in 0..limit {
@@ -111,44 +169,55 @@ priv fn bytes_contains_pattern(haystack: [u8], needle: [u8]) -> bool {
             true
         }
         if matched {
-            return true
+            return .Some(i)
         }
     }
-    false
+    .None
 }
 
-/// Reads available stdout bytes within `slice_ns`, returning `(bytes_read, eof)`.
-priv fn poll_stdout_once(
-    mut child: std.sys.IoChild,
+priv fn ns_to_poll_ms(ns: u64) -> u32 {
+    if ns == 0 {
+        return 0
+    }
+    let ms = (ns + 999_999) / 1_000_000
+    if ms > 1000 { 1000 } else { ms.to_u32() }
+}
+
+/// Reads available PTY output bytes within `slice_ns`, returning `(bytes_read, eof)`.
+priv fn poll_pty_once(
+    session: std.ffi.MutPtr<u8>,
     mut vt_events: Vec<VtStreamEvent>,
     mut wait_tail: std.bytes.Bytes,
     total_timer: std.time.Timer,
     slice_ns: u64,
-) -> (u64, bool) needs { std.sys.Clock } fails { PtyRunnerError } {
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let read_res = try child.read_stdout_within(mut buf, slice_ns)
-    match read_res {
-        .Ok(n) => {
-            if n == 0 {
-                return (0, true)
-            }
-            let ts = total_timer.elapsed_ns()
-            let view = buf.view_of()
-            append_wait_tail(mut wait_tail, view)
-            let chunk: Vec<u8> = Vec.with_capacity(view.len())
-            for i in 0..view.len() {
-                chunk.push(view[i])
-            }
-            vt_events.push(VtStreamEvent.Output { t_ns: ts, bytes: chunk })
-            (n, false)
-        },
-        .Err(io_err) => {
-            if io_err.kind == .TimedOut || io_err.kind == .WouldBlock {
-                return (0, false)
-            }
-            fail .IoFailed { message: std.sys.IoKind.message(io_err.kind) }
-        },
+) -> (u64, bool) needs { PtyFfi, std.sys.Clock } fails { PtyRunnerError } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let out_read = std.ffi.CSize.from_u64(0)
+    let out_eof = false
+    let timeout_ms = ns_to_poll_ms(slice_ns)
+    let rc = PtyFfi.read(
+        session,
+        mut buf,
+        std.ffi.CSize.from_u64(4096),
+        timeout_ms,
+        mut out_read,
+        mut out_eof,
+    )
+    if rc != PTY_OK {
+        fail .IoFailed { message: "pty read failed" }
     }
+    let n = out_read.to_u64()
+    if n > 0 {
+        let ts = total_timer.elapsed_ns()
+        let view = buf.view_of()[0..n]
+        append_wait_tail(mut wait_tail, view)
+        let chunk: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            chunk.push(view[i])
+        }
+        vt_events.push(VtStreamEvent.Output { t_ns: ts, bytes: chunk })
+    }
+    (n, out_eof)
 }
 
 priv fn remaining_budget_ns(elapsed: u64, limit: u64) -> u64 {
@@ -161,7 +230,7 @@ priv fn bounded_slice(a: u64, b: u64) -> u64 {
 }
 
 priv fn send_next_keystroke(
-    mut child: std.sys.IoChild,
+    session: std.ffi.MutPtr<u8>,
     cadence: CadenceSchedule,
     mut cadence_idx: u64,
     mut prev_key_ns: u64,
@@ -170,7 +239,7 @@ priv fn send_next_keystroke(
     total_timer: std.time.Timer,
     mut vt_events: Vec<VtStreamEvent>,
     mut wait_tail: std.bytes.Bytes,
-) -> () needs { std.sys.Clock } fails { PtyRunnerError } {
+) -> () needs { PtyFfi, std.sys.Clock } fails { PtyRunnerError } {
     if cadence_idx >= cadence.events.len() {
         return
     }
@@ -178,28 +247,42 @@ priv fn send_next_keystroke(
     cadence_idx += 1
     let delta_ns = if ev.t_ns > prev_key_ns { ev.t_ns - prev_key_ns } else { 0 }
     prev_key_ns = ev.t_ns
-    let rem = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
-    if rem == 0 {
+
+    if delta_ns > 0 {
+        let key_timer = std.time.Timer.start()
+        while key_timer.elapsed_ns() < delta_ns {
+            let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
+            if rem_total == 0 {
+                fail .TotalTimedOut
+            }
+            let rem_key = remaining_budget_ns(key_timer.elapsed_ns(), delta_ns)
+            let slice = bounded_slice(rem_key, rem_total)
+            if eof_reached {
+                std.time.sleep(std.time.nanos(slice))
+            } else {
+                let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
+                if eof { eof_reached = true }
+            }
+        }
+    }
+
+    if remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns) == 0 {
         fail .TotalTimedOut
     }
-    let wait_ns = if delta_ns < rem { delta_ns } else { rem }
-    if wait_ns > 0 && !eof_reached {
-        let (_, eof) = poll_stdout_once(mut child, mut vt_events, mut wait_tail, total_timer, wait_ns)?
-        if eof { eof_reached = true }
-    }
-    child.write_all(ev.bytes) catch {
-        err => fail .IoFailed { message: std.sys.IoKind.message(err.kind) },
+    let rc = PtyFfi.write(session, ev.bytes, std.ffi.CSize.from_u64(ev.bytes.len()))
+    if rc != PTY_OK {
+        fail .IoFailed { message: "pty write failed" }
     }
 }
 
 priv fn run_steps_loop(
-    mut child: std.sys.IoChild,
+    session: std.ffi.MutPtr<u8>,
     steps: [TerminalStep],
     cadence: CadenceSchedule,
     config: TerminalSessionConfig,
     total_timer: std.time.Timer,
     mut vt_events: Vec<VtStreamEvent>,
-) -> () needs { std.sys.Process, std.sys.Clock } fails { PtyRunnerError } {
+) -> () needs { PtyFfi, std.sys.Clock } fails { PtyRunnerError } {
     let wait_tail = std.bytes.Bytes.new()
     let cadence_idx: u64 = 0
     let prev_key_ns: u64 = 0
@@ -217,7 +300,7 @@ priv fn run_steps_loop(
                     let dec = std.text.decode_char(text, idx)
                     idx += dec.len
                     send_next_keystroke(
-                        mut child,
+                        session,
                         cadence,
                         mut cadence_idx,
                         mut prev_key_ns,
@@ -231,7 +314,7 @@ priv fn run_steps_loop(
             },
             .Enter | .Key { key: _ } | .Ctrl { key: _ } => {
                 send_next_keystroke(
-                    mut child,
+                    session,
                     cadence,
                     mut cadence_idx,
                     mut prev_key_ns,
@@ -254,7 +337,7 @@ priv fn run_steps_loop(
                     if eof_reached {
                         std.time.sleep(std.time.nanos(slice))
                     } else {
-                        let (_, eof) = poll_stdout_once(mut child, mut vt_events, mut wait_tail, total_timer, slice)?
+                        let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
                         if eof { eof_reached = true }
                     }
                 }
@@ -268,7 +351,12 @@ priv fn run_steps_loop(
             .Wait { pattern, timeout_ns } => {
                 let pat_bytes = std.bytes.of_str(pattern)
                 let step_timer = std.time.Timer.start()
-                while !bytes_contains_pattern(wait_tail.view_of(), pat_bytes) {
+                loop {
+                    let found = bytes_find_pattern(wait_tail.view_of(), pat_bytes)
+                    if found is .Some(match_idx) {
+                        consume_wait_tail_prefix(mut wait_tail, match_idx + pat_bytes.len())
+                        break
+                    }
                     let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
                     if rem_total == 0 {
                         fail .TotalTimedOut
@@ -278,57 +366,141 @@ priv fn run_steps_loop(
                         fail .StepTimedOut { step_index: step_idx, pattern: pattern.clone() }
                     }
                     let slice = bounded_slice(rem_step, rem_total)
-                    let (_, eof) = poll_stdout_once(mut child, mut vt_events, mut wait_tail, total_timer, slice)?
+                    let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
                     if eof { eof_reached = true }
                 }
             },
         }
     }
 
-    child.close_stdin()
     while !eof_reached {
         let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
         if rem_total == 0 {
             fail .TotalTimedOut
         }
         let slice = if rem_total > POLL_SLICE_NS { POLL_SLICE_NS } else { rem_total }
-        let (_, eof) = poll_stdout_once(mut child, mut vt_events, mut wait_tail, total_timer, slice)?
+        let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
         if eof { eof_reached = true }
     }
 }
 
-/// Runs a controlled terminal session on pure Blood `std.sys` process APIs.
+priv fn cstr_slice_to_str(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    if n == 0 {
+        return "pty spawn failed"
+    }
+    std.text.from_utf8_slice(buf[0..n]) catch {
+        Malformed => "pty spawn failed",
+    }
+}
+
+priv fn spawn_pty_session(
+    program: str,
+    args: [str],
+    config: TerminalSessionConfig,
+    env_entries: [str],
+) -> std.ffi.MutPtr<u8> needs { PtyFfi } fails { PtyRunnerError } {
+    provide { std.mem.Arena } {
+        let prog_c = std.ffi.CStr.from_str(program) catch {
+            _ => fail .InvalidProgram,
+        }
+        let cwd_c = std.ffi.CStr.from_str(config.cwd) catch {
+            _ => fail .Script { err: .InvalidCwd },
+        }
+
+        let cstrs: Vec<std.ffi.CStr> = []
+        let argv_ptrs: Vec<u64> = []
+        argv_ptrs.push(prog_c.as_ptr())
+        for i in 0..args.len() {
+            let a_c = std.ffi.CStr.from_str(args[i]) catch {
+                _ => fail .Script { err: .InvalidStep },
+            }
+            argv_ptrs.push(a_c.as_ptr())
+            cstrs.push(a_c)
+        }
+        argv_ptrs.push(0)
+
+        let env_ptrs: Vec<u64> = []
+        for i in 0..env_entries.len() {
+            let e_c = std.ffi.CStr.from_str(env_entries[i]) catch {
+                _ => fail .Script { err: .InvalidEnvValue },
+            }
+            env_ptrs.push(e_c.as_ptr())
+            cstrs.push(e_c)
+        }
+        env_ptrs.push(0)
+
+        defer keep(cstrs)
+        defer keep(argv_ptrs)
+        defer keep(env_ptrs)
+
+        let out_session = std.ffi.MutPtr.null<u8>()
+        let err_buf: Vec<u8> = Vec.filled(256, 0)
+        let rc = PtyFfi.spawn(
+            prog_c,
+            argv_ptrs,
+            cwd_c,
+            env_ptrs,
+            config.cols,
+            config.rows,
+            mut out_session,
+            mut err_buf,
+            std.ffi.CSize.from_u64(256),
+        )
+        if rc != PTY_OK || out_session.is_null() {
+            if rc == PTY_INVALID_ARG {
+                fail .InvalidProgram
+            }
+            fail .SpawnFailed { message: cstr_slice_to_str(err_buf) }
+        }
+        out_session
+    }
+}
+
+/// Runs a controlled terminal session inside an OS pseudo-terminal (PTY).
 ///
-/// Compiles `steps` via `compile_cadence`, spawns `program` inside `config.cwd`
-/// with strictly allowlisted `config.env`, enforces per-step and total timeouts,
-/// records output chunks via `record_vt_stream`, and guarantees child termination
-/// and reaping on completion, timeout, or error.
+/// Compiles `steps` via `compile_cadence`, spawns `program` in a PTY sized to
+/// `(config.cols, config.rows)` inside `config.cwd` with strictly allowlisted
+/// `config.env`, enforces per-step and total timeouts, records output chunks via
+/// `record_vt_stream`, and guarantees child termination and reaping on
+/// completion, timeout, or error.
 //bsq:future-use gofastercloud/blooddotdemo#11
 pub fn run_pty_session(
     program: str,
     args: [str],
     config: TerminalSessionConfig,
     steps: [TerminalStep],
-) -> TerminalSessionResult needs { std.sys.Process, std.sys.Clock } fails { PtyRunnerError } {
+) -> TerminalSessionResult needs { PtyFfi, std.sys.Clock } fails { PtyRunnerError } {
+    if program.trim().is_empty() || program_has_control_byte(program) {
+        fail .InvalidProgram
+    }
     let cadence = compile_cadence(config, steps) catch {
         e => fail .Script { err: e },
     }
-    let cmd = build_session_command(program, args, config)?
-    let opts = std.sys.SpawnOptions.piped()
-    opts.stderr = .MergeStdout
-    opts.own_group = true
+    let env_entries = build_allowlisted_env(config.env)?
 
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        err => fail .SpawnFailed { message: std.sys.IoKind.message(err.kind) },
-    }
-
+    let session = spawn_pty_session(program, args, config, env_entries)?
     let total_timer = std.time.Timer.start()
     let vt_events: Vec<VtStreamEvent> = []
-    let loop_res = try run_steps_loop(mut child, steps, cadence, config, total_timer, mut vt_events)
+    let loop_res = try run_steps_loop(session, steps, cadence, config, total_timer, mut vt_events)
     match loop_res {
         .Ok(_) => {
-            let exit = child.close_exit() catch {
-                err => fail .IoFailed { message: std.sys.IoKind.message(err.kind) },
+            let exit_kind: i32 = 0
+            let exit_val: u8 = 0
+            let wrc = PtyFfi.wait_exit(session, mut exit_kind, mut exit_val)
+            PtyFfi.close(session)
+            if wrc != PTY_OK {
+                fail .IoFailed { message: "pty wait_exit failed" }
+            }
+            let exit: std.sys.Exit = if exit_kind == PTY_EXIT_CODE {
+                .Code { code: exit_val }
+            } else if exit_kind == PTY_EXIT_SIGNAL {
+                .Signal { number: exit_val }
+            } else {
+                .Unknown
             }
             let recording = record_vt_stream(config.cols, config.rows, vt_events) catch {
                 e => fail .Script { err: e },
@@ -340,7 +512,7 @@ pub fn run_pty_session(
             }
         },
         .Err(err) => {
-            child.abort()
+            PtyFfi.abort(session)
             fail err
         },
     }

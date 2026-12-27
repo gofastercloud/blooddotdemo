@@ -134,22 +134,43 @@ priv fn flush_invalid_utf8(mut m: VtMachine) {
 
 priv fn decode_utf8_buf(buf: [u8]) -> u32 {
     if buf.len() == 2 {
-        let b0 = (buf[0] & 0x1f).to_u32()
-        let b1 = (buf[1] & 0x3f).to_u32()
-        return (b0 << 6) | b1
+        let b0 = buf[0]
+        let b1 = buf[1]
+        if b0 < 0xc2 || (b1 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x1f).to_u32() << 6) | (b1 & 0x3f).to_u32()
+        return if cp < 0x80 { 0xfffd } else { cp }
     }
     if buf.len() == 3 {
-        let b0 = (buf[0] & 0x0f).to_u32()
-        let b1 = (buf[1] & 0x3f).to_u32()
-        let b2 = (buf[2] & 0x3f).to_u32()
-        return (b0 << 12) | (b1 << 6) | b2
+        let b0 = buf[0]
+        let b1 = buf[1]
+        let b2 = buf[2]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x0f).to_u32() << 12) | ((b1 & 0x3f).to_u32() << 6) | (b2 & 0x3f).to_u32()
+        if cp < 0x0800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return 0xfffd
+        }
+        return cp
     }
     if buf.len() == 4 {
-        let b0 = (buf[0] & 0x07).to_u32()
-        let b1 = (buf[1] & 0x3f).to_u32()
-        let b2 = (buf[2] & 0x3f).to_u32()
-        let b3 = (buf[3] & 0x3f).to_u32()
-        return (b0 << 18) | (b1 << 12) | (b2 << 6) | b3
+        let b0 = buf[0]
+        let b1 = buf[1]
+        let b2 = buf[2]
+        let b3 = buf[3]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3f).to_u32() << 12)
+            | ((b2 & 0x3f).to_u32() << 6)
+            | (b3 & 0x3f).to_u32()
+        if cp < 0x10000 || cp > 0x10ffff {
+            return 0xfffd
+        }
+        return cp
     }
     0xfffd
 }

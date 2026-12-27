@@ -5,13 +5,13 @@ Package {
     ffi: Ffi {
         symbols: ["blooddemo_*"]
         macos: Link {
-            c_sources: ["src/host/mac/window_capture.m"]
+            c_sources: ["src/host/mac/window_capture.m", "src/host/mac/pty_host.c"]
             include_dirs: ["src/host/mac"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo", "AVFoundation", "Foundation"]
         }
         linux: Link {
-            c_sources: ["src/host/linux/window_capture_stub.c"]
+            c_sources: ["src/host/linux/window_capture_stub.c", "src/host/linux/pty_host.c"]
             include_dirs: ["src/host/mac"]
             c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
         }
