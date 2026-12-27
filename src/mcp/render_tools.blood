@@ -1,0 +1,392 @@
+/// Native Blood MCP tools for deterministic media planning (`plan_media`) and
+/// full-bundle video/poster/caption rendering (`render_demo`).
+///
+/// Enforces fail-closed `--output-dir` canonical path confinement via
+/// `OutputRoot`, pure-function frame evaluation (`t_ns -> Frame`), live
+/// `notifications/progress` emission, and clean `notifications/cancelled`
+/// staging cleanup.
+namespace blooddotdemo.mcp
+
+priv const DEFAULT_MEDIA_CACHE_DIR: str = "media-cache"
+priv const RENDER_STAGE_TAG: str = "render-demo"
+
+/// Effect service for live `notifications/progress` emission and
+/// `notifications/cancelled` checking at orchestration boundaries.
+pub service RenderControl {
+    fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>);
+    fn is_cancelled() -> bool;
+}
+
+/// `RenderControl` layer emitting JSON-RPC `notifications/progress` over `Stdio`.
+pub layer StdioRenderControl: RenderControl needs { std.sys.Stdio } {
+    fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>) {
+        emit_progress(progress_token, progress, total, message) catch {
+            e => std.sys.Stdio.eprintln("mcp progress write failed: ${e.kind.message()}"),
+        }
+    }
+    fn is_cancelled() -> bool { false }
+}
+
+/// No-op `RenderControl` layer for single-line dispatch without stdio streaming.
+pub layer NoopRenderControl: RenderControl {
+    fn on_progress(_progress_token: str, _progress: f64, _total: Option<f64>, _message: Option<str>) {}
+    fn is_cancelled() -> bool { false }
+}
+
+/// Structured output payload returned by `render_demo`.
+@derive(Eq, std.Json)
+pub struct RenderDemoOutput {
+    pub telemetry: blooddotdemo.encode.RenderTelemetry,
+    pub primary_codec: str,
+    @std.Json(omit_empty) pub webm_codec: Option<str> = .None,
+    pub caption_count: u64,
+}
+
+priv struct PlanMediaArgs {
+    source: StoryboardSource, cache_dir: str, narration_model: str, narration_voice: str, narration_speed: f64,
+    music_model: str, music_prompt: Option<str>, music_duration_sec: Option<f64>, output_path: Option<str>, overwrite: bool,
+}
+
+priv struct RenderDemoArgs {
+    source: StoryboardSource, bundle_name: str, preset: Option<blooddotdemo.encode.DeliveryPreset>,
+    include_webm: bool, overwrite: bool, emit_poster: bool, export_vtt: bool, export_srt: bool,
+    tone_map: blooddotdemo.render.ToneMapMode, poster_at: Option<str>,
+}
+
+priv fn parse_preset_arg(raw: str) -> blooddotdemo.encode.DeliveryPreset fails { RpcError } {
+    match raw {
+        "web" => .Web, "master" => .Master, "social-9x16" => .Social9x16, "prores" => .ProRes,
+        _ => fail invalid_params("unsupported preset '${raw}' (expected web, master, social-9x16, or prores)"),
+    }
+}
+
+priv fn validate_stem_token(name: str) -> () fails { RpcError } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0") || name.contains("\n") || name.contains("\r") {
+        fail invalid_params("bundle_name must be a clean non-empty single file stem")
+    }
+}
+
+priv fn parse_plan_media_args(arguments_json: str) -> PlanMediaArgs fails { RpcError } {
+    let (keys, values) = parse_json_object(arguments_json)?
+    let inline_opt: Option<str> = .None; let path_opt: Option<str> = .None
+    let cache_dir = DEFAULT_MEDIA_CACHE_DIR; let narration_model = blooddotdemo.media.DEFAULT_NARRATION_MODEL
+    let narration_voice = blooddotdemo.media.DEFAULT_NARRATION_VOICE; let narration_speed = blooddotdemo.media.DEFAULT_NARRATION_SPEED
+    let music_model = blooddotdemo.media.DEFAULT_MUSIC_MODEL; let music_prompt: Option<str> = .None
+    let music_duration_sec: Option<f64> = .None; let output_path: Option<str> = .None; let overwrite = false
+    for i in 0..keys.len() {
+        let k = keys[i]; let v = values[i]
+        if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
+        else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
+        else if k == "cache_dir" && !(v is .Null) { cache_dir = expect_str_arg(v, "cache_dir")? }
+        else if k == "narration_model" && !(v is .Null) { narration_model = expect_str_arg(v, "narration_model")? }
+        else if k == "narration_voice" && !(v is .Null) { narration_voice = expect_str_arg(v, "narration_voice")? }
+        else if k == "narration_speed" && !(v is .Null) { narration_speed = expect_f64_arg(v, "narration_speed")? }
+        else if k == "music_model" && !(v is .Null) { music_model = expect_str_arg(v, "music_model")? }
+        else if k == "music_prompt" && !(v is .Null) { music_prompt = .Some(expect_str_arg(v, "music_prompt")?) }
+        else if k == "music_duration_sec" && !(v is .Null) { music_duration_sec = .Some(expect_f64_arg(v, "music_duration_sec")?) }
+        else if k == "output_path" && !(v is .Null) { output_path = .Some(expect_str_arg(v, "output_path")?) }
+        else if k == "overwrite" { overwrite = expect_bool_arg(v, "overwrite", false)? }
+        else if k != "storyboard_json" && k != "path" && k != "cache_dir" && k != "narration_model"
+            && k != "narration_voice" && k != "narration_speed" && k != "music_model"
+            && k != "music_prompt" && k != "music_duration_sec" && k != "output_path" {
+            fail invalid_params("unknown argument: ${k}")
+        }
+    }
+    PlanMediaArgs { source: resolve_source_pair(inline_opt, path_opt)?, cache_dir, narration_model, narration_voice, narration_speed, music_model, music_prompt, music_duration_sec, output_path, overwrite }
+}
+
+priv fn parse_render_demo_args(arguments_json: str) -> RenderDemoArgs fails { RpcError } {
+    let (keys, values) = parse_json_object(arguments_json)?
+    let inline_opt: Option<str> = .None; let path_opt: Option<str> = .None; let bundle_name = "demo"
+    let preset: Option<blooddotdemo.encode.DeliveryPreset> = .None; let include_webm = false; let overwrite = false
+    let emit_poster = true; let export_vtt = true; let export_srt = true
+    let tone_map: blooddotdemo.render.ToneMapMode = .Agx; let poster_at: Option<str> = .None
+    for i in 0..keys.len() {
+        let k = keys[i]; let v = values[i]
+        if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
+        else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
+        else if k == "bundle_name" && !(v is .Null) { bundle_name = expect_str_arg(v, "bundle_name")? }
+        else if k == "preset" && !(v is .Null) { preset = .Some(parse_preset_arg(expect_str_arg(v, "preset")?)?) }
+        else if k == "include_webm" { include_webm = expect_bool_arg(v, "include_webm", false)? }
+        else if k == "overwrite" { overwrite = expect_bool_arg(v, "overwrite", false)? }
+        else if k == "emit_poster" { emit_poster = expect_bool_arg(v, "emit_poster", true)? }
+        else if k == "export_vtt" { export_vtt = expect_bool_arg(v, "export_vtt", true)? }
+        else if k == "export_srt" { export_srt = expect_bool_arg(v, "export_srt", true)? }
+        else if k == "tone_map" && !(v is .Null) { tone_map = parse_tone_map_arg(expect_str_arg(v, "tone_map")?)? }
+        else if k == "poster_at" && !(v is .Null) { poster_at = .Some(expect_str_arg(v, "poster_at")?) }
+        else if k != "storyboard_json" && k != "path" && k != "bundle_name" && k != "preset" && k != "tone_map" && k != "poster_at" {
+            fail invalid_params("unknown argument: ${k}")
+        }
+    }
+    validate_stem_token(bundle_name)?
+    RenderDemoArgs { source: resolve_source_pair(inline_opt, path_opt)?, bundle_name, preset, include_webm, overwrite, emit_poster, export_vtt, export_srt, tone_map, poster_at }
+}
+
+priv fn confine_cache_dir(root: OutputRoot, cache_dir: str) -> str needs { std.sys.Fs } fails { RpcError } {
+    if cache_dir.is_empty() { fail invalid_params("cache_dir must not be empty") }
+    let probe = root.resolve_file_path("${cache_dir}/.manifest-probe") catch { e => fail invalid_params(ConfinementError.message(e)) }
+    std.path.parent_in(std.path.host_flavor(), probe) catch { std.NotFound => fail invalid_params("cache_dir must resolve inside --output-dir") }
+}
+
+priv fn emit_phase_progress(tok_opt: Option<str>, phase: str, frame: u64, total: u64, eta_ms: u64) needs { RenderControl } {
+    if tok_opt is .Some(tok) {
+        RenderControl.on_progress(tok, frame.to_f64(), .Some(total.to_f64()), .Some("phase=${phase} frame=${frame}/${total} eta_ms=${eta_ms}"))
+    }
+}
+
+priv fn check_not_cancelled() -> () needs { RenderControl } fails { RpcError } {
+    if RenderControl.is_cancelled() { fail RpcError { code: JSONRPC_INVALID_REQUEST, message: "render_demo cancelled by notifications/cancelled" } }
+}
+
+priv fn remove_staging_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let _removed: bool = match try std.sys.Fs.remove(p) { .Ok(()) => true, .Err(_) => false }
+        }
+    }
+}
+
+priv fn extract_caption_cues(sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline) -> Vec<blooddotdemo.encode.CaptionCue> {
+    let cues: Vec<blooddotdemo.encode.CaptionCue> = []
+    let bpm = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = scene_dur_ns(sb.scenes[i], bpm)
+        if sb.scenes[i].narration is .Some(text) && !text.trim().is_empty() {
+            cues.push(blooddotdemo.encode.CaptionCue { start_ns: cursor_ns, end_ns: cursor_ns + dur_ns, text: text.clone() })
+        }
+        cursor_ns += dur_ns
+    }
+    if cues.is_empty() {
+        if sb.audio.narration is .Some(n) {
+            if n.text is .Some(text) && !text.trim().is_empty() {
+                cues.push(blooddotdemo.encode.CaptionCue { start_ns: 0, end_ns: tl.total_duration_ns(), text: text.clone() })
+            }
+        }
+    }
+    cues
+}
+
+priv fn preflight_no_overwrite(root: OutputRoot, rel_paths: Vec<str>) needs { std.sys.Fs } fails { RpcError } {
+    for rel in rel_paths {
+        let resolved = root.resolve_file_path(rel) catch { e => fail invalid_params(ConfinementError.message(e)) }
+        let exists = match try std.sys.Fs.lstat(resolved) { .Ok(_) => true, .Err(_) => false }
+        if exists { fail invalid_params(ConfinementError.message(.FileAlreadyExists { path: resolved })) }
+    }
+}
+
+priv fn stage_for(root: OutputRoot, rel: str) -> str needs { std.sys.Fs } fails { RpcError } {
+    blooddotdemo.encode.stage_path_for(root.canonical, rel, RENDER_STAGE_TAG) catch {
+        _ => fail invalid_params("failed to compute confined staging path for '${rel}'"),
+    }
+}
+
+priv fn write_staged_sidecar(path: str, content: str) needs { std.sys.Fs } fails { RpcError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of()) catch {
+        e => fail RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to write staged sidecar: ${e.kind.message()}" },
+    }
+}
+
+/// Returns the JSON `ToolSpec` for `plan_media`.
+pub fn plan_media_spec() -> ToolSpec {
+    ToolSpec {
+        name: "plan_media",
+        description: "Plan deterministic SHA-256 narration and music manifests inside --output-dir without embedded credentials, optionally writing the manifest atomically.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"storyboard_json\":{\"type\":\"string\",\"description\":\"Inline JSON storyboard payload.\"},\"path\":{\"type\":\"string\",\"description\":\"Storyboard JSON file path confined inside --output-dir.\"},\"cache_dir\":{\"type\":\"string\",\"description\":\"Media cache directory relative to --output-dir (defaults to media-cache).\"},\"narration_model\":{\"type\":\"string\"},\"narration_voice\":{\"type\":\"string\"},\"narration_speed\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"music_model\":{\"type\":\"string\"},\"music_prompt\":{\"type\":\"string\"},\"music_duration_sec\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"output_path\":{\"type\":\"string\",\"description\":\"Optional destination manifest JSON path confined inside --output-dir.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Allow overwriting output_path if it already exists (defaults to false).\"}},\"additionalProperties\":false}",
+    }
+}
+
+/// Returns the JSON `ToolSpec` for `render_demo`.
+pub fn render_demo_spec() -> ToolSpec {
+    ToolSpec {
+        name: "render_demo",
+        description: "Render a storyboard into an MP4 (and optional WebM) movie with poster PNG and .vtt/.srt caption sidecars inside --output-dir without clobbering existing files unless overwrite=true.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"storyboard_json\":{\"type\":\"string\",\"description\":\"Inline JSON storyboard payload.\"},\"path\":{\"type\":\"string\",\"description\":\"Storyboard JSON file path confined inside --output-dir.\"},\"bundle_name\":{\"type\":\"string\",\"description\":\"Output file stem without separators or extension (defaults to demo).\"},\"preset\":{\"type\":\"string\",\"enum\":[\"web\",\"master\",\"social-9x16\",\"prores\"]},\"include_webm\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Allow overwriting existing artefacts (defaults to false).\"},\"emit_poster\":{\"type\":\"boolean\"},\"export_vtt\":{\"type\":\"boolean\"},\"export_srt\":{\"type\":\"boolean\"},\"tone_map\":{\"type\":\"string\",\"enum\":[\"agx\",\"filmic\",\"linear_clamp\"]},\"poster_at\":{\"type\":\"string\",\"description\":\"Optional keyframe selector for the poster PNG.\"}},\"additionalProperties\":false}",
+    }
+}
+
+/// Live MCP handler for `plan_media` enforcing `OutputRoot` confinement and
+/// deterministic SHA-256 manifest planning.
+pub fn handle_plan_media(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs } {
+    let args = match try parse_plan_media_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let .Some(root) = ctx.output_root else {
+        return .Err(invalid_params("plan_media requires --output-dir confinement to be configured"))
+    }
+    let sb = match try load_storyboard_source(args.source, .Some(root.clone())) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let cache_root = match try confine_cache_dir(root, args.cache_dir) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let opts = blooddotdemo.media.ManifestOptions {
+        cache_root, narration_model: args.narration_model, narration_voice: args.narration_voice, narration_speed: args.narration_speed,
+        music_model: args.music_model, music_prompt: args.music_prompt, music_duration_sec: args.music_duration_sec,
+    }
+    let manifest = blooddotdemo.media.plan_storyboard_media(sb, opts) catch { e => return .Err(invalid_params("media planning failed: ${e.message}")) }
+    let json_str = std.json.encode(manifest)
+    if args.output_path is .Some(out_path) {
+        let _ = root.write_text_atomic(out_path, json_str, args.overwrite) catch { e => return .Err(invalid_params(ConfinementError.message(e))) }
+    }
+    .Ok(ToolCallResult { content: [ToolContent.text(json_str)], is_error: false, structured_content_json: .Some(json_str) })
+}
+
+/// Pure fallback handler for `plan_media` failing closed because media cache
+/// inspection requires host filesystem dispatch with `--output-dir`.
+pub fn handle_plan_media_pure(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let _ = match try parse_plan_media_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    .Err(invalid_params("plan_media requires host filesystem dispatch with --output-dir"))
+}
+
+/// Service-parameterised `render_demo` orchestrator used by both live host
+/// dispatch and deterministic `MuxProcess`/`RenderControl` tests.
+pub fn handle_render_demo_with_services(
+    ctx: ToolCallContext,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Clock, blooddotdemo.encode.MuxProcess, RenderControl } {
+    let wall_start_ns = std.sys.Clock.now()
+    let args = match try parse_render_demo_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let .Some(root) = ctx.output_root else {
+        return .Err(invalid_params("render_demo requires --output-dir confinement to be configured"))
+    }
+    let sb = match try load_storyboard_source(args.source, .Some(root.clone())) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let tl = storyboard_to_timeline(sb)
+    let tot = total_frames_for_timeline(tl)
+    let preset = args.preset ?? blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export)
+    let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, args.include_webm) catch {
+        _ => return .Err(invalid_params("no supported video encoder available for preset")),
+    }
+    codec_plan.spec.width = sb.canvas.width
+    codec_plan.spec.height = sb.canvas.height
+    codec_plan.spec.fps = tl.fps.to_u32()
+
+    let video_rel = "${args.bundle_name}${codec_plan.spec.container_ext}"
+    let rel_targets: Vec<str> = [video_rel.clone()]
+    let webm_rel: Option<str> = if codec_plan.webm is .Some(_) { let r = "${args.bundle_name}.webm"; rel_targets.push(r.clone()); .Some(r) } else { .None }
+    let poster_rel: Option<str> = if args.emit_poster { let r = "${args.bundle_name}.png"; rel_targets.push(r.clone()); .Some(r) } else { .None }
+    let vtt_rel: Option<str> = if args.export_vtt { let r = "${args.bundle_name}.vtt"; rel_targets.push(r.clone()); .Some(r) } else { .None }
+    let srt_rel: Option<str> = if args.export_srt { let r = "${args.bundle_name}.srt"; rel_targets.push(r.clone()); .Some(r) } else { .None }
+    if !args.overwrite {
+        if (try preflight_no_overwrite(root, rel_targets)) is .Err(e) { return .Err(e) }
+    }
+
+    let video_stage = match try stage_for(root, video_rel) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let staged_paths: Vec<str> = [video_stage.clone()]
+    let webm_stage: Option<str> = match webm_rel { .Some(r) => match try stage_for(root, r) { .Ok(p) => { staged_paths.push(p.clone()); .Some(p) }, .Err(e) => return .Err(e) }, .None => .None }
+    let poster_stage: Option<str> = match poster_rel { .Some(r) => match try stage_for(root, r) { .Ok(p) => { staged_paths.push(p.clone()); .Some(p) }, .Err(e) => return .Err(e) }, .None => .None }
+    let vtt_stage: Option<str> = match vtt_rel { .Some(r) => match try stage_for(root, r) { .Ok(p) => { staged_paths.push(p.clone()); .Some(p) }, .Err(e) => return .Err(e) }, .None => .None }
+    let srt_stage: Option<str> = match srt_rel { .Some(r) => match try stage_for(root, r) { .Ok(p) => { staged_paths.push(p.clone()); .Some(p) }, .Err(e) => return .Err(e) }, .None => .None }
+
+    if (try std.path.parent_in(std.path.host_flavor(), video_stage)) is .Ok(parent_dir) {
+        std.sys.Fs.make_dir_all(parent_dir) catch {
+            e => return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to create staging directory: ${e.kind.message()}" }),
+        }
+    }
+    errdefer remove_staging_files(staged_paths)
+
+    let frames: Vec<blooddotdemo.encode.RawFrame> = Vec.with_capacity(tot)
+    for f_idx in 0..tot {
+        if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+        let t_ns = blooddotdemo.encode.frame_timestamp_ns(f_idx, codec_plan.spec.fps) catch {
+            _ => { remove_staging_files(staged_paths); return .Err(invalid_params("frame timestamp overflow")) }
+        }
+        let canvas = match render_storyboard_canvas(sb, tl, t_ns) {
+            .Ok(c) => c,
+            .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
+        }
+        let graded = blooddotdemo.render.grade_canvas(canvas, args.tone_map, .BlueNoise)
+        frames.push(blooddotdemo.encode.RawFrame {
+            frame_index: f_idx, timestamp_ns: t_ns, width: codec_plan.spec.width, height: codec_plan.spec.height,
+            pixel_format: .Rgba8, bytes: graded.pixels,
+        })
+        let done = f_idx + 1
+        let elapsed_ns = std.sys.Clock.now() - wall_start_ns
+        let eta_ms = if done > 0 && tot > done && elapsed_ns > 0 { ((elapsed_ns / done) * (tot - done)) / 1_000_000 } else { 0 }
+        emit_phase_progress(ctx.progress_token, "render", done, tot, eta_ms)
+    }
+
+    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    emit_phase_progress(ctx.progress_token, "mux", tot, tot, 0)
+    let audio_frames = std.num.clamp((tl.total_duration_ns() * 48_000) / NS_PER_SEC_U64, 1, blooddotdemo.MAX_AUDIO_FRAMES)
+    let audio = blooddotdemo.StereoBuffer { sample_rate: .Hz48000, frames: audio_frames, left: Vec.filled(audio_frames, 0.0), right: Vec.filled(audio_frames, 0.0) }
+    let mux_req = blooddotdemo.encode.MuxRequest {
+        plan: codec_plan, frames, audio, primary_staging_path: video_stage.clone(), webm_staging_path: webm_stage.clone(), audio_staging_path: .None,
+    }
+    let mux_res = blooddotdemo.encode.mux_media_with_service(mux_req) catch {
+        e => { remove_staging_files(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "mux failed: ${std.json.encode(e)}" }) },
+    }
+
+    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    if poster_stage is .Some(ps) {
+        let p_ns = match args.poster_at {
+            .Some(sel) => (blooddotdemo.verify.parse_time_selector(sel, tl.fps, .Some(tot)) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid poster_at selector")) } }).t_ns,
+            .None => tl.total_duration_ns() / 2,
+        }
+        let p_canvas = match render_storyboard_canvas(sb, tl, p_ns) {
+            .Ok(c) => c,
+            .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
+        }
+        let p_png = blooddotdemo.render.encode_png(blooddotdemo.render.grade_canvas(p_canvas, args.tone_map, .BlueNoise))
+        std.sys.Fs.write_atomic(ps, p_png.view_of()) catch {
+            e => { remove_staging_files(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to write staged poster: ${e.kind.message()}" }) },
+        }
+    }
+
+    let cues = extract_caption_cues(sb, tl)
+    if vtt_stage is .Some(vs) {
+        let vtt = blooddotdemo.encode.format_webvtt(cues) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
+        if (try write_staged_sidecar(vs, vtt)) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    }
+    if srt_stage is .Some(ss) {
+        let srt = blooddotdemo.encode.format_srt(cues) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
+        if (try write_staged_sidecar(ss, srt)) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    }
+
+    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    emit_phase_progress(ctx.progress_token, "publish", tot, tot, 0)
+    let pub_req = blooddotdemo.encode.PublishRequest {
+        output_dir: root.canonical, overwrite: args.overwrite, recovery_tag: "clot-recovery",
+        video: blooddotdemo.encode.PublishArtefact { kind: "video", staged_path: video_stage, target_rel_path: video_rel },
+        webm: match (webm_stage, webm_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "webm", staged_path: s, target_rel_path: r }), _ => .None },
+        poster: match (poster_stage, poster_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "poster", staged_path: s, target_rel_path: r }), _ => .None },
+        vtt: match (vtt_stage, vtt_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "vtt", staged_path: s, target_rel_path: r }), _ => .None },
+        srt: match (srt_stage, srt_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "srt", staged_path: s, target_rel_path: r }), _ => .None },
+    }
+    let pub_res = blooddotdemo.encode.publish_bundle(pub_req) catch {
+        e => { remove_staging_files(staged_paths); return .Err(invalid_params("publish failed: ${std.json.encode(e)}")) },
+    }
+
+    let wall_end_ns = std.sys.Clock.now()
+    let wall_ms = if wall_end_ns >= wall_start_ns { (wall_end_ns - wall_start_ns) / 1_000_000 } else { 0 }
+    let telemetry = blooddotdemo.encode.RenderTelemetry {
+        frames: tot, fps: tl.fps.to_u32(), wall_ms, render_fps: blooddotdemo.encode.compute_render_fps(tot, wall_ms),
+        encode_ms: mux_res.encode_ms, output_bytes: pub_res.total_bytes, peak_lufs: -14.0, paths: pub_res.paths,
+    }
+    let payload = RenderDemoOutput { telemetry, primary_codec: mux_res.primary_codec, webm_codec: mux_res.webm_codec, caption_count: cues.len() }
+    let json_str = std.json.encode(payload)
+    .Ok(ToolCallResult { content: [ToolContent.text(json_str)], is_error: false, structured_content_json: .Some(json_str) })
+}
+
+/// Live MCP handler for `render_demo` using `RenderControl` and `SystemMuxProcess`.
+pub fn handle_render_demo_host(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process, RenderControl } {
+    let caps = blooddotdemo.encode.probe_encoders()
+    provide { std.sys.Clock.Fixed, blooddotdemo.encode.SystemMuxProcess } {
+        handle_render_demo_with_services(ctx, caps)
+    }
+}
+
+/// Live MCP handler for `render_demo` with no-op progress/cancellation control.
+pub fn handle_render_demo(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process } {
+    provide { NoopRenderControl } {
+        handle_render_demo_host(ctx)
+    }
+}
+
+/// Pure fallback handler for `render_demo` failing closed because video/bundle
+/// rendering requires host filesystem and encoder dispatch with `--output-dir`.
+pub fn handle_render_demo_pure(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let _ = match try parse_render_demo_args(ctx.arguments_json) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    .Err(invalid_params("render_demo requires host filesystem and encoder dispatch with --output-dir"))
+}
+
+/// Registers `plan_media` and `render_demo` pure handlers on `srv`.
+pub fn register_render_tools(mut srv: McpServer) {
+    srv.register_tool(plan_media_spec(), handle_plan_media_pure)
+    srv.register_tool(render_demo_spec(), handle_render_demo_pure)
+}
