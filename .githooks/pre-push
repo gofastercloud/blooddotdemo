@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+# BorderSquirrel universal polyglot pre-push gate (bsq doctor --fix-hooks)
+bsq_bin="$(command -v bsq 2>/dev/null || command -v bsq-core 2>/dev/null || true)"
+exec "${bsq_bin:-bsq}" review pre-push --root "$(git rev-parse --show-toplevel)"

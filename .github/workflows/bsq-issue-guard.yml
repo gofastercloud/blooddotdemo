@@ -1,0 +1,401 @@
+name: BSQ Issue Guard
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  verify-issue-receipt:
+    if: contains(github.event.issue.labels.*.name, 'ready') || (contains(github.event.issue.labels.*.name, 'fasttrack') && !contains(github.event.issue.labels.*.name, 'needs-spec'))
+    concurrency:
+      group: bsq-issue-guard-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify CTO spec receipt v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          BSQ_TRUST_STORE_PATH: .bsq/attestation-keys.pub
+        run: |
+          node <<'EOF'
+          'use strict';
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+
+          const MARKER_PREFIX = '<!-- bsq:cto-spec-receipt:';
+          const MARKER_V2 = '<!-- bsq:cto-spec-receipt:v2';
+          const NOTICE_PREFIX = '<!-- bsq:issue-guard-notice:';
+          const RECEIPT_SCHEMA = 'bsq.cto_spec_receipt.v1';
+          const TRUST_SCHEMA = 'bsq.attestation_keys.v1';
+          const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+          const ALLOWED_KEYS = new Set([
+            'schema', 'schema_version', 'role', 'action', 'repo', 'issue',
+            'parent_issue', 'spec_hash', 'threat_surface_delta', 'doc_impact',
+            'ticket_kind', 'model', 'backend', 'issued_at', 'key_id',
+            'signature', 'ed25519_signature',
+          ]);
+          const THREAT_ENUM = new Set(['', 'none', 'unchanged', 'modified', 'new_trust_boundary', 'breaking_security_change']);
+          const DOC_ENUM = new Set(['', 'none', 'in_pr_required']);
+          const KIND_ENUM = new Set(['', 'standard', 'doc_sync', 'release', 'retro']);
+          const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+          const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+
+          const crlfToLF = (s) => String(s || '').replace(/\r\n/g, '\n');
+          const trimASCII = (s) => s.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, '');
+          const sha256Hex = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+          const keyIDFromRaw = (raw) => crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+
+          function parseStrictJSON(text) {
+            let i = 0;
+            const n = text.length;
+            const skipWS = () => {
+              while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++;
+            };
+            const parseString = () => {
+              if (text[i] !== '"') throw new Error('expected string');
+              const start = i++;
+              while (i < n) {
+                const c = text[i++];
+                if (c === '\\') { i++; continue; }
+                if (c === '"') return JSON.parse(text.slice(start, i));
+              }
+              throw new Error('unterminated string');
+            };
+            const parseValue = () => {
+              skipWS();
+              if (i >= n) throw new Error('unexpected end of JSON');
+              const c = text[i];
+              if (c === '{') {
+                i++;
+                const obj = Object.create(null);
+                const seen = new Set();
+                skipWS();
+                if (text[i] === '}') { i++; return obj; }
+                for (;;) {
+                  skipWS();
+                  const k = parseString();
+                  if (seen.has(k)) throw new Error('duplicate JSON key: ' + k);
+                  seen.add(k);
+                  skipWS();
+                  if (text[i++] !== ':') throw new Error('expected colon');
+                  obj[k] = parseValue();
+                  skipWS();
+                  const sep = text[i++];
+                  if (sep === '}') return obj;
+                  if (sep !== ',') throw new Error('expected comma or }');
+                }
+              }
+              if (c === '[') {
+                i++;
+                const arr = [];
+                skipWS();
+                if (text[i] === ']') { i++; return arr; }
+                for (;;) {
+                  arr.push(parseValue());
+                  skipWS();
+                  const sep = text[i++];
+                  if (sep === ']') return arr;
+                  if (sep !== ',') throw new Error('expected comma or ]');
+                }
+              }
+              if (c === '"') return parseString();
+              const rest = text.slice(i);
+              const m = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(rest);
+              if (!m) throw new Error('invalid JSON token');
+              i += m[0].length;
+              return JSON.parse(m[0]);
+            };
+            const val = parseValue();
+            skipWS();
+            if (i !== n) throw new Error('trailing tokens after JSON value');
+            return val;
+          }
+
+          function rawToKeyObject(raw) {
+            if (!Buffer.isBuffer(raw) || raw.length !== 32) throw new Error('invalid Ed25519 public key length');
+            const der = Buffer.concat([ED25519_SPKI_PREFIX, raw]);
+            return crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+          }
+
+          function pemToKeyObjectAndRaw(pemText) {
+            const ko = crypto.createPublicKey({ key: pemText, format: 'pem', type: 'spki' });
+            if (ko.asymmetricKeyType !== 'ed25519') throw new Error('PEM is not an Ed25519 public key');
+            const der = ko.export({ format: 'der', type: 'spki' });
+            if (der.length !== 44 || !der.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) {
+              throw new Error('unexpected Ed25519 SPKI DER');
+            }
+            return { keyObj: ko, raw: der.subarray(12) };
+          }
+
+          function parseTrustStore(data) {
+            const text = data.toString('utf8');
+            const trimmed = text.trim();
+            if (!trimmed) throw new Error('empty trust store');
+            if (trimmed.toUpperCase().includes('PRIVATE KEY')) {
+              throw new Error('private key material forbidden in public trust store');
+            }
+            if (trimmed.startsWith('{')) {
+              const ks = parseStrictJSON(trimmed);
+              if (ks.schema !== TRUST_SCHEMA) throw new Error('unsupported keyset schema');
+              if (!Array.isArray(ks.keys) || ks.keys.length === 0) throw new Error('keyset contains no keys');
+              return ks.keys.map((k) => {
+                const alg = String(k.algorithm || 'ed25519').trim().toLowerCase();
+                if (alg !== 'ed25519') throw new Error('unsupported algorithm ' + alg);
+                let resolvedRaw = null;
+                let keyObj = null;
+                if (typeof k.public_key === 'string' && k.public_key.trim()) {
+                  const raw = Buffer.from(k.public_key.trim(), 'base64');
+                  if (raw.length !== 32) throw new Error('invalid base64 public_key');
+                  resolvedRaw = raw;
+                  keyObj = rawToKeyObject(raw);
+                }
+                if (typeof k.pem === 'string' && k.pem.trim()) {
+                  const parsed = pemToKeyObjectAndRaw(k.pem.trim());
+                  if (resolvedRaw && !resolvedRaw.equals(parsed.raw)) {
+                    throw new Error('conflicting public_key and pem');
+                  }
+                  resolvedRaw = parsed.raw;
+                  keyObj = parsed.keyObj;
+                }
+                if (!resolvedRaw) throw new Error('missing public_key and pem');
+                return {
+                  key_id: (typeof k.key_id === 'string' && k.key_id.trim()) ? k.key_id.trim() : keyIDFromRaw(resolvedRaw),
+                  keyObj,
+                };
+              });
+            }
+            if (trimmed.includes('-----BEGIN ')) {
+              const blocks = trimmed.match(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g) || [];
+              if (blocks.length === 0) throw new Error('no valid PEM blocks');
+              return blocks.map((b) => {
+                const { keyObj, raw } = pemToKeyObjectAndRaw(b);
+                return { key_id: keyIDFromRaw(raw), keyObj };
+              });
+            }
+            if (data.length === 32) {
+              return [{ key_id: keyIDFromRaw(data), keyObj: rawToKeyObject(data) }];
+            }
+            if (HEX64_RE.test(trimmed)) {
+              const raw = Buffer.from(trimmed, 'hex');
+              return [{ key_id: keyIDFromRaw(raw), keyObj: rawToKeyObject(raw) }];
+            }
+            const raw = Buffer.from(trimmed, 'base64');
+            if (raw.length === 32) {
+              return [{ key_id: keyIDFromRaw(raw), keyObj: rawToKeyObject(raw) }];
+            }
+            throw new Error('unrecognised trust store format');
+          }
+
+          function canonicalUnsignedJSON(r) {
+            const out = {
+              schema: r.schema,
+              schema_version: r.schema_version,
+              role: r.role,
+              action: r.action,
+              repo: r.repo,
+              issue: r.issue,
+            };
+            if (r.parent_issue) out.parent_issue = r.parent_issue;
+            out.spec_hash = r.spec_hash;
+            if (r.threat_surface_delta) out.threat_surface_delta = r.threat_surface_delta;
+            if (r.doc_impact) out.doc_impact = r.doc_impact;
+            if (r.ticket_kind) out.ticket_kind = r.ticket_kind;
+            if (r.model) out.model = r.model;
+            if (r.backend) out.backend = r.backend;
+            out.issued_at = r.issued_at;
+            if (r.key_id) out.key_id = r.key_id;
+            return JSON.stringify(out);
+          }
+
+          function verifyIssueReceipt(title, body, repo, issueNum, keys) {
+            const s = trimASCII(crlfToLF(body));
+            if (!s) throw new Error('missing CTO spec receipt v2');
+            const idx = s.lastIndexOf(MARKER_PREFIX);
+            if (idx < 0) throw new Error('missing CTO spec receipt v2');
+            if (idx > 0 && s[idx - 1] !== '\n') throw new Error('missing trailing CTO spec receipt v2');
+            if (!s.endsWith('-->')) throw new Error('unterminated or non-trailing CTO spec receipt marker');
+            const block = s.slice(idx);
+            if (!block.startsWith(MARKER_V2)) throw new Error('unsupported CTO spec receipt marker version');
+            const afterStart = block.slice(MARKER_V2.length);
+            if (!afterStart || (afterStart[0] !== '\n' && afterStart[0] !== ' ' && afterStart[0] !== '\t')) {
+              throw new Error('expected whitespace after v2 receipt marker');
+            }
+            const interior = afterStart.slice(0, afterStart.length - 3);
+            if (interior.includes('-->')) throw new Error('unexpected comment terminator inside CTO spec receipt block');
+            const trimmedInterior = trimASCII(interior);
+            if (!trimmedInterior.startsWith('{') || !trimmedInterior.endsWith('}')) {
+              throw new Error('receipt comment interior must be a single JSON object');
+            }
+            const cleanBody = trimASCII(s.slice(0, idx));
+            if (cleanBody.startsWith(MARKER_PREFIX) || cleanBody.includes('\n' + MARKER_PREFIX)) {
+              throw new Error('multiple CTO spec receipt blocks are forbidden');
+            }
+            const r = parseStrictJSON(trimmedInterior);
+            if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('receipt must be JSON object');
+            for (const k of Object.keys(r)) {
+              if (!ALLOWED_KEYS.has(k)) throw new Error('unknown receipt field: ' + k);
+            }
+            if (r.schema !== RECEIPT_SCHEMA) throw new Error('invalid schema');
+            if (typeof r.schema_version !== 'number' || r.schema_version !== 2) throw new Error('invalid schema_version');
+            if (r.role !== 'cto') throw new Error('role must be cto');
+            if (r.action !== 'refine' && r.action !== 'decompose') throw new Error('invalid v2 action');
+            if (typeof r.repo !== 'string' || !r.repo.trim() || r.repo.trim().toLowerCase() !== repo.trim().toLowerCase()) {
+              throw new Error('repo mismatch');
+            }
+            if (typeof r.issue !== 'number' || !Number.isInteger(r.issue) || r.issue !== issueNum) {
+              throw new Error('issue mismatch');
+            }
+            if (r.signature !== undefined && r.signature !== '') throw new Error('legacy HMAC signature forbidden in v2');
+            if (typeof r.spec_hash !== 'string' || !HEX64_RE.test(r.spec_hash.trim())) throw new Error('invalid spec_hash');
+            if (!THREAT_ENUM.has(r.threat_surface_delta || '')) throw new Error('invalid threat_surface_delta');
+            if (!DOC_ENUM.has(r.doc_impact || '')) throw new Error('invalid doc_impact');
+            if (!KIND_ENUM.has(r.ticket_kind || '')) throw new Error('invalid ticket_kind');
+            if (typeof r.issued_at !== 'string' || !RFC3339_RE.test(r.issued_at) || Number.isNaN(Date.parse(r.issued_at))) {
+              throw new Error('invalid issued_at');
+            }
+            if (typeof r.ed25519_signature !== 'string' || !r.ed25519_signature.trim()) {
+              throw new Error('missing ed25519_signature');
+            }
+            const trimmedSig = r.ed25519_signature.trim();
+            const rawSig = Buffer.from(trimmedSig, 'base64');
+            if (rawSig.length !== 64 || rawSig.toString('base64') !== trimmedSig) {
+              throw new Error('non-canonical ed25519_signature');
+            }
+            const wantHash = sha256Hex(trimASCII(crlfToLF(title)) + '\n\n' + cleanBody);
+            if (r.spec_hash.trim().toLowerCase() !== wantHash) throw new Error('spec_hash mismatch');
+            const canonical = Buffer.from(canonicalUnsignedJSON(r), 'utf8');
+            const reqKeyID = typeof r.key_id === 'string' ? r.key_id.trim() : '';
+            let verified = false;
+            for (const entry of keys) {
+              if (reqKeyID && entry.key_id && entry.key_id !== reqKeyID) continue;
+              if (crypto.verify(null, canonical, entry.keyObj, rawSig)) {
+                verified = true;
+                break;
+              }
+            }
+            if (!verified) throw new Error('Ed25519 signature verification failed');
+          }
+
+          async function ghFetch(url, opts = {}) {
+            const headers = Object.assign({
+              'Accept': 'application/vnd.github+json',
+              'Content-Type': 'application/json',
+            }, opts.headers || {});
+            if (process.env.GITHUB_TOKEN) headers['Authorization'] = 'Bearer ' + process.env.GITHUB_TOKEN;
+            return fetch(url, Object.assign({}, opts, { headers }));
+          }
+
+          async function main() {
+            const apiBase = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+            const repo = process.env.GITHUB_REPOSITORY || '';
+            let issueNum = Number(process.env.ISSUE_NUMBER || '0');
+            if (!issueNum && process.env.GITHUB_EVENT_PATH) {
+              const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+              issueNum = Number(ev?.issue?.number || 0);
+            }
+            if (!repo || !issueNum) throw new Error('missing GITHUB_REPOSITORY or ISSUE_NUMBER');
+            const trustPath = process.env.BSQ_TRUST_STORE_PATH || '.bsq/attestation-keys.pub';
+
+            const res = await ghFetch(apiBase + '/repos/' + repo + '/issues/' + issueNum);
+            if (!res.ok) throw new Error('GET issue failed: HTTP ' + res.status);
+            const issue = await res.json();
+            if (String(issue.state || '').toLowerCase() !== 'open') return;
+
+            let hasNeedsSpec = false;
+            const readyLabels = [];
+            const fasttrackLabels = [];
+            for (const lbl of (issue.labels || [])) {
+              const name = typeof lbl === 'string' ? lbl : String(lbl?.name || '');
+              const low = name.trim().toLowerCase();
+              if (low === 'needs-spec') {
+                hasNeedsSpec = true;
+              } else if (low === 'ready' && !readyLabels.includes(name)) {
+                readyLabels.push(name);
+              } else if (low === 'fasttrack' && !fasttrackLabels.includes(name)) {
+                fasttrackLabels.push(name);
+              }
+            }
+            const removeLabels = [];
+            if (readyLabels.length > 0) removeLabels.push(...readyLabels);
+            if (!hasNeedsSpec && fasttrackLabels.length > 0) removeLabels.push(...fasttrackLabels);
+            if (removeLabels.length === 0) return;
+
+            const title = String(issue.title || '');
+            const body = String(issue.body || '');
+            let reason = '';
+            try {
+              const trustData = fs.readFileSync(trustPath);
+              const keys = parseTrustStore(trustData);
+              verifyIssueReceipt(title, body, repo, issueNum, keys);
+              return;
+            } catch (err) {
+              reason = err && err.message ? err.message : String(err);
+            }
+
+            const noticeHash = sha256Hex(repo.trim().toLowerCase() + '#' + issueNum + '\n' + crlfToLF(title) + '\n\n' + crlfToLF(body));
+            const marker = NOTICE_PREFIX + noticeHash + ' -->';
+
+            const apiOrigin = new URL(apiBase).origin;
+            let hasNotice = false;
+            let nextUrl = apiBase + '/repos/' + repo + '/issues/' + issueNum + '/comments?per_page=100';
+            while (nextUrl && !hasNotice) {
+              let parsedNext;
+              try {
+                parsedNext = new URL(nextUrl);
+              } catch {
+                throw new Error('invalid pagination Link URL');
+              }
+              if ((parsedNext.protocol !== 'https:' && parsedNext.protocol !== 'http:') || parsedNext.origin !== apiOrigin) {
+                throw new Error('refusing cross-origin pagination Link URL: ' + parsedNext.origin);
+              }
+              const cRes = await ghFetch(parsedNext.toString());
+              if (!cRes.ok) throw new Error('GET comments failed: HTTP ' + cRes.status);
+              const comments = await cRes.json();
+              for (const c of (Array.isArray(comments) ? comments : [])) {
+                if (String(c?.body || '').includes(marker)) {
+                  hasNotice = true;
+                  break;
+                }
+              }
+              const link = cRes.headers.get('link') || '';
+              const nextMatch = /<([^>]+)>;\s*rel="next"/.exec(link);
+              nextUrl = nextMatch ? nextMatch[1] : '';
+            }
+            if (!hasNotice) {
+              const commentBody = 'Issue guard demoted this issue from dispatch to ' + String.fromCharCode(96) + 'blocked' + String.fromCharCode(96) + ' because ' + reason + '.\n\n' +
+                'Re-run CTO spec refinement with a valid Ed25519-signed ' + String.fromCharCode(96) + 'cto-spec-receipt:v2' + String.fromCharCode(96) + ' block before re-applying ' + String.fromCharCode(96) + 'ready' + String.fromCharCode(96) + ' or ' + String.fromCharCode(96) + 'fasttrack' + String.fromCharCode(96) + '.\n\n' +
+                marker;
+              const pRes = await ghFetch(apiBase + '/repos/' + repo + '/issues/' + issueNum + '/comments', {
+                method: 'POST',
+                body: JSON.stringify({ body: commentBody }),
+              });
+              if (!pRes.ok) throw new Error('POST comment failed: HTTP ' + pRes.status);
+            }
+
+            const addRes = await ghFetch(apiBase + '/repos/' + repo + '/issues/' + issueNum + '/labels', {
+              method: 'POST',
+              body: JSON.stringify({ labels: ['blocked'] }),
+            });
+            if (!addRes.ok) throw new Error('POST blocked label failed: HTTP ' + addRes.status);
+
+            for (const lbl of removeLabels) {
+              const delRes = await ghFetch(apiBase + '/repos/' + repo + '/issues/' + issueNum + '/labels/' + encodeURIComponent(lbl), { method: 'DELETE' });
+              if (!delRes.ok && delRes.status !== 404) throw new Error('DELETE label failed: HTTP ' + delRes.status);
+            }
+          }
+
+          main().catch((err) => {
+            console.error('bsq-issue-guard:', err && err.message ? err.message : err);
+            process.exit(1);
+          });
+          EOF

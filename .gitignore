@@ -1,0 +1,22 @@
+# Blood compiler & store artifacts
+.blood/
+.blood-db/
+target/
+dist/
+out/
+*.mp4
+*.webm
+*.mov
+*.wav
+*.flac
+*.exr
+
+# OS & editor files
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Local media caches
+.narration-cache/
+.media-cache/

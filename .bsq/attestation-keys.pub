@@ -1,0 +1,12 @@
+{
+  "schema": "bsq.attestation_keys.v1",
+  "keys": [
+    {
+      "key_id": "6b9cdcd194913240",
+      "algorithm": "ed25519",
+      "public_key": "aWV0R3f0PziQ6IluA6EgUGNjUGiodjkDGwbU0X02MwU=",
+      "pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaWV0R3f0PziQ6IluA6EgUGNjUGiodjkDGwbU0X02MwU=\n-----END PUBLIC KEY-----\n",
+      "created_at": "2026-12-26T09:38:33Z"
+    }
+  ]
+}
