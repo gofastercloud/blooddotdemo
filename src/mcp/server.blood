@@ -52,6 +52,12 @@ priv layer HostRegistryDispatch(
         if ctx.name == "check_environment" {
             return match handle_check_environment(ctx) { .Ok(res) => res, .Err(e) => fail e }
         }
+        if ctx.name == "validate_storyboard" {
+            return match handle_validate_storyboard(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "scaffold_storyboard" {
+            return match handle_scaffold_storyboard(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
         for i in 0..tools.len() {
             if tools[i].spec.name == ctx.name {
                 let h = tools[i].handler
@@ -116,6 +122,7 @@ pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpSe
         cancelled_requests: [],
     }
     register_env_tools(mut srv)
+    register_storyboard_tools(mut srv)
     srv
 }
 
