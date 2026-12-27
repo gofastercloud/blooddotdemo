@@ -1,0 +1,168 @@
+/// Unit tests for `LinearRgba`, Porter-Duff compositing, `LinearCanvas`, and
+/// analytical rounded-rectangle SDF masks.
+namespace blooddotdemo.render
+
+fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn rgba_approx_eq(a: LinearRgba, b: LinearRgba, eps: f32) -> bool {
+    approx_eq(a.r, b.r, eps) &&
+    approx_eq(a.g, b.g, eps) &&
+    approx_eq(a.b, b.b, eps) &&
+    approx_eq(a.a, b.a, eps)
+}
+
+fn rgba_bits_eq(a: LinearRgba, b: LinearRgba) -> bool {
+    std.f32.to_bits(a.r) == std.f32.to_bits(b.r) &&
+    std.f32.to_bits(a.g) == std.f32.to_bits(b.g) &&
+    std.f32.to_bits(a.b) == std.f32.to_bits(b.b) &&
+    std.f32.to_bits(a.a) == std.f32.to_bits(b.a)
+}
+
+test "porter-duff over identities and linear blending" {
+    let s = rgba_from_straight(0.8, 0.4, 0.2, 0.5)
+    let d = rgba_from_straight(0.2, 0.6, 0.9, 0.8)
+    let t = rgba_transparent()
+    let opaque = rgba_new(0.3, 0.5, 0.7, 1.0)
+
+    assert(rgba_approx_eq(blend_pixel(s, t, .Over), s, 1e-6))
+    assert(rgba_approx_eq(blend_pixel(t, d, .Over), d, 1e-6))
+    assert(rgba_approx_eq(blend_pixel(opaque, d, .Over), opaque, 1e-6))
+
+    let over = blend_pixel(s, d, .Over)
+    assert(rgba_approx_eq(over, rgba_new(0.48, 0.44, 0.46, 0.9), 1e-6))
+}
+
+test "porter-duff in and out identities and partition law" {
+    let s = rgba_from_straight(0.9, 0.3, 0.6, 0.75)
+    let d = rgba_from_straight(0.1, 0.5, 0.8, 0.4)
+    let t = rgba_transparent()
+    let opaque = rgba_white()
+    let black = rgba_black()
+    assert(black.a == 1.0 && black.r == 0.0)
+
+    assert(rgba_approx_eq(blend_pixel(s, t, .In), t, 1e-6))
+    assert(rgba_approx_eq(blend_pixel(s, opaque, .In), s, 1e-6))
+    assert(rgba_approx_eq(blend_pixel(s, t, .Out), s, 1e-6))
+    assert(rgba_approx_eq(blend_pixel(s, opaque, .Out), t, 1e-6))
+
+    // Premultiplied partition identity: In(S, D) + Out(S, D) == S
+    let pin = blend_pixel(s, d, .In)
+    let pout = blend_pixel(s, d, .Out)
+    let sum = rgba_new(pin.r + pout.r, pin.g + pout.g, pin.b + pout.b, pin.a + pout.a)
+    assert(rgba_approx_eq(sum, s, 1e-6))
+}
+
+test "linear rgba sanitises non-finite values and packs 16-bit formats" {
+    let bad = rgba_new(std.f32.NAN, std.f32.INFINITY, -0.5, 2.5)
+    assert(std.f32.is_finite(bad.r) && bad.r == 0.0)
+    assert(std.f32.is_finite(bad.g) && bad.g == 0.0)
+    assert(bad.b == 0.0)
+    assert(bad.a == 1.0)
+
+    let c = rgba_new(0.25, 0.5, 0.75, 1.0)
+    let (hr, hg, hb, ha) = rgba_to_f16_bits(c)
+    let unpacked_f16 = rgba_from_f16_bits(hr, hg, hb, ha)
+    assert(rgba_approx_eq(c, unpacked_f16, 1e-3))
+
+    let (ur, ug, ub, ua) = rgba_to_unorm16(c)
+    let unpacked_u16 = rgba_from_unorm16(ur, ug, ub, ua)
+    assert(rgba_approx_eq(c, unpacked_u16, 1e-4))
+}
+
+test "canvas out-of-bounds safety and clipped rect operations" {
+    let empty = canvas_new(0, 5)
+    assert(empty.pixels.is_empty())
+    assert(rgba_bits_eq(canvas_get_linear(empty, 0, 0), rgba_transparent()))
+    assert(rgba_bits_eq(canvas_get_linear_clamped(empty, 0, 0), rgba_transparent()))
+
+    let c = canvas_new(8, 6)
+    canvas_set_linear(mut c, -1, 0, rgba_white())
+    canvas_set_linear(mut c, 8, 0, rgba_white())
+    canvas_set_linear(mut c, 0, 6, rgba_white())
+    assert(rgba_bits_eq(canvas_get_linear(c, -1, -1), rgba_transparent()))
+    assert(rgba_bits_eq(canvas_get_linear(c, 8, 5), rgba_transparent()))
+
+    let red = rgba_new(1.0, 0.0, 0.0, 1.0)
+    canvas_fill_rect(mut c, -2, -1, 4, 3, red)
+    assert(rgba_bits_eq(canvas_get_linear(c, 0, 0), red))
+    assert(rgba_bits_eq(canvas_get_linear(c, 1, 1), red))
+    assert(rgba_bits_eq(canvas_get_linear(c, 2, 0), rgba_transparent()))
+    assert(rgba_bits_eq(canvas_get_linear(c, 0, 2), rgba_transparent()))
+
+    // Edge-clamped sampling returns boundary pixel
+    assert(rgba_bits_eq(canvas_get_linear_clamped(c, -5, -5), red))
+
+    // Clipped blend_linear and blend_rect
+    canvas_blend_linear(mut c, 3, 3, rgba_new(0.0, 1.0, 0.0, 0.5), .Over)
+    assert(rgba_approx_eq(canvas_get_linear(c, 3, 3), rgba_new(0.0, 1.0, 0.0, 0.5), 1e-6))
+    canvas_blend_rect(mut c, 6, 4, 4, 4, rgba_new(0.0, 0.0, 1.0, 1.0), .Over)
+    assert(rgba_bits_eq(canvas_get_linear(c, 7, 5), rgba_new(0.0, 0.0, 1.0, 1.0)))
+}
+
+test "canvas blit_rect clips strictly to source and destination" {
+    let src = canvas_new(4, 4)
+    let blue = rgba_new(0.0, 0.0, 1.0, 1.0)
+    canvas_clear(mut src, blue)
+
+    let dst = canvas_new(6, 6)
+    canvas_blit_rect(mut dst, src, -1, -1, -1, -1, 4, 4, .Over)
+    assert(rgba_bits_eq(canvas_get_linear(dst, 0, 0), blue))
+    assert(rgba_bits_eq(canvas_get_linear(dst, 2, 2), blue))
+    assert(rgba_bits_eq(canvas_get_linear(dst, 3, 0), rgba_transparent()))
+    assert(rgba_bits_eq(canvas_get_linear(dst, 0, 3), rgba_transparent()))
+}
+
+test "sdf rounded rect symmetry and coverage bounds" {
+    let cx: f32 = 16.0
+    let cy: f32 = 12.0
+    let hw: f32 = 10.0
+    let hh: f32 = 6.0
+    let r: f32 = 3.0
+
+    assert(rounded_rect_sdf(cx, cy, cx, cy, hw, hh, r) < 0.0)
+    assert(approx_eq(rounded_rect_sdf(cx + hw, cy, cx, cy, hw, hh, r), 0.0, 1e-6))
+
+    let dx: f32 = 9.2
+    let dy: f32 = 5.4
+    let d0 = rounded_rect_sdf(cx + dx, cy + dy, cx, cy, hw, hh, r)
+    let d1 = rounded_rect_sdf(cx - dx, cy + dy, cx, cy, hw, hh, r)
+    let d2 = rounded_rect_sdf(cx + dx, cy - dy, cx, cy, hw, hh, r)
+    let d3 = rounded_rect_sdf(cx - dx, cy - dy, cx, cy, hw, hh, r)
+    assert(approx_eq(d0, d1, 1e-6))
+    assert(approx_eq(d0, d2, 1e-6))
+    assert(approx_eq(d0, d3, 1e-6))
+
+    for iy in 0..24 {
+        for ix in 0..32 {
+            let cov = rounded_rect_coverage(ix.to_f32() + 0.5, iy.to_f32() + 0.5, 6.0, 6.0, 20.0, 12.0, 3.0)
+            assert(cov >= 0.0 && cov <= 1.0)
+        }
+    }
+    assert(rounded_rect_coverage(16.0, 12.0, 6.0, 6.0, 20.0, 12.0, 3.0) == 1.0)
+    assert(rounded_rect_coverage(0.0, 0.0, 6.0, 6.0, 20.0, 12.0, 3.0) == 0.0)
+}
+
+test "fill_rounded_rect renders symmetric antialiased corners deterministically" {
+    let a = canvas_new(24, 24)
+    let b = canvas_new(24, 24)
+    let green = rgba_new(0.2, 0.8, 0.3, 1.0)
+
+    fill_rounded_rect(mut a, 2.0, 2.0, 20.0, 20.0, 5.0, green)
+    fill_rounded_rect(mut b, 2.0, 2.0, 20.0, 20.0, 5.0, green)
+
+    for i in 0..a.pixels.len() {
+        assert(rgba_bits_eq(a.pixels[i], b.pixels[i]))
+    }
+    assert(rgba_bits_eq(canvas_get_linear(a, 3, 3), canvas_get_linear(a, 20, 3)))
+    assert(rgba_bits_eq(canvas_get_linear(a, 3, 3), canvas_get_linear(a, 3, 20)))
+    assert(rgba_bits_eq(canvas_get_linear(a, 3, 3), canvas_get_linear(a, 20, 20)))
+
+    // Masking with composite_rounded_rect(.In) keeps pixels only where dst is opaque
+    let mask_dst = canvas_new(16, 16)
+    canvas_fill_rect(mut mask_dst, 0, 0, 8, 16, rgba_white())
+    composite_rounded_rect(mut mask_dst, 2.0, 2.0, 12.0, 12.0, 2.0, rgba_new(1.0, 0.0, 0.0, 1.0), .In)
+    assert(canvas_get_linear(mask_dst, 5, 8).r > 0.99)
+    assert(canvas_get_linear(mask_dst, 10, 8).a == 0.0)
+}
