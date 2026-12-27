@@ -1,0 +1,185 @@
+/// Deterministic end-to-end JSON-RPC 2.0 round-trip and confinement tests for
+/// `session_open`, `session_set`, `session_undo`, and `session_render` on
+/// `McpServer` (`src/mcp/session_tools.blood` and `src/mcp/server.blood`).
+namespace blooddotdemo.mcp
+
+priv fn session_test_server(out_root: Option<OutputRoot>) -> McpServer {
+    McpServer.new(
+        ServerInfo { name: "blood-demo-session-test", version: "0.2.0", instructions: "" },
+        out_root,
+        CaptureAllowlist.empty(),
+    )
+}
+
+priv fn sample_session_storyboard_json() -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Session Test\",\"theme\":\"blood\",\"canvas\":{\"width\":160,\"height\":90,\"fps\":30,\"aspect\":\"16:9\",\"deep\":false},\"beat_grid\":{\"bpm\":120.0,\"time_signature\":\"4/4\"},\"scenes\":[{\"id\":\"intro\",\"duration_beats\":4.0,\"kind\":{\"type\":\"card\",\"title\":\"Hello Session\",\"subtitle\":\"V2\",\"badge\":\"v2\",\"body\":\"Body\"}}]}"
+}
+
+priv fn call_tool_rpc(id: u64, name: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":${args_json}}}"
+}
+
+priv fn parse_rpc_result(resp_opt: Option<str>) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let .Some(resp) = resp_opt else { fail std.NotFound {} }
+    let doc = std.json.Value.parse(resp)?
+    doc.get("result")?
+}
+
+priv fn parse_structured_content(res: std.json.Value) -> std.json.Value fails { std.NotFound } {
+    res.get("structuredContent")?
+}
+
+priv fn as_array_items(v: std.json.Value) -> Vec<std.json.Value> fails { std.NotFound } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn is_sorted_strs(items: Vec<std.json.Value>) -> bool {
+    if items.len() <= 1 { return true }
+    let prev = items[0].as_str() ?? ""
+    for i in 1..items.len() {
+        let curr = items[i].as_str() ?? ""
+        if curr < prev { return false }
+        prev = curr
+    }
+    true
+}
+
+test "McpServer tools/list advertises session_open, session_set, session_undo, and session_render with strict schemas" {
+    let srv = session_test_server(.None)
+    let resp = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+    let result = parse_rpc_result(resp)?
+    let tools = as_array_items(result.get("tools")?)?
+    let expected = ["session_open", "session_set", "session_undo", "session_render"]
+    for j in 0..expected.len() {
+        let target = expected[j]
+        let found = false
+        for i in 0..tools.len() {
+            let t = tools[i]
+            if (t.get("name")?.as_str() ?? "") == target {
+                found = true
+                let schema = t.get("inputSchema")?
+                assert(schema.get("additionalProperties")?.as_bool() == .Some(false))
+            }
+        }
+        assert(found)
+    }
+}
+
+test "McpServer pure session round-trip: open -> render -> set -> render(PNG) -> invalid key -> undo -> render" {
+    let srv = session_test_server(.None)
+
+    // 1. session_open (inline storyboard_json)
+    let open_args = "{\"storyboard_json\":${std.json.encode(sample_session_storyboard_json())}}"
+    let open_res = parse_rpc_result(srv.handle_line(call_tool_rpc(1, "session_open", open_args)))?
+    assert(open_res.get("isError")?.as_bool() == .Some(false))
+    let open_sc = parse_structured_content(open_res)?
+    let sid = open_sc.get("session_id")?.as_str() ?? ""
+    assert(!sid.is_empty())
+    assert(open_sc.get("revision")?.as_u64() == .Some(1))
+    assert(open_sc.get("scene_count")?.as_u64() == .Some(1))
+    assert((open_sc.get("memory_bytes")?.as_u64() ?? 0) > 0)
+
+    // 2. session_render initial frame (pure -> render_ms == 0, no preview)
+    let r1_res = parse_rpc_result(srv.handle_line(call_tool_rpc(2, "session_render", "{\"session_id\":${std.json.encode(sid)},\"at\":\"f0\",\"include_preview\":false}")))?
+    let r1_sc = parse_structured_content(r1_res)?
+    assert(r1_sc.get("render_ms")?.as_f64() == .Some(0.0))
+    assert(r1_sc.get("valid")?.as_bool() == .Some(true))
+    assert(as_array_items(r1_res.get("content")?)?.len() == 1)
+
+    // 3. session_set mutating theme -> "catppuccin"
+    let set_res = parse_rpc_result(srv.handle_line(call_tool_rpc(3, "session_set", "{\"session_id\":${std.json.encode(sid)},\"path\":\"theme\",\"value\":\"catppuccin\"}")))?
+    assert(set_res.get("isError")?.as_bool() == .Some(false))
+    let set_sc = parse_structured_content(set_res)?
+    assert(set_sc.get("revision")?.as_u64() == .Some(2))
+    assert(set_sc.get("undo_depth")?.as_u64() == .Some(1))
+
+    // 4. session_render with include_preview: true -> delta_rms > 0, changed_bbox, inline PNG
+    let r2_res = parse_rpc_result(srv.handle_line(call_tool_rpc(4, "session_render", "{\"session_id\":${std.json.encode(sid)},\"at\":\"f0\",\"include_preview\":true}")))?
+    let r2_sc = parse_structured_content(r2_res)?
+    assert((r2_sc.get("delta_rms")?.as_f64() ?? 0.0) > 0.0)
+    assert((r2_sc.get("dirty_tile_count")?.as_u64() ?? 0) > 0)
+    assert(r2_sc.get("render_ms")?.as_f64() == .Some(0.0))
+    let bbox = r2_sc.get("changed_bbox")?
+    assert((bbox.get("w")?.as_u64() ?? 0) > 0)
+    assert((bbox.get("h")?.as_u64() ?? 0) > 0)
+    let r2_content = as_array_items(r2_res.get("content")?)?
+    assert(r2_content.len() == 2)
+    assert(r2_content[1].get("type")?.as_str() == .Some("image"))
+    assert(r2_content[1].get("mimeType")?.as_str() == .Some("image/png"))
+    assert(!(r2_content[1].get("data")?.as_str() ?? "").is_empty())
+
+    // 5. session_set with invalid key -> MCP error result with sorted valid_fields; state unchanged
+    let bad_res = parse_rpc_result(srv.handle_line(call_tool_rpc(5, "session_set", "{\"session_id\":${std.json.encode(sid)},\"path\":\"scenes[0].unknown_key\",\"value\":\"x\"}")))?
+    assert(bad_res.get("isError")?.as_bool() == .Some(true))
+    let bad_sc = parse_structured_content(bad_res)?
+    let vf = as_array_items(bad_sc.get("valid_fields")?)?
+    assert(!vf.is_empty())
+    assert(is_sorted_strs(vf))
+    assert(srv.sessions.get(sid)?.revision == 2)
+    assert(srv.sessions.get(sid)?.storyboard.theme == .Catppuccin)
+
+    // 6. session_undo -> restores blood theme, revision 3, undo_depth 0
+    let undo_res = parse_rpc_result(srv.handle_line(call_tool_rpc(6, "session_undo", "{\"session_id\":${std.json.encode(sid)}}")))?
+    assert(undo_res.get("isError")?.as_bool() == .Some(false))
+    let undo_sc = parse_structured_content(undo_res)?
+    assert(undo_sc.get("revision")?.as_u64() == .Some(3))
+    assert(undo_sc.get("undo_depth")?.as_u64() == .Some(0))
+    assert(srv.sessions.get(sid)?.storyboard.theme == .Blood)
+
+    // 7. session_render after undo -> delta_rms > 0 from catppuccin, then 0 on repeat
+    let r3_res = parse_rpc_result(srv.handle_line(call_tool_rpc(7, "session_render", "{\"session_id\":${std.json.encode(sid)},\"at\":\"f0\"}")))?
+    let r3_sc = parse_structured_content(r3_res)?
+    assert((r3_sc.get("delta_rms")?.as_f64() ?? 0.0) > 0.0)
+    let r4_res = parse_rpc_result(srv.handle_line(call_tool_rpc(8, "session_render", "{\"session_id\":${std.json.encode(sid)},\"at\":\"f0\"}")))?
+    let r4_sc = parse_structured_content(r4_res)?
+    assert(r4_sc.get("delta_rms")?.as_f64() == .Some(0.0))
+    assert(r4_sc.get("dirty_tile_count")?.as_u64() == .Some(0))
+}
+
+test "McpServer session_open fails closed on path without output_root and on traversal escapes" {
+    // Pure dispatch with no output_root rejects path.
+    let pure_srv = session_test_server(.None)
+    let no_root_resp = pure_srv.handle_line(call_tool_rpc(1, "session_open", "{\"path\":\"demo.json\"}"))
+    let no_root_doc = std.json.Value.parse(no_root_resp ?? "")?
+    assert((try no_root_doc.get("error")).is_ok())
+
+    // Host dispatch with no output_root rejects path, and with output_root rejects ../escape.json.
+    provide { std.sys.Host, std.Unsafe } {
+        provide { blooddotdemo.CaptureHost.Native } {
+            let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-sess-")?
+            let root_path = tmp.path().clone()
+            let res: Option<()> = try {
+                let host_no_root = session_test_server(.None)
+                let resp1 = host_no_root.handle_line_host(call_tool_rpc(2, "session_open", "{\"path\":\"demo.json\"}"))
+                let doc1 = std.json.Value.parse(resp1 ?? "")?
+                assert((try doc1.get("error")).is_ok())
+
+                let out_root = OutputRoot.new(root_path)?
+                let _ = out_root.write_text_atomic("demo.json", sample_session_storyboard_json(), false)?
+                let host_srv = session_test_server(.Some(out_root))
+
+                let esc_resp = host_srv.handle_line_host(call_tool_rpc(3, "session_open", "{\"path\":\"../escape.json\"}"))
+                let esc_doc = std.json.Value.parse(esc_resp ?? "")?
+                assert((try esc_doc.get("error")).is_ok())
+
+                // Confined path succeeds under host dispatch.
+                let ok_res = parse_rpc_result(host_srv.handle_line_host(call_tool_rpc(4, "session_open", "{\"path\":\"demo.json\"}")))?
+                let ok_sc = parse_structured_content(ok_res)?
+                let sid = ok_sc.get("session_id")?.as_str() ?? ""
+                assert(!sid.is_empty())
+                let r_res = parse_rpc_result(host_srv.handle_line_host(call_tool_rpc(5, "session_render", "{\"session_id\":${std.json.encode(sid)},\"at\":\"f0\"}")))?
+                let r_sc = parse_structured_content(r_res)?
+                assert((r_sc.get("render_ms")?.as_f64() ?? -1.0) >= 0.0)
+            }
+            tmp.close()?
+            assert(res is .Some(_))
+        }
+    }
+}
