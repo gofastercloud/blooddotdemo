@@ -156,11 +156,11 @@
       "duration_beats": 6.0,
       "kind": {
         "type": "terminal",
-        "command": "blood-demo render examples/cli-showcase.json --output-dir dist --preset web",
+        "command": "blood-demo render examples/cli-showcase.json --output-dir dist --name cli-showcase --preset web",
         "lines": [
           "timeline: 3 scenes, 18.0 beats",
           "synthesising foley & loudness pass (-14.0 LUFS)",
-          "wrote dist/cli-showcase.mp4 + captions.vtt"
+          "wrote dist/cli-showcase.mp4 + dist/cli-showcase.vtt"
         ],
         "shell": "zsh",
         "cwd": "~/blooddotdemo"

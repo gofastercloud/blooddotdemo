@@ -36,6 +36,51 @@ priv fn assert_clean_example(path: str) needs { std.sys.Fs } fails { std.sys.IoE
     assert(report.warning_count == 0)
     assert(report.total_frames == total_frames)
     assert(report.defects.is_empty())
+
+    assert_terminal_transcripts_consistent(path, sb, report)
+}
+
+priv fn assert_terminal_transcripts_consistent(
+    path: str,
+    sb: blooddotdemo.schema.Storyboard,
+    report: blooddotdemo.verify.VerifyReport,
+) {
+    for i in 0..sb.scenes.len() {
+        match sb.scenes[i].kind {
+            .Terminal { command, lines, .. } => {
+                let joined = std.text.join(lines, "\n")
+                if command is .Some(cmd) {
+                    if cmd.contains("examples/") {
+                        assert(cmd.contains(path))
+                    }
+                    if cmd.contains(" render ") {
+                        assert(!joined.contains("captions.vtt"))
+                        if cmd.contains("--name cli-showcase") {
+                            assert(joined.contains("cli-showcase.mp4"))
+                            assert(joined.contains("cli-showcase.vtt"))
+                        }
+                        if cmd.contains("--name social-9x16") {
+                            assert(joined.contains("social-9x16.mp4"))
+                        }
+                    }
+                }
+                for li in 0..lines.len() {
+                    let line = lines[li]
+                    if line.contains("CLEAN") && line.contains("frames") {
+                        assert(line.contains("${report.total_frames} frames"))
+                        assert(line.contains("${report.error_count} errors, ${report.warning_count} warnings"))
+                    }
+                    if line.contains("total_frames:") {
+                        assert(line.contains("total_frames: ${report.total_frames}"))
+                    }
+                    if line.contains("error_count:") {
+                        assert(line.contains("error_count: ${report.error_count}, warning_count: ${report.warning_count}"))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
 }
 
 test "all flagship example storyboards pass schema validation, timeline build, and CLEAN verify" {

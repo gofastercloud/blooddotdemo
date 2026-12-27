@@ -145,9 +145,9 @@
       "duration_beats": 6.0,
       "kind": {
         "type": "terminal",
-        "command": "blood-demo render vertical-reel-9x16.json --preset social-9x16",
+        "command": "blood-demo render examples/vertical-reel-9x16.json --name social-9x16 --preset social-9x16",
         "lines": [
-          "verify: CLEAN (0 errors, 0 warnings)",
+          "verify: CLEAN (529 frames, 0 errors, 0 warnings)",
           "audio: normalised to -14.0 LUFS",
           "output: social-9x16.mp4"
         ],

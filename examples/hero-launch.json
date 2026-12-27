@@ -165,7 +165,7 @@
         "command": "blood-demo verify --json examples/hero-launch.json",
         "lines": [
           "schema: blood.demo/v2 (0 diagnostics)",
-          "verify: CLEAN (1200 frames, 0 errors, 0 warnings)",
+          "verify: CLEAN (600 frames, 0 errors, 0 warnings)",
           "audio: -14.0 LUFS target | captions: enabled"
         ],
         "shell": "zsh",
