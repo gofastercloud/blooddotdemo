@@ -315,7 +315,7 @@ pub fn render_storyboard_canvas_with_plates(
     tl: blooddotdemo.timeline.Timeline,
     frame_index: u64,
     t_ns: u64,
-    plates: Vec<NamedPlateStore>,
+    plates: [NamedPlateStore],
 ) -> std.Result<blooddotdemo.render.LinearCanvas, str> {
     frame_buffer_to_canvas_result(try render_storyboard_frame_with_plates(sb, tl, frame_index, t_ns, plates))
 }

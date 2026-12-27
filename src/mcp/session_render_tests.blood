@@ -157,7 +157,7 @@ test "2 MiB inline PNG cap fails closed and memory accounting triggers LRU evict
     let store = SessionStore.default()
     let sid = store.open_inline(plate_sb_json)?
     // Attach cached noisy plate to session
-    store.sessions[0].plates.push(CachedPlate { path: "noise.png", store: pstore })
+    store.sessions[0].plates.push(blooddotdemo.verify.NamedPlateStore { path: "noise.png", store: pstore })
 
     let big_res = try store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })
     assert(big_res is .Err(.InlinePngTooLarge { .. }))
@@ -179,4 +179,29 @@ test "2 MiB inline PNG cap fails closed and memory accounting triggers LRU evict
     assert(tight.len() == 1)
     assert((try tight.get(s1)) is .Err(.SessionNotFound { .. }))
     assert(tight.get(s2)?.last_frame.is_some())
+}
+
+priv fn make_solid_store(r: f32, g: f32, b: f32) -> blooddotdemo.TimedPlateStore fails { blooddotdemo.PlateError } {
+    let px = Vec.filled<blooddotdemo.render.LinearRgba>(16 * 16, blooddotdemo.render.LinearRgba { r, g, b, a: 1.0 })
+    let canvas = blooddotdemo.render.LinearCanvas { width: 16, height: 16, pixels: px }
+    let pf = blooddotdemo.PlateFrame.new(move canvas, 1.0, 0)?
+    blooddotdemo.TimedPlateStore.from_frames([pf], blooddotdemo.PlateLimits.default())?
+}
+
+test "render_session_frame borrows cached plates zero-copy across multiple plates" {
+    let active_store = make_solid_store(0.0, 0.8, 0.1)?
+    let unused_store = make_solid_store(0.9, 0.0, 0.0)?
+
+    let plate_sb_json = "{\"schema\":\"blood.demo/v2\",\"title\":\"Plates\",\"canvas\":{\"width\":160,\"height\":96,\"fps\":60},\"scenes\":[{\"kind\":{\"type\":\"plate\",\"path\":\"active.png\"},\"duration_beats\":4.0,\"stage\":{\"device\":\"none\",\"shadow\":false}}]}"
+    let store = SessionStore.default()
+    let sid = store.open_inline(plate_sb_json)?
+    store.sessions[0].plates.push(blooddotdemo.verify.NamedPlateStore { path: "unused.png", store: unused_store })
+    store.sessions[0].plates.push(blooddotdemo.verify.NamedPlateStore { path: "active.png", store: active_store })
+
+    let (_, frame, lum) = render_session_frame(store.get(sid)?, "f0")?
+    assert(frame.width == 160 && frame.height == 96)
+    assert(lum > 0.0)
+    // Centre pixel should reflect the green active.png plate, not red unused.png
+    let c_off = ((frame.height / 2) * frame.width + (frame.width / 2)) * 4
+    assert(frame.pixels[c_off + 1] > frame.pixels[c_off])
 }

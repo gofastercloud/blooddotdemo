@@ -100,10 +100,7 @@ pub fn render_session_frame(
     let sel = blooddotdemo.verify.parse_time_selector(selector_str, fps, .Some(total_frames)) catch {
         _ => fail .InvalidSelector { selector: selector_str.clone(), reason: "invalid selector" }
     }
-    let named_plates: Vec<blooddotdemo.verify.NamedPlateStore> = [
-        blooddotdemo.verify.NamedPlateStore { path: p.path.clone(), store: p.store.clone() } for p in session.plates
-    ]
-    let canvas = match blooddotdemo.verify.render_storyboard_canvas_with_plates(sb, tl, sel.frame_index, sel.t_ns, named_plates) {
+    let canvas = match blooddotdemo.verify.render_storyboard_canvas_with_plates(sb, tl, sel.frame_index, sel.t_ns, session.plates) {
         .Ok(c) => c,
         .Err(reason) => fail .EncodeFailed { reason: reason },
     }

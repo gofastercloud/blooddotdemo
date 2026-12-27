@@ -335,7 +335,7 @@ priv fn resolve_plate_buffer(
     pw: u64,
     ph: u64,
     accent: blooddotdemo.LinearPixel,
-    plates: Vec<NamedPlateStore>,
+    plates: [NamedPlateStore],
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     if kind is .Plate { path, alt: _ } {
         for i in 0..plates.len() {
@@ -356,7 +356,7 @@ priv fn resolve_plate_buffer(
 priv fn render_single_scene_buffer(
     sc: blooddotdemo.schema.Scene, scene_idx: u64, local_ns: u64, bpm: f64,
     theme: blooddotdemo.schema.StudioTheme, backdrop: blooddotdemo.LinearBuffer, w: u64, h: u64, frame_dt_ns: i64,
-    plates: Vec<NamedPlateStore>,
+    plates: [NamedPlateStore],
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     let scene_id = match sc.id { .Some(s) => s.clone(), .None => "scene_${scene_idx}" }
     match sc.kind {
@@ -397,7 +397,7 @@ priv fn render_single_scene_buffer(
 /// with optional pre-loaded `NamedPlateStore` plates.
 pub fn render_storyboard_frame_with_plates(
     sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline, frame_index: u64, t_ns: u64,
-    plates: Vec<NamedPlateStore>,
+    plates: [NamedPlateStore],
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     let _ = frame_index
     let w = sb.canvas.width.to_u64()

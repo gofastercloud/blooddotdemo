@@ -185,58 +185,6 @@ priv fn load_storyboard_source(source: StoryboardSource, output_root: Option<Out
     }
 }
 
-priv fn scene_id_at(sc: blooddotdemo.schema.Scene, idx: u64) -> str {
-    match sc.id { .Some(id) => id.clone(), .None => "scene-${idx}" }
-}
-
-priv fn eval_camera_state(sb: blooddotdemo.schema.Storyboard, scene_idx: u64, local_ns: u64) -> blooddotdemo.CameraState {
-    let sc = sb.scenes[scene_idx]
-    let beat = (local_ns.to_f64() * sb.beat_grid.bpm) / blooddotdemo.verify.NS_PER_MIN_F64
-    let (zoom, pan_x, pan_y, dolly) = blooddotdemo.eval_schema_camera_pose(sc.camera, beat)
-    blooddotdemo.CameraState {
-        pan_x, pan_y, zoom, dolly, tilt_x: sc.stage.tilt_x_deg, tilt_y: sc.stage.tilt_y_deg, focus_depth: 0.0,
-        vx: 0.0, vy: 0.0, vzoom: 0.0, vdolly: 0.0, angular_vx: 0.0, angular_vy: 0.0, linear_speed: 0.0, angular_speed: 0.0,
-    }
-}
-
-priv fn eval_layout_snapshot(sb: blooddotdemo.schema.Storyboard, frame_index: u64, t_ns: u64, scene_idx: u64, local_ns: u64) -> blooddotdemo.verify.LayoutSnapshot {
-    let sc = sb.scenes[scene_idx]; let sid = scene_id_at(sc, scene_idx)
-    let vw = sb.canvas.width.to_u64(); let vh = sb.canvas.height.to_u64()
-    let wf = vw.to_f64(); let hf = vh.to_f64()
-    let local_beat = (local_ns.to_f64() * sb.beat_grid.bpm) / blooddotdemo.verify.NS_PER_MIN_F64
-    let (zoom, pan_x, pan_y, _) = blooddotdemo.eval_schema_camera_pose(sc.camera, local_beat)
-    let sw = wf * 0.72 * zoom; let sh = hf * 0.72 * zoom
-    let x0 = wf * 0.5 - pan_x * wf * zoom - sw * 0.5
-    let y0 = hf * 0.5 - pan_y * hf * zoom - sh * 0.5
-    let boxes: Vec<blooddotdemo.verify.LayoutBox> = [
-        blooddotdemo.verify.LayoutBox { id: "${sid}-slab", kind: .Slab, parent_id: .None, group_id: .None, bounds: blooddotdemo.verify.BoxBounds { min_x: x0, min_y: y0, max_x: x0 + sw, max_y: y0 + sh } },
-        blooddotdemo.verify.LayoutBox { id: "${sid}-content", kind: .Text, parent_id: .Some("${sid}-slab"), group_id: .None, bounds: blooddotdemo.verify.BoxBounds { min_x: x0 + sw * 0.08, min_y: y0 + sh * 0.12, max_x: x0 + sw * 0.92, max_y: y0 + sh * 0.88 } },
-    ]
-    for h_idx in 0..sc.highlights.len() {
-        let hl = sc.highlights[h_idx]
-        if local_beat >= hl.at_beat && local_beat <= (hl.at_beat + hl.duration_beats) {
-            let kind: blooddotdemo.verify.BoxKind = match hl.kind { .Callout => .Callout, _ => .Other }
-            let hx = wf * hl.x; let hy = hf * hl.y
-            boxes.push(blooddotdemo.verify.LayoutBox {
-                id: "${sid}-hl-${h_idx}", kind, parent_id: .None, group_id: .None,
-                bounds: blooddotdemo.verify.BoxBounds { min_x: hx, min_y: hy, max_x: hx + wf * hl.width, max_y: hy + hf * hl.height },
-            })
-        }
-    }
-    blooddotdemo.verify.LayoutSnapshot { frame_index, t_ns, viewport_w: vw, viewport_h: vh, scene_id: sid, boxes, visual_hash: .None }
-}
-
-priv fn eval_frame_luminance(sb: blooddotdemo.schema.Storyboard, frame_index: u64, t_ns: u64, scene_idx: u64) -> blooddotdemo.verify.FrameLuminanceSample {
-    let (core, _, accent) = blooddotdemo.render.studio_theme_colours(sb.theme)
-    let boost: f64 = if scene_idx % 2 == 0 { 0.0 } else { 0.04 }
-    blooddotdemo.verify.FrameLuminanceSample.from_linear(
-        frame_index, t_ns,
-        std.f64.clamp((core.r.to_f64() + accent.r.to_f64()) * 0.5 + boost, 0.0, 1.0),
-        std.f64.clamp((core.g.to_f64() + accent.g.to_f64()) * 0.5 + boost, 0.0, 1.0),
-        std.f64.clamp((core.b.to_f64() + accent.b.to_f64()) * 0.5 + boost, 0.0, 1.0),
-    )
-}
-
 priv fn run_verify_frames(sb: blooddotdemo.schema.Storyboard, cfg: blooddotdemo.verify.VerifyConfig) -> std.Result<ToolCallResult, RpcError> {
     let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let step = if tot <= MAX_VERIFY_SAMPLE_FRAMES { 1 } else { (tot + MAX_VERIFY_SAMPLE_FRAMES - 1) / MAX_VERIFY_SAMPLE_FRAMES }
@@ -245,12 +193,12 @@ priv fn run_verify_frames(sb: blooddotdemo.schema.Storyboard, cfg: blooddotdemo.
     let f_idx: u64 = 0
     while f_idx < tot {
         let t_ns = (f_idx * NS_PER_SEC_U64) / tl.fps
-        let sched = match try tl.evaluate(t_ns) {
-            .Ok(s) => s,
-            .Err(_) => return .Err(invalid_params("timeline evaluation failed during verification")),
+        if (try tl.evaluate(t_ns)) is .Err(_) {
+            return .Err(invalid_params("timeline evaluation failed during verification"))
         }
-        snaps.push(eval_layout_snapshot(sb, f_idx, t_ns, sched.scene_index, sched.local_ns))
-        lums.push(eval_frame_luminance(sb, f_idx, t_ns, sched.scene_index))
+        let (snap, _, lum_sample) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, f_idx, t_ns)
+        snaps.push(snap)
+        lums.push(lum_sample)
         f_idx += step
     }
     let json_str = blooddotdemo.verify.report_to_json(blooddotdemo.verify.verify_frames(snaps, lums, .Some(tl), cfg))
@@ -264,9 +212,8 @@ priv fn run_inspect_frame(sb: blooddotdemo.schema.Storyboard, args: InspectFrame
         .Some(raw) => .Some(blooddotdemo.verify.parse_pick_coord(raw) catch { _ => return .Err(invalid_params("invalid pick coordinate: ${raw} (expected x,y)")) }),
         .None => .None,
     }
-    let sched = tl.evaluate(sel.t_ns) catch { _ => return .Err(invalid_params("timeline evaluation failed")) }
-    let cam = eval_camera_state(sb, sched.scene_index, sched.local_ns)
-    let layout = eval_layout_snapshot(sb, sel.frame_index, sel.t_ns, sched.scene_index, sched.local_ns)
+    let _ = tl.evaluate(sel.t_ns) catch { _ => return .Err(invalid_params("timeline evaluation failed")) }
+    let (layout, cam, _) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, sel.frame_index, sel.t_ns)
     let canvas_opt: Option<blooddotdemo.render.LinearCanvas> = match pick_coord {
         .Some(_) => match blooddotdemo.verify.render_storyboard_canvas(sb, tl, sel.frame_index, sel.t_ns) { .Ok(c) => .Some(c), .Err(m) => return .Err(invalid_params(m)) },
         .None => .None,
