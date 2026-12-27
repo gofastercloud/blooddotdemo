@@ -1,0 +1,592 @@
+/// Pure-function HiDPI ANSI terminal frame renderer and zero-render metadata
+/// inspector (`t_ns -> LinearCanvas`).
+///
+/// Evaluates `snapshot_at(recording, t_ns)` with zero wall-clock reads, zero
+/// unseeded RNG, and zero mutable cross-frame state. Supports HiDPI scale
+/// factors with integer physical cell bounds to avoid subpixel clipping,
+/// deterministic `hidden` snapshot suppression, bold/italic/underline/inverse
+/// attributes, TrueColor cells, and `t_ns`-derived cursor blink.
+namespace blooddotdemo
+
+/// Maximum permitted terminal framebuffer pixel count (64M pixels).
+priv const MAX_TERMINAL_CANVAS_PIXELS: u64 = 67_108_864
+
+/// Maximum permitted HiDPI scale factor.
+priv const MAX_SCALE_FACTOR: f64 = 16.0
+
+/// Errors raised by fail-closed terminal frame rendering and inspection.
+@derive(Copy, Eq)
+pub enum TerminalRenderError {
+    InvalidDimensions,
+    InvalidScaleFactor,
+    InvalidFontSize,
+    InvalidPadding,
+    InvalidLineHeight,
+    CanvasOverflow,
+}
+
+/// Visual style of the terminal text cursor.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TerminalCursorStyle {
+    Block,
+    Beam,
+    Underline,
+}
+
+/// Policy governing how `hidden` terminal snapshots are rendered.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HiddenFramePolicy {
+    LastVisible,
+    BlankPlate,
+}
+
+/// Configuration for HiDPI terminal frame rendering and metadata inspection.
+@derive(Copy)
+pub struct TerminalRenderOptions {
+    pub font_size_px: f32 = 14.0,
+    pub scale_factor: f64 = 2.0,
+    pub padding_px: f32 = 16.0,
+    pub line_height_ratio: f32 = 1.25,
+    pub cursor_style: TerminalCursorStyle = .Block,
+    pub cursor_blink_period_ns: u64 = 1_000_000_000,
+    pub hidden_policy: HiddenFramePolicy = .LastVisible,
+}
+
+/// Returns default HiDPI (`2.0x`) terminal rendering options.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn TerminalRenderOptions.default() -> TerminalRenderOptions {
+    TerminalRenderOptions {
+        font_size_px: 14.0,
+        scale_factor: 2.0,
+        padding_px: 16.0,
+        line_height_ratio: 1.25,
+        cursor_style: .Block,
+        cursor_blink_period_ns: 1_000_000_000,
+        hidden_policy: .LastVisible,
+    }
+}
+
+/// Axis-aligned bounding rectangle in physical framebuffer pixels.
+@derive(Copy, Eq, std.Json)
+pub struct TerminalGridBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Zero-render layout, bounds, and WCAG 2.3.1 luminance metadata for a
+/// terminal frame at `t_ns`.
+@derive(Eq, std.Json)
+pub struct TerminalFrameMetadata {
+    pub t_ns: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub canvas_width: u64,
+    pub canvas_height: u64,
+    pub cell_width_px: u64,
+    pub cell_height_px: u64,
+    pub scale_factor: f64,
+    pub grid_bounds: TerminalGridBounds,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub cursor_visible: bool,
+    pub cursor_blink_on: bool,
+    pub hidden_suppressed: bool,
+    pub mean_r: f64,
+    pub mean_g: f64,
+    pub mean_b: f64,
+    pub mean_luminance: f64,
+    pub min_luminance: f64,
+    pub max_luminance: f64,
+    pub clipped_cells: u64,
+}
+
+struct TerminalGridLayout {
+    cols: u32,
+    rows: u32,
+    canvas_width: u64,
+    canvas_height: u64,
+    pad_x_px: u64,
+    pad_y_px: u64,
+    cell_w_px: u64,
+    cell_h_px: u64,
+    phys_font_px: f32,
+    scale_factor: f64,
+}
+
+priv fn checked_mul_u64_render(a: u64, b: u64) -> u64 fails { TerminalRenderError } {
+    std.u64.checked_mul(a, b) catch { std.Overflow => fail .CanvasOverflow }
+}
+
+priv fn checked_add_u64_render(a: u64, b: u64) -> u64 fails { TerminalRenderError } {
+    std.u64.checked_add(a, b) catch { std.Overflow => fail .CanvasOverflow }
+}
+
+priv fn compute_grid_layout(
+    cols: u32,
+    rows: u32,
+    font: blooddotdemo.typography.core.Font,
+    options: TerminalRenderOptions,
+) -> TerminalGridLayout fails { TerminalRenderError } {
+    if cols == 0 || rows == 0 {
+        fail .InvalidDimensions
+    }
+    if !std.f64.is_finite(options.scale_factor)
+        || options.scale_factor <= 0.0
+        || options.scale_factor > MAX_SCALE_FACTOR
+    {
+        fail .InvalidScaleFactor
+    }
+    if !std.f32.is_finite(options.font_size_px) || options.font_size_px <= 0.0 {
+        fail .InvalidFontSize
+    }
+    if !std.f32.is_finite(options.padding_px) || options.padding_px < 0.0 {
+        fail .InvalidPadding
+    }
+    if !std.f32.is_finite(options.line_height_ratio) || options.line_height_ratio < 1.0 {
+        fail .InvalidLineHeight
+    }
+
+    let scale_f32 = options.scale_factor.to_f32()
+    let phys_font_px = options.font_size_px * scale_f32
+    let ref_metrics = font.glyph_metrics(0x4Du32, phys_font_px)
+    let cell_w_px = std.f32.ceil(std.f32.max(ref_metrics.advance_x, 1.0)).to_u64()
+    let cell_h_px = std.f32.ceil(std.f32.max(phys_font_px * options.line_height_ratio, 1.0)).to_u64()
+    let pad_x_px = std.f32.round(options.padding_px * scale_f32).to_u64()
+    let pad_y_px = pad_x_px
+
+    let grid_w = checked_mul_u64_render(cols.to_u64(), cell_w_px)?
+    let grid_h = checked_mul_u64_render(rows.to_u64(), cell_h_px)?
+    let pad_w = checked_mul_u64_render(pad_x_px, 2u64)?
+    let pad_h = checked_mul_u64_render(pad_y_px, 2u64)?
+    let canvas_width = checked_add_u64_render(grid_w, pad_w)?
+    let canvas_height = checked_add_u64_render(grid_h, pad_h)?
+    let total_pixels = checked_mul_u64_render(canvas_width, canvas_height)?
+    if total_pixels == 0 || total_pixels > MAX_TERMINAL_CANVAS_PIXELS {
+        fail .CanvasOverflow
+    }
+
+    TerminalGridLayout {
+        cols: cols,
+        rows: rows,
+        canvas_width: canvas_width,
+        canvas_height: canvas_height,
+        pad_x_px: pad_x_px,
+        pad_y_px: pad_y_px,
+        cell_w_px: cell_w_px,
+        cell_h_px: cell_h_px,
+        phys_font_px: phys_font_px,
+        scale_factor: options.scale_factor,
+    }
+}
+
+/// Evaluates whether the cursor blink phase is ON at `t_ns`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn cursor_blink_active(t_ns: u64, blink_period_ns: u64) -> bool {
+    if blink_period_ns == 0 {
+        return true
+    }
+    let half = blink_period_ns / 2
+    if half == 0 {
+        return true
+    }
+    (t_ns % blink_period_ns) < half
+}
+
+priv fn find_snapshot_index(recording: TerminalRecording, t_ns: u64) -> Option<u64> {
+    let count = recording.snapshots.len()
+    if count == 0 {
+        return .None
+    }
+    if t_ns < recording.snapshots[0].t_ns {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if recording.snapshots[mid].t_ns <= t_ns {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return .None
+    }
+    .Some(lo - 1)
+}
+
+priv fn resolve_effective_snapshot(
+    recording: TerminalRecording,
+    t_ns: u64,
+    policy: HiddenFramePolicy,
+) -> (Option<TerminalSnapshot>, bool) {
+    let idx_opt = find_snapshot_index(recording, t_ns)
+    let .Some(idx) = idx_opt else { return (.None, false) }
+    let snap = recording.snapshots[idx]
+    if !snap.hidden { return (snapshot_at(recording, snap.t_ns), false) }
+    match policy {
+        .BlankPlate => (.None, true),
+        .LastVisible => {
+            let k = idx
+            loop {
+            if !recording.snapshots[k].hidden { return (snapshot_at(recording, recording.snapshots[k].t_ns), true) }
+                if k == 0 { break }
+                k -= 1
+            }
+            (.None, true)
+        },
+    }
+}
+
+priv fn resolve_cell_colours(
+    palette: TerminalPalette,
+    cell: TerminalCell,
+) -> (blooddotdemo.render.LinearRgba, blooddotdemo.render.LinearRgba) {
+    let fg = palette.resolve_fg(cell.fg)
+    let bg = palette.resolve_bg(cell.bg)
+    if cell.attr.inverse {
+        (bg, fg)
+    } else {
+        (fg, bg)
+    }
+}
+
+priv fn blend_over(
+    dst: blooddotdemo.render.LinearRgba,
+    src: blooddotdemo.render.LinearRgba,
+    coverage: f32,
+) -> blooddotdemo.render.LinearRgba {
+    let cov = std.f32.clamp(coverage, 0.0, 1.0)
+    if cov <= 0.0 || src.a <= 0.0 {
+        return dst
+    }
+    let sa = std.f32.clamp(src.a * cov, 0.0, 1.0)
+    let inv_sa = 1.0 - sa
+    blooddotdemo.render.LinearRgba {
+        r: src.r * cov + dst.r * inv_sa,
+        g: src.g * cov + dst.g * inv_sa,
+        b: src.b * cov + dst.b * inv_sa,
+        a: std.f32.clamp(sa + dst.a * inv_sa, 0.0, 1.0),
+    }
+}
+
+priv fn fill_canvas_rect(
+    mut canvas: blooddotdemo.render.LinearCanvas,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    colour: blooddotdemo.render.LinearRgba,
+) {
+    if w == 0 || h == 0 || x0 >= canvas.width || y0 >= canvas.height {
+        return
+    }
+    let x1 = std.num.min(x0 + w, canvas.width)
+    let y1 = std.num.min(y0 + h, canvas.height)
+    for py in y0..y1 {
+        let row_base = py * canvas.width
+        for px in x0..x1 {
+            canvas.pixels[row_base + px] = colour
+        }
+    }
+}
+
+priv fn rasterise_cell_glyph(
+    mut canvas: blooddotdemo.render.LinearCanvas,
+    font: blooddotdemo.typography.core.Font,
+    codepoint: u32,
+    attr: CellAttr,
+    fg: blooddotdemo.render.LinearRgba,
+    cell_x: u64,
+    cell_y: u64,
+    layout: TerminalGridLayout,
+) {
+    if codepoint <= 0x20u32 {
+        return
+    }
+    let g = font.glyph(codepoint)
+    let metrics = font.metrics()
+    let scale = layout.phys_font_px / metrics.units_per_em
+    if scale <= 0.0 {
+        return
+    }
+    let inv_scale = 1.0 / scale
+    let ascent_px = metrics.scaled_ascent(layout.phys_font_px)
+    let descent_px = metrics.scaled_descent(layout.phys_font_px)
+    let baseline_y = cell_y.to_f32()
+        + ((layout.cell_h_px.to_f32() - (ascent_px + descent_px)) * 0.5)
+        + ascent_px
+    let pen_x = cell_x.to_f32() + ((layout.cell_w_px.to_f32() - (g.advance * scale)) * 0.5)
+    let glyph_origin_x = pen_x + (g.bearing_x * scale)
+    let glyph_origin_y = baseline_y - (g.bearing_y * scale)
+    let edge = 0.75 * inv_scale
+    let bold_bias: f32 = if attr.bold { 0.28 } else { 0.0 }
+
+    let x_end = std.num.min(cell_x + layout.cell_w_px, canvas.width)
+    let y_end = std.num.min(cell_y + layout.cell_h_px, canvas.height)
+
+    for py in cell_y..y_end {
+        let cy = py.to_f32() + 0.5
+        let gy = (cy - glyph_origin_y) * inv_scale
+        if gy < -2.0 || gy > 14.0 {
+            continue
+        }
+        let shear_x: f32 = if attr.italic { (baseline_y - cy) * 0.22 } else { 0.0 }
+        let row_base = py * canvas.width
+        for px in cell_x..x_end {
+            let cx = px.to_f32() + 0.5
+            let gx = ((cx - shear_x) - glyph_origin_x) * inv_scale
+            if gx < -2.0 || gx > 10.0 {
+                continue
+            }
+            let sdf = g.sample_sdf(gx, gy) - bold_bias
+            let cov = std.f32.smoothstep(edge, -edge, sdf)
+            if cov > 0.0 {
+                let idx = row_base + px
+                canvas.pixels[idx] = blend_over(canvas.pixels[idx], fg, cov)
+            }
+        }
+    }
+}
+
+priv fn draw_underline(
+    mut canvas: blooddotdemo.render.LinearCanvas,
+    cell_x: u64,
+    cell_y: u64,
+    layout: TerminalGridLayout,
+    colour: blooddotdemo.render.LinearRgba,
+) {
+    let thickness = std.num.max(1u64, std.f64.round(layout.scale_factor).to_u64())
+    let clamped_t = std.num.min(thickness, layout.cell_h_px)
+    let y_pos = cell_y + layout.cell_h_px - clamped_t
+    fill_canvas_rect(mut canvas, cell_x, y_pos, layout.cell_w_px, clamped_t, colour)
+}
+
+priv fn draw_cursor(
+    mut canvas: blooddotdemo.render.LinearCanvas,
+    font: blooddotdemo.typography.core.Font,
+    snap: TerminalSnapshot,
+    palette: TerminalPalette,
+    options: TerminalRenderOptions,
+    layout: TerminalGridLayout,
+) {
+    if !snap.cursor.visible || snap.cursor.col >= layout.cols || snap.cursor.row >= layout.rows {
+        return
+    }
+    let cell_x = layout.pad_x_px + snap.cursor.col.to_u64() * layout.cell_w_px
+    let cell_y = layout.pad_y_px + snap.cursor.row.to_u64() * layout.cell_h_px
+
+    match options.cursor_style {
+        .Block => {
+            fill_canvas_rect(mut canvas, cell_x, cell_y, layout.cell_w_px, layout.cell_h_px, palette.cursor)
+            if snap.cell_at(snap.cursor.col, snap.cursor.row) is .Some(cell) {
+                rasterise_cell_glyph(
+                    mut canvas,
+                    font,
+                    cell.codepoint,
+                    cell.attr,
+                    palette.cursor_text,
+                    cell_x,
+                    cell_y,
+                    layout,
+                )
+            }
+        },
+        .Beam => {
+            let beam_w = std.num.min(
+                std.num.max(1u64, std.f64.round(2.0 * layout.scale_factor).to_u64()),
+                layout.cell_w_px,
+            )
+            fill_canvas_rect(mut canvas, cell_x, cell_y, beam_w, layout.cell_h_px, palette.cursor)
+        },
+        .Underline => {
+            let ul_h = std.num.min(
+                std.num.max(1u64, std.f64.round(2.0 * layout.scale_factor).to_u64()),
+                layout.cell_h_px,
+            )
+            let y_pos = cell_y + layout.cell_h_px - ul_h
+            fill_canvas_rect(mut canvas, cell_x, y_pos, layout.cell_w_px, ul_h, palette.cursor)
+        },
+    }
+}
+
+/// Pure-function HiDPI terminal frame renderer (`t_ns -> LinearCanvas`).
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn render_terminal_frame(
+    recording: TerminalRecording,
+    t_ns: u64,
+    palette: TerminalPalette,
+    options: TerminalRenderOptions,
+) -> blooddotdemo.render.LinearCanvas fails { TerminalRenderError } {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let layout = compute_grid_layout(recording.cols, recording.rows, font, options)?
+    let total_pixels = layout.canvas_width * layout.canvas_height
+    let pixels = Vec.filled(total_pixels, palette.bg)
+    let canvas = blooddotdemo.render.LinearCanvas {
+        width: layout.canvas_width,
+        height: layout.canvas_height,
+        pixels: pixels,
+    }
+
+    let (eff_opt, _) = resolve_effective_snapshot(recording, t_ns, options.hidden_policy)
+    let .Some(snap) = eff_opt else {
+        return canvas
+    }
+
+    let draw_cols = std.num.min(snap.cols, layout.cols)
+    let draw_rows = std.num.min(snap.rows, layout.rows)
+    for row in 0..draw_rows {
+        let cell_y = layout.pad_y_px + row.to_u64() * layout.cell_h_px
+        for col in 0..draw_cols {
+            let .Some(cell) = snap.cell_at(col, row) else {
+                continue
+            }
+            let cell_x = layout.pad_x_px + col.to_u64() * layout.cell_w_px
+            let (fg, bg) = resolve_cell_colours(palette, cell)
+            fill_canvas_rect(mut canvas, cell_x, cell_y, layout.cell_w_px, layout.cell_h_px, bg)
+            rasterise_cell_glyph(mut canvas, font, cell.codepoint, cell.attr, fg, cell_x, cell_y, layout)
+            if cell.attr.underline {
+                draw_underline(mut canvas, cell_x, cell_y, layout, fg)
+            }
+        }
+    }
+
+    if cursor_blink_active(t_ns, options.cursor_blink_period_ns) {
+        draw_cursor(mut canvas, font, snap, palette, options, layout)
+    }
+
+    canvas
+}
+
+priv fn terminal_linear_luminance(c: blooddotdemo.render.LinearRgba) -> f64 {
+    let r = std.num.clamp(c.r.to_f64(), 0.0, 1.0)
+    let g = std.num.clamp(c.g.to_f64(), 0.0, 1.0)
+    let b = std.num.clamp(c.b.to_f64(), 0.0, 1.0)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Zero-render layout, bounds, and WCAG 2.3.1 luminance metadata inspector.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn inspect_terminal_frame(
+    recording: TerminalRecording,
+    t_ns: u64,
+    palette: TerminalPalette,
+    options: TerminalRenderOptions,
+) -> TerminalFrameMetadata fails { TerminalRenderError } {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let layout = compute_grid_layout(recording.cols, recording.rows, font, options)?
+    let (eff_opt, hidden_suppressed) = resolve_effective_snapshot(recording, t_ns, options.hidden_policy)
+    let blink_on = cursor_blink_active(t_ns, options.cursor_blink_period_ns)
+
+    let grid_bounds = TerminalGridBounds {
+        x: layout.pad_x_px.to_f64(),
+        y: layout.pad_y_px.to_f64(),
+        width: (layout.cols.to_u64() * layout.cell_w_px).to_f64(),
+        height: (layout.rows.to_u64() * layout.cell_h_px).to_f64(),
+    }
+
+    let bg_lum = terminal_linear_luminance(palette.bg)
+    let .Some(snap) = eff_opt else {
+        return TerminalFrameMetadata {
+            t_ns: t_ns,
+            cols: layout.cols,
+            rows: layout.rows,
+            canvas_width: layout.canvas_width,
+            canvas_height: layout.canvas_height,
+            cell_width_px: layout.cell_w_px,
+            cell_height_px: layout.cell_h_px,
+            scale_factor: layout.scale_factor,
+            grid_bounds: grid_bounds,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: false,
+            cursor_blink_on: blink_on,
+            hidden_suppressed: hidden_suppressed,
+            mean_r: std.num.clamp(palette.bg.r.to_f64(), 0.0, 1.0),
+            mean_g: std.num.clamp(palette.bg.g.to_f64(), 0.0, 1.0),
+            mean_b: std.num.clamp(palette.bg.b.to_f64(), 0.0, 1.0),
+            mean_luminance: bg_lum,
+            min_luminance: bg_lum,
+            max_luminance: bg_lum,
+            clipped_cells: 0,
+        }
+    }
+
+    let sum_r: f64 = 0.0
+    let sum_g: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let sum_lum: f64 = 0.0
+    let min_lum: f64 = 1.0
+    let max_lum: f64 = 0.0
+    let clipped: u64 = 0
+    let cell_count = layout.cols.to_u64() * layout.rows.to_u64()
+
+    for row in 0..layout.rows {
+        let cell_y = layout.pad_y_px + row.to_u64() * layout.cell_h_px
+        for col in 0..layout.cols {
+            let cell_x = layout.pad_x_px + col.to_u64() * layout.cell_w_px
+            if cell_x + layout.cell_w_px > layout.canvas_width
+                || cell_y + layout.cell_h_px > layout.canvas_height
+            {
+                clipped += 1
+            }
+
+            let is_cursor_cell = snap.cursor.visible
+                && blink_on
+                && col == snap.cursor.col
+                && row == snap.cursor.row
+                && options.cursor_style == .Block
+
+            let cell_rgb = if is_cursor_cell {
+                palette.cursor
+            } else if snap.cell_at(col, row) is .Some(cell) {
+                let (fg, bg) = resolve_cell_colours(palette, cell)
+                if cell.codepoint > 0x20u32 {
+                    blend_over(bg, fg, 0.25)
+                } else {
+                    bg
+                }
+            } else {
+                palette.bg
+            }
+
+            let lum = terminal_linear_luminance(cell_rgb)
+            sum_r += std.num.clamp(cell_rgb.r.to_f64(), 0.0, 1.0)
+            sum_g += std.num.clamp(cell_rgb.g.to_f64(), 0.0, 1.0)
+            sum_b += std.num.clamp(cell_rgb.b.to_f64(), 0.0, 1.0)
+            sum_lum += lum
+            if lum < min_lum { min_lum = lum }
+            if lum > max_lum { max_lum = lum }
+        }
+    }
+
+    let inv_count = 1.0 / cell_count.to_f64()
+    TerminalFrameMetadata {
+        t_ns: t_ns,
+        cols: layout.cols,
+        rows: layout.rows,
+        canvas_width: layout.canvas_width,
+        canvas_height: layout.canvas_height,
+        cell_width_px: layout.cell_w_px,
+        cell_height_px: layout.cell_h_px,
+        scale_factor: layout.scale_factor,
+        grid_bounds: grid_bounds,
+        cursor_col: snap.cursor.col,
+        cursor_row: snap.cursor.row,
+        cursor_visible: snap.cursor.visible,
+        cursor_blink_on: blink_on,
+        hidden_suppressed: hidden_suppressed,
+        mean_r: sum_r * inv_count,
+        mean_g: sum_g * inv_count,
+        mean_b: sum_b * inv_count,
+        mean_luminance: sum_lum * inv_count,
+        min_luminance: min_lum,
+        max_luminance: max_lum,
+        clipped_cells: clipped,
+    }
+}

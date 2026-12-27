@@ -1,0 +1,290 @@
+/// Built-in terminal colour palettes and linear-light colour conversion.
+///
+/// Provides `CatppuccinMocha`, `Dracula`, `Blood`, and `TokyoNight` palettes
+/// with full 16-colour ANSI tables plus default foreground, background, cursor,
+/// and selection colours. All sRGB entries and 24-bit TrueColor ANSI cells are
+/// linearised via Layer 2's IEC 61966-2-1 helper (`LinearColor.from_srgb_u8`).
+namespace blooddotdemo
+
+/// Built-in terminal colour palette identifier.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TerminalPaletteId {
+    CatppuccinMocha,
+    Dracula,
+    Blood,
+    TokyoNight,
+}
+
+impl std.Default for TerminalPaletteId {
+    pub fn default() -> TerminalPaletteId {
+        .Blood
+    }
+}
+
+/// 8-bit sRGB colour triple.
+@derive(Copy, Eq, std.Json)
+pub struct SrgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Constructs an `SrgbColor` from 8-bit RGB channels.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn SrgbColor.rgb(r: u8, g: u8, b: u8) -> SrgbColor {
+    SrgbColor { r: r, g: g, b: b }
+}
+
+/// Converts 8-bit sRGB channels `(r, g, b, a)` into premultiplied linear-light
+/// `LinearRgba` using Layer 2's IEC 61966-2-1 transfer function.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn srgb_u8_to_linear_rgba(r: u8, g: u8, b: u8, a: u8) -> blooddotdemo.render.LinearRgba {
+    let lc = blooddotdemo.typography.core.LinearColor.from_srgb_u8(r, g, b, a)
+    blooddotdemo.render.LinearRgba {
+        r: lc.r * lc.a,
+        g: lc.g * lc.a,
+        b: lc.b * lc.a,
+        a: lc.a,
+    }
+}
+
+/// Converts an `SrgbColor` with 8-bit alpha into premultiplied linear-light `LinearRgba`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn SrgbColor.to_linear_rgba(c: SrgbColor, alpha: u8) -> blooddotdemo.render.LinearRgba {
+    srgb_u8_to_linear_rgba(c.r, c.g, c.b, alpha)
+}
+
+/// Complete linear-light terminal colour palette with 16 ANSI colours.
+pub struct TerminalPalette {
+    pub id: TerminalPaletteId,
+    pub name: str,
+    pub fg: blooddotdemo.render.LinearRgba,
+    pub bg: blooddotdemo.render.LinearRgba,
+    pub cursor: blooddotdemo.render.LinearRgba,
+    pub cursor_text: blooddotdemo.render.LinearRgba,
+    pub selection_bg: blooddotdemo.render.LinearRgba,
+    pub selection_fg: blooddotdemo.render.LinearRgba,
+    pub ansi: Vec<blooddotdemo.render.LinearRgba>,
+}
+
+priv fn build_palette(
+    id: TerminalPaletteId,
+    name: str,
+    fg: SrgbColor,
+    bg: SrgbColor,
+    cursor: SrgbColor,
+    cursor_text: SrgbColor,
+    selection_bg: SrgbColor,
+    selection_fg: SrgbColor,
+    ansi_srgb: [SrgbColor],
+) -> TerminalPalette {
+    let ansi_linear: Vec<blooddotdemo.render.LinearRgba> = []
+    for i in 0..ansi_srgb.len() {
+        ansi_linear.push(ansi_srgb[i].to_linear_rgba(255u8))
+    }
+    TerminalPalette {
+        id: id,
+        name: name.clone(),
+        fg: fg.to_linear_rgba(255u8),
+        bg: bg.to_linear_rgba(255u8),
+        cursor: cursor.to_linear_rgba(255u8),
+        cursor_text: cursor_text.to_linear_rgba(255u8),
+        selection_bg: selection_bg.to_linear_rgba(255u8),
+        selection_fg: selection_fg.to_linear_rgba(255u8),
+        ansi: ansi_linear,
+    }
+}
+
+priv fn catppuccin_mocha_palette() -> TerminalPalette {
+    let ansi = [
+        SrgbColor.rgb(69u8, 71u8, 90u8),     // 0: black (surface1)
+        SrgbColor.rgb(243u8, 139u8, 168u8),  // 1: red
+        SrgbColor.rgb(166u8, 227u8, 161u8),  // 2: green
+        SrgbColor.rgb(249u8, 226u8, 175u8),  // 3: yellow
+        SrgbColor.rgb(137u8, 180u8, 250u8),  // 4: blue
+        SrgbColor.rgb(245u8, 194u8, 231u8),  // 5: magenta (pink)
+        SrgbColor.rgb(148u8, 226u8, 213u8),  // 6: cyan (teal)
+        SrgbColor.rgb(186u8, 194u8, 222u8),  // 7: white (subtext1)
+        SrgbColor.rgb(88u8, 91u8, 112u8),    // 8: bright black (surface2)
+        SrgbColor.rgb(243u8, 139u8, 168u8),  // 9: bright red
+        SrgbColor.rgb(166u8, 227u8, 161u8),  // 10: bright green
+        SrgbColor.rgb(249u8, 226u8, 175u8),  // 11: bright yellow
+        SrgbColor.rgb(137u8, 180u8, 250u8),  // 12: bright blue
+        SrgbColor.rgb(245u8, 194u8, 231u8),  // 13: bright magenta
+        SrgbColor.rgb(148u8, 226u8, 213u8),  // 14: bright cyan
+        SrgbColor.rgb(166u8, 173u8, 200u8),  // 15: bright white (subtext0)
+    ]
+    build_palette(
+        .CatppuccinMocha,
+        "catppuccin_mocha",
+        SrgbColor.rgb(205u8, 214u8, 244u8),
+        SrgbColor.rgb(30u8, 30u8, 46u8),
+        SrgbColor.rgb(245u8, 224u8, 220u8),
+        SrgbColor.rgb(30u8, 30u8, 46u8),
+        SrgbColor.rgb(88u8, 91u8, 112u8),
+        SrgbColor.rgb(205u8, 214u8, 244u8),
+        ansi,
+    )
+}
+
+priv fn dracula_palette() -> TerminalPalette {
+    let ansi = [
+        SrgbColor.rgb(33u8, 34u8, 44u8),     // 0: black
+        SrgbColor.rgb(255u8, 85u8, 85u8),    // 1: red
+        SrgbColor.rgb(80u8, 250u8, 123u8),   // 2: green
+        SrgbColor.rgb(241u8, 250u8, 140u8),  // 3: yellow
+        SrgbColor.rgb(189u8, 147u8, 249u8),  // 4: blue (purple)
+        SrgbColor.rgb(255u8, 121u8, 198u8),  // 5: magenta (pink)
+        SrgbColor.rgb(139u8, 233u8, 253u8),  // 6: cyan
+        SrgbColor.rgb(248u8, 248u8, 242u8),  // 7: white
+        SrgbColor.rgb(98u8, 114u8, 164u8),   // 8: bright black (comment)
+        SrgbColor.rgb(255u8, 110u8, 110u8),  // 9: bright red
+        SrgbColor.rgb(105u8, 255u8, 148u8),  // 10: bright green
+        SrgbColor.rgb(255u8, 255u8, 165u8),  // 11: bright yellow
+        SrgbColor.rgb(214u8, 172u8, 255u8),  // 12: bright blue
+        SrgbColor.rgb(255u8, 146u8, 223u8),  // 13: bright magenta
+        SrgbColor.rgb(164u8, 255u8, 255u8),  // 14: bright cyan
+        SrgbColor.rgb(255u8, 255u8, 255u8),  // 15: bright white
+    ]
+    build_palette(
+        .Dracula,
+        "dracula",
+        SrgbColor.rgb(248u8, 248u8, 242u8),
+        SrgbColor.rgb(40u8, 42u8, 54u8),
+        SrgbColor.rgb(248u8, 248u8, 242u8),
+        SrgbColor.rgb(40u8, 42u8, 54u8),
+        SrgbColor.rgb(68u8, 71u8, 90u8),
+        SrgbColor.rgb(248u8, 248u8, 242u8),
+        ansi,
+    )
+}
+
+priv fn blood_palette() -> TerminalPalette {
+    let ansi = [
+        SrgbColor.rgb(36u8, 20u8, 24u8),     // 0: obsidian black
+        SrgbColor.rgb(225u8, 29u8, 72u8),    // 1: crimson red
+        SrgbColor.rgb(74u8, 222u8, 128u8),   // 2: emerald green
+        SrgbColor.rgb(251u8, 191u8, 36u8),   // 3: amber yellow
+        SrgbColor.rgb(96u8, 165u8, 250u8),   // 4: sky blue
+        SrgbColor.rgb(244u8, 114u8, 182u8),  // 5: rose magenta
+        SrgbColor.rgb(45u8, 212u8, 191u8),   // 6: teal cyan
+        SrgbColor.rgb(231u8, 216u8, 216u8),  // 7: warm stone
+        SrgbColor.rgb(92u8, 58u8, 66u8),     // 8: bright black
+        SrgbColor.rgb(251u8, 113u8, 133u8),  // 9: bright crimson
+        SrgbColor.rgb(134u8, 239u8, 172u8),  // 10: bright green
+        SrgbColor.rgb(253u8, 230u8, 138u8),  // 11: bright yellow
+        SrgbColor.rgb(147u8, 197u8, 253u8),  // 12: bright blue
+        SrgbColor.rgb(249u8, 168u8, 212u8),  // 13: bright magenta
+        SrgbColor.rgb(94u8, 234u8, 212u8),   // 14: bright cyan
+        SrgbColor.rgb(255u8, 245u8, 245u8),  // 15: bright white
+    ]
+    build_palette(
+        .Blood,
+        "blood",
+        SrgbColor.rgb(242u8, 233u8, 233u8),
+        SrgbColor.rgb(20u8, 12u8, 14u8),
+        SrgbColor.rgb(225u8, 29u8, 72u8),
+        SrgbColor.rgb(255u8, 245u8, 245u8),
+        SrgbColor.rgb(76u8, 29u8, 41u8),
+        SrgbColor.rgb(255u8, 241u8, 242u8),
+        ansi,
+    )
+}
+
+priv fn tokyo_night_palette() -> TerminalPalette {
+    let ansi = [
+        SrgbColor.rgb(21u8, 22u8, 30u8),     // 0: black
+        SrgbColor.rgb(247u8, 118u8, 142u8),  // 1: red
+        SrgbColor.rgb(158u8, 206u8, 106u8),  // 2: green
+        SrgbColor.rgb(224u8, 175u8, 104u8),  // 3: yellow
+        SrgbColor.rgb(122u8, 162u8, 247u8),  // 4: blue
+        SrgbColor.rgb(187u8, 154u8, 247u8),  // 5: magenta
+        SrgbColor.rgb(125u8, 207u8, 255u8),  // 6: cyan
+        SrgbColor.rgb(169u8, 177u8, 214u8),  // 7: white
+        SrgbColor.rgb(65u8, 72u8, 104u8),    // 8: bright black
+        SrgbColor.rgb(247u8, 118u8, 142u8),  // 9: bright red
+        SrgbColor.rgb(158u8, 206u8, 106u8),  // 10: bright green
+        SrgbColor.rgb(224u8, 175u8, 104u8),  // 11: bright yellow
+        SrgbColor.rgb(122u8, 162u8, 247u8),  // 12: bright blue
+        SrgbColor.rgb(187u8, 154u8, 247u8),  // 13: bright magenta
+        SrgbColor.rgb(125u8, 207u8, 255u8),  // 14: bright cyan
+        SrgbColor.rgb(192u8, 202u8, 245u8),  // 15: bright white
+    ]
+    build_palette(
+        .TokyoNight,
+        "tokyo_night",
+        SrgbColor.rgb(192u8, 202u8, 245u8),
+        SrgbColor.rgb(26u8, 27u8, 38u8),
+        SrgbColor.rgb(192u8, 202u8, 245u8),
+        SrgbColor.rgb(26u8, 27u8, 38u8),
+        SrgbColor.rgb(51u8, 70u8, 124u8),
+        SrgbColor.rgb(192u8, 202u8, 245u8),
+        ansi,
+    )
+}
+
+/// Returns the built-in `TerminalPalette` for `id`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn TerminalPalette.for_id(id: TerminalPaletteId) -> TerminalPalette {
+    match id {
+        .CatppuccinMocha => catppuccin_mocha_palette(),
+        .Dracula => dracula_palette(),
+        .Blood => blood_palette(),
+        .TokyoNight => tokyo_night_palette(),
+    }
+}
+
+priv fn cube_channel(level: u8) -> u8 {
+    if level == 0u8 {
+        0u8
+    } else {
+        55u8 + level * 40u8
+    }
+}
+
+/// Resolves an 8-bit ANSI/xterm colour index (`0..=255`) into linear-light `LinearRgba`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn TerminalPalette.resolve_indexed(p: TerminalPalette, index: u8) -> blooddotdemo.render.LinearRgba {
+    if index < 16u8 {
+        let idx = index.to_u64()
+        if idx < p.ansi.len() {
+            return p.ansi[idx]
+        }
+        return p.fg
+    }
+    if index < 232u8 {
+        let n = index - 16u8
+        let r_lvl = n / 36u8
+        let g_lvl = (n / 6u8) % 6u8
+        let b_lvl = n % 6u8
+        return srgb_u8_to_linear_rgba(
+            cube_channel(r_lvl),
+            cube_channel(g_lvl),
+            cube_channel(b_lvl),
+            255u8,
+        )
+    }
+    let gray = 8u8 + (index - 232u8) * 10u8
+    srgb_u8_to_linear_rgba(gray, gray, gray, 255u8)
+}
+
+/// Resolves a `TerminalColor` in foreground position to linear-light `LinearRgba`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn TerminalPalette.resolve_fg(p: TerminalPalette, color: TerminalColor) -> blooddotdemo.render.LinearRgba {
+    match color {
+        .Default => p.fg,
+        .Indexed { index } => p.resolve_indexed(index),
+        .Rgb { r, g, b } => srgb_u8_to_linear_rgba(r, g, b, 255u8),
+    }
+}
+
+/// Resolves a `TerminalColor` in background position to linear-light `LinearRgba`.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn TerminalPalette.resolve_bg(p: TerminalPalette, color: TerminalColor) -> blooddotdemo.render.LinearRgba {
+    match color {
+        .Default => p.bg,
+        .Indexed { index } => p.resolve_indexed(index),
+        .Rgb { r, g, b } => srgb_u8_to_linear_rgba(r, g, b, 255u8),
+    }
+}
