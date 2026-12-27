@@ -1,0 +1,402 @@
+/// Deterministic cursor choreography and interaction event recording.
+///
+/// Emits timestamped (`t_ns`) cursor trajectory keyframes, hover states,
+/// click/double-click ring triggers, drag spans, and DOM target focus events
+/// aligned to the storyboard beat timeline for `src/stage/`.
+namespace blooddotdemo
+
+/// Default single/double-click ripple ring duration (350 ms).
+pub const DEFAULT_CLICK_RING_DURATION_NS: u64 = 350_000_000
+
+/// Default stagger between the first and second ring of a double click (120 ms).
+pub const DEFAULT_DOUBLE_CLICK_GAP_NS: u64 = 120_000_000
+
+/// Default maximum click ripple radius in device pixels.
+pub const DEFAULT_CLICK_RING_RADIUS_PX: f64 = 36.0
+
+/// Typed errors raised by choreography validation and timeline conversion.
+@derive(Copy, Eq, Show)
+pub enum ChoreographyError {
+    NonFiniteInput,
+    NonMonotonicTimestamp,
+    InvalidDuration,
+    InvalidBpm,
+    InvalidScale,
+    Overflow,
+}
+
+/// Recorded pointer hover interval over a viewport coordinate or DOM target.
+@derive(Eq, Show)
+pub struct HoverSpan {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub x: f64,
+    pub y: f64,
+    pub selector: Option<str>,
+    pub bounds: Option<DomRect>,
+}
+
+/// Recorded click or double-click ring trigger at timestamp `t_ns`.
+@derive(Copy, Eq, Show)
+pub struct ClickRingTrigger {
+    pub t_ns: u64,
+    pub x: f64,
+    pub y: f64,
+    pub is_double_click: bool,
+    pub duration_ns: u64,
+    pub max_radius_px: f64,
+}
+
+/// Recorded pointer drag span from `(start_x, start_y)` to `(end_x, end_y)`.
+@derive(Copy, Eq, Show)
+pub struct DragSpan {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub start_x: f64,
+    pub start_y: f64,
+    pub end_x: f64,
+    pub end_y: f64,
+}
+
+/// Recorded DOM element target resolved during storyboard execution.
+@derive(Eq, Show)
+pub struct DomFocusEvent {
+    pub t_ns: u64,
+    pub selector: str,
+    pub rect: DomRect,
+}
+
+/// Immutable browser interaction choreography tracks for `src/stage/`.
+pub struct BrowserChoreography {
+    pub keyframes: Vec<CursorKeyframe>,
+    pub click_triggers: Vec<ClickRingTrigger>,
+    pub hover_spans: Vec<HoverSpan>,
+    pub drag_spans: Vec<DragSpan>,
+    pub dom_targets: Vec<DomFocusEvent>,
+    pub duration_ns: u64,
+}
+
+/// Stateful recorder accumulating deterministic cursor and DOM events.
+pub struct ChoreographyRecorder {
+    priv keyframes: Vec<CursorKeyframe>,
+    priv click_triggers: Vec<ClickRingTrigger>,
+    priv hover_spans: Vec<HoverSpan>,
+    priv drag_spans: Vec<DragSpan>,
+    priv dom_targets: Vec<DomFocusEvent>,
+    priv last_x: f64,
+    priv last_y: f64,
+    priv last_t_ns: u64,
+}
+
+priv fn check_finite_point(x: f64, y: f64) fails { ChoreographyError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail .NonFiniteInput
+    }
+}
+
+priv fn checked_u64_to_i64(v: u64) -> i64 fails { ChoreographyError } {
+    if v > 9_223_372_036_854_775_807 {
+        fail .Overflow
+    }
+    v.to_i64()
+}
+
+/// Converts `ms` milliseconds to nanoseconds with overflow checking.
+pub fn ms_to_ns(ms: u64) -> u64 fails { ChoreographyError } {
+    std.u64.checked_mul(ms, 1_000_000) catch {
+        std.Overflow => fail .Overflow,
+    }
+}
+
+/// Converts a beat offset at `bpm` to nanoseconds using `blooddotdemo.timeline`.
+/// Supports fractional BPMs to milli-BPM precision and carries rounded fractional
+/// beats cleanly into whole beats.
+pub fn beat_offset_to_ns(beat: f64, bpm: f64) -> u64 fails { ChoreographyError } {
+    if !std.f64.is_finite(beat) || !std.f64.is_finite(bpm) {
+        fail .NonFiniteInput
+    }
+    if beat < 0.0 {
+        fail .InvalidDuration
+    }
+    if bpm <= 0.0 {
+        fail .InvalidBpm
+    }
+    if beat >= 1.0e15 || bpm >= 1.0e15 {
+        fail .Overflow
+    }
+    let milli_bpm = std.f64.round(bpm * 1000.0).to_u64()
+    if milli_bpm == 0 {
+        fail .InvalidBpm
+    }
+    let floor_beats = std.f64.floor(beat)
+    let whole_beats = floor_beats.to_u64()
+    let frac = beat - floor_beats
+    let sub_den: u64 = 1_000_000
+    let raw_sub = std.f64.round(frac * sub_den.to_f64()).to_u64()
+    let carry_beats = raw_sub / sub_den
+    let sub_num = raw_sub % sub_den
+    let total_whole = std.u64.checked_add(whole_beats, carry_beats) catch {
+        std.Overflow => fail .Overflow,
+    }
+    let scaled_sub = sub_num * 1000
+    let scaled_whole_base = std.u64.checked_mul(total_whole, 1000) catch {
+        std.Overflow => fail .Overflow,
+    }
+    let scaled_whole = std.u64.checked_add(scaled_whole_base, scaled_sub / sub_den) catch {
+        std.Overflow => fail .Overflow,
+    }
+    let rem_sub = scaled_sub % sub_den
+    blooddotdemo.timeline.subbeat_to_ns(scaled_whole, rem_sub, sub_den, milli_bpm) catch {
+        blooddotdemo.timeline.TimelineError.Overflow => fail .Overflow,
+        _ => fail .InvalidBpm,
+    }
+}
+
+/// Creates a `ChoreographyRecorder` anchored at `(initial_x, initial_y)` at `t_ns = 0`.
+pub fn ChoreographyRecorder.new(initial_x: f64, initial_y: f64) -> ChoreographyRecorder fails { ChoreographyError } {
+    check_finite_point(initial_x, initial_y)?
+    let kfs: Vec<CursorKeyframe> = [
+        CursorKeyframe {
+            t_ns: 0,
+            x: initial_x,
+            y: initial_y,
+            curve: .Hold,
+            glow: 0.0,
+        },
+    ]
+    ChoreographyRecorder {
+        keyframes: move kfs,
+        click_triggers: [],
+        hover_spans: [],
+        drag_spans: [],
+        dom_targets: [],
+        last_x: initial_x,
+        last_y: initial_y,
+        last_t_ns: 0,
+    }
+}
+
+priv fn push_keyframe(
+    mut rec: ChoreographyRecorder,
+    t_ns: u64,
+    x: f64,
+    y: f64,
+    curve: blooddotdemo.timeline.CurveKind,
+    glow: f64,
+) fails { ChoreographyError } {
+    check_finite_point(x, y)?
+    if !std.f64.is_finite(glow) || glow < 0.0 {
+        fail .NonFiniteInput
+    }
+    if t_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    let t_i64 = checked_u64_to_i64(t_ns)?
+    rec.keyframes.push(CursorKeyframe {
+        t_ns: t_i64,
+        x,
+        y,
+        curve,
+        glow,
+    })
+    rec.last_x = x
+    rec.last_y = y
+    rec.last_t_ns = t_ns
+}
+
+/// Records a smooth cursor movement from the current pose to `(to_x, to_y)`.
+pub fn ChoreographyRecorder.record_move(
+    mut rec: ChoreographyRecorder,
+    t_start_ns: u64,
+    t_end_ns: u64,
+    to_x: f64,
+    to_y: f64,
+    curve: blooddotdemo.timeline.CurveKind,
+) fails { ChoreographyError } {
+    check_finite_point(to_x, to_y)?
+    if t_end_ns < t_start_ns || t_start_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    if t_start_ns > rec.last_t_ns {
+        let sx = rec.last_x
+        let sy = rec.last_y
+        push_keyframe(mut rec, t_start_ns, sx, sy, .Hold, 0.0)?
+    }
+    push_keyframe(mut rec, t_end_ns, to_x, to_y, curve, 0.15)?
+}
+
+/// Records a hover dwell interval `[t_start_ns, t_end_ns]` at `(x, y)`.
+pub fn ChoreographyRecorder.record_hover(
+    mut rec: ChoreographyRecorder,
+    t_start_ns: u64,
+    t_end_ns: u64,
+    x: f64,
+    y: f64,
+    selector: Option<str>,
+    bounds: Option<DomRect>,
+) fails { ChoreographyError } {
+    check_finite_point(x, y)?
+    if t_end_ns < t_start_ns || t_start_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    push_keyframe(mut rec, t_start_ns, x, y, .Whip, 0.35)?
+    push_keyframe(mut rec, t_end_ns, x, y, .Hold, 0.55)?
+    rec.hover_spans.push(HoverSpan {
+        start_ns: t_start_ns,
+        end_ns: t_end_ns,
+        x,
+        y,
+        selector: selector.clone(),
+        bounds: bounds.clone(),
+    })
+}
+
+/// Records a click or double-click ring trigger at `t_ns` and `(x, y)`.
+pub fn ChoreographyRecorder.record_click(
+    mut rec: ChoreographyRecorder,
+    t_ns: u64,
+    x: f64,
+    y: f64,
+    is_double_click: bool,
+) fails { ChoreographyError } {
+    check_finite_point(x, y)?
+    if t_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    push_keyframe(mut rec, t_ns, x, y, .Snap, 0.85)?
+    rec.click_triggers.push(ClickRingTrigger {
+        t_ns,
+        x,
+        y,
+        is_double_click,
+        duration_ns: DEFAULT_CLICK_RING_DURATION_NS,
+        max_radius_px: DEFAULT_CLICK_RING_RADIUS_PX,
+    })
+}
+
+/// Records a drag span from `(from_x, from_y)` to `(to_x, to_y)` over `[t_start_ns, t_end_ns]`.
+pub fn ChoreographyRecorder.record_drag(
+    mut rec: ChoreographyRecorder,
+    t_start_ns: u64,
+    t_end_ns: u64,
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+) fails { ChoreographyError } {
+    check_finite_point(from_x, from_y)?
+    check_finite_point(to_x, to_y)?
+    if t_end_ns < t_start_ns || t_start_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    push_keyframe(mut rec, t_start_ns, from_x, from_y, .Snap, 0.65)?
+    push_keyframe(mut rec, t_end_ns, to_x, to_y, .Linear, 0.75)?
+    rec.drag_spans.push(DragSpan {
+        start_ns: t_start_ns,
+        end_ns: t_end_ns,
+        start_x: from_x,
+        start_y: from_y,
+        end_x: to_x,
+        end_y: to_y,
+    })
+}
+
+/// Records a resolved DOM bounding-box target at `t_ns`.
+pub fn ChoreographyRecorder.record_dom_target(
+    mut rec: ChoreographyRecorder,
+    t_ns: u64,
+    selector: str,
+    rect: DomRect,
+) {
+    rec.dom_targets.push(DomFocusEvent {
+        t_ns,
+        selector: selector.clone(),
+        rect: rect.clone(),
+    })
+}
+
+/// Finalises recording into an immutable `BrowserChoreography`.
+pub fn ChoreographyRecorder.finish(
+    move rec: ChoreographyRecorder,
+    total_duration_ns: u64,
+) -> BrowserChoreography fails { ChoreographyError } {
+    if total_duration_ns < rec.last_t_ns {
+        fail .NonMonotonicTimestamp
+    }
+    if total_duration_ns > rec.last_t_ns {
+        let lx = rec.last_x
+        let ly = rec.last_y
+        push_keyframe(mut rec, total_duration_ns, lx, ly, .Hold, 0.0)?
+    }
+    BrowserChoreography {
+        keyframes: rec.keyframes,
+        click_triggers: rec.click_triggers,
+        hover_spans: rec.hover_spans,
+        drag_spans: rec.drag_spans,
+        dom_targets: rec.dom_targets,
+        duration_ns: total_duration_ns,
+    }
+}
+
+/// Converts `BrowserChoreography` into a `src/stage/` `CursorTrack` with
+/// staggered click-ring events for single and double clicks.
+pub fn BrowserChoreography.to_cursor_track(
+    choreography: BrowserChoreography,
+    scale: f64,
+    glow_color: LinearPixel,
+    ring_color: LinearPixel,
+) -> CursorTrack fails { ChoreographyError } {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail .InvalidScale
+    }
+    let clicks: Vec<ClickEvent> = []
+    for i in 0..choreography.click_triggers.len() {
+        let trig = choreography.click_triggers[i]
+        let t_i64 = checked_u64_to_i64(trig.t_ns)?
+        let dur_i64 = checked_u64_to_i64(trig.duration_ns)?
+        clicks.push(ClickEvent {
+            t_ns: t_i64,
+            x: trig.x,
+            y: trig.y,
+            duration_ns: dur_i64,
+            max_radius_px: trig.max_radius_px,
+            color: ring_color,
+        })
+        if trig.is_double_click {
+            let t2 = std.u64.checked_add(trig.t_ns, DEFAULT_DOUBLE_CLICK_GAP_NS) catch {
+                std.Overflow => fail .Overflow,
+            }
+            let t2_i64 = checked_u64_to_i64(t2)?
+            clicks.push(ClickEvent {
+                t_ns: t2_i64,
+                x: trig.x,
+                y: trig.y,
+                duration_ns: dur_i64,
+                max_radius_px: trig.max_radius_px * 1.15,
+                color: ring_color,
+            })
+        }
+    }
+
+    clicks.sort_by { a, b =>
+        if a.t_ns < b.t_ns {
+            .Less
+        } else if a.t_ns > b.t_ns {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let kfs: Vec<CursorKeyframe> = []
+    for i in 0..choreography.keyframes.len() {
+        kfs.push(choreography.keyframes[i])
+    }
+
+    CursorTrack {
+        keyframes: move kfs,
+        clicks: move clicks,
+        scale,
+        glow_color,
+    }
+}

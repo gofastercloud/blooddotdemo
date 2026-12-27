@@ -1,0 +1,395 @@
+/// DOM element bounding-box targeting and HiDPI coordinate normalisation over CDP.
+///
+/// Queries `DOM.getDocument`, `DOM.querySelector`, `DOM.getBoxModel`, and
+/// `Runtime.evaluate` through `CdpClient`, normalising CSS pixels and device
+/// pixel ratio (DPR) into pixel-exact target rectangles for `src/stage/`
+/// spring camera zooms, spotlights, and cursor click rings.
+namespace blooddotdemo
+
+/// Typed errors raised by fail-closed DOM targeting and viewport normalisation.
+@derive(Eq, Show)
+pub enum DomError {
+    Client(ClientError),
+    MalformedResponse(str),
+    NodeNotFound { selector: str },
+    InvalidBoxModel(str),
+    InvalidViewport(str),
+    InvalidDpr,
+    NonFiniteInput,
+    EmptySelector,
+}
+
+/// Browser viewport geometry and device pixel ratio (DPR) in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct ViewportMetrics {
+    pub css_width: f64,
+    pub css_height: f64,
+    pub dpr: f32,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+/// Normalised DOM element bounding box across CSS, device-pixel, and `[0, 1]`
+/// stage coordinate spaces.
+@derive(Eq, Show)
+pub struct DomRect {
+    pub css_x: f64,
+    pub css_y: f64,
+    pub css_width: f64,
+    pub css_height: f64,
+    pub pixel_x: f64,
+    pub pixel_y: f64,
+    pub pixel_width: f64,
+    pub pixel_height: f64,
+    pub norm_x: f64,
+    pub norm_y: f64,
+    pub norm_width: f64,
+    pub norm_height: f64,
+}
+
+/// Resolved DOM element target with selector, CDP node ID, and normalised bounds.
+@derive(Eq, Show)
+pub struct DomTarget {
+    pub selector: str,
+    pub node_id: i64,
+    pub rect: DomRect,
+}
+
+priv fn validate_finite_f64(v: f64) fails { DomError } {
+    if !std.f64.is_finite(v) {
+        fail .NonFiniteInput
+    }
+}
+
+/// Validates and constructs `ViewportMetrics`, rejecting non-positive or
+/// non-finite viewport dimensions and DPR values.
+pub fn ViewportMetrics.new(
+    css_width: f64,
+    css_height: f64,
+    dpr: f32,
+    scroll_x: f64,
+    scroll_y: f64,
+) -> ViewportMetrics fails { DomError } {
+    let metrics = ViewportMetrics {
+        css_width,
+        css_height,
+        dpr,
+        scroll_x,
+        scroll_y,
+    }
+    ViewportMetrics.validate(metrics)?
+    metrics
+}
+
+/// Validates that `metrics` has finite, positive dimensions and DPR.
+pub fn ViewportMetrics.validate(metrics: ViewportMetrics) fails { DomError } {
+    if !std.f32.is_finite(metrics.dpr) || metrics.dpr <= 0.0 {
+        fail .InvalidDpr
+    }
+    if !std.f64.is_finite(metrics.css_width)
+        || !std.f64.is_finite(metrics.css_height)
+        || !std.f64.is_finite(metrics.scroll_x)
+        || !std.f64.is_finite(metrics.scroll_y)
+    {
+        fail .NonFiniteInput
+    }
+    if metrics.css_width <= 0.0 || metrics.css_height <= 0.0 {
+        fail .InvalidViewport("viewport dimensions must be positive")
+    }
+}
+
+/// Returns the rounded device-pixel width of `metrics`.
+pub fn ViewportMetrics.pixel_width(metrics: ViewportMetrics) -> u64 {
+    std.f64.round(metrics.css_width * metrics.dpr.to_f64()).to_u64()
+}
+
+/// Returns the rounded device-pixel height of `metrics`.
+pub fn ViewportMetrics.pixel_height(metrics: ViewportMetrics) -> u64 {
+    std.f64.round(metrics.css_height * metrics.dpr.to_f64()).to_u64()
+}
+
+/// Returns the CSS-pixel centre `(x, y)` of `rect`.
+pub fn DomRect.centre_css(rect: DomRect) -> (f64, f64) {
+    (rect.css_x + rect.css_width * 0.5, rect.css_y + rect.css_height * 0.5)
+}
+
+/// Returns the device-pixel centre `(x, y)` of `rect`.
+pub fn DomRect.centre_pixel(rect: DomRect) -> (f64, f64) {
+    (rect.pixel_x + rect.pixel_width * 0.5, rect.pixel_y + rect.pixel_height * 0.5)
+}
+
+/// Returns the normalised `[0, 1]` centre `(x, y)` of `rect`.
+pub fn DomRect.centre_norm(rect: DomRect) -> (f64, f64) {
+    (rect.norm_x + rect.norm_width * 0.5, rect.norm_y + rect.norm_height * 0.5)
+}
+
+/// Converts `rect` into a device-pixel `FocusRect` for `src/stage/` spotlights.
+pub fn DomRect.to_focus_rect(rect: DomRect, corner_radius: f64) -> FocusRect {
+    FocusRect {
+        x: rect.pixel_x,
+        y: rect.pixel_y,
+        width: rect.pixel_width,
+        height: rect.pixel_height,
+        corner_radius,
+    }
+}
+
+/// Converts `rect` into a normalised `Highlight` for `src/schema/` and `src/stage/`.
+pub fn DomRect.to_highlight(
+    rect: DomRect,
+    kind: blooddotdemo.schema.HighlightKind,
+    label: Option<str>,
+    at_beat: f64,
+    duration_beats: f64,
+) -> blooddotdemo.schema.Highlight {
+    blooddotdemo.schema.Highlight {
+        kind,
+        x: rect.norm_x,
+        y: rect.norm_y,
+        width: rect.norm_width,
+        height: rect.norm_height,
+        label: label.clone(),
+        at_beat,
+        duration_beats,
+    }
+}
+
+/// Normalises a CSS-pixel bounding box against `viewport` into exact CSS,
+/// DPR-scaled device-pixel, and `[0, 1]` stage coordinates.
+pub fn normalise_css_rect(
+    css_x: f64,
+    css_y: f64,
+    css_width: f64,
+    css_height: f64,
+    viewport: ViewportMetrics,
+) -> DomRect fails { DomError } {
+    ViewportMetrics.validate(viewport)?
+    validate_finite_f64(css_x)?
+    validate_finite_f64(css_y)?
+    validate_finite_f64(css_width)?
+    validate_finite_f64(css_height)?
+    if css_width <= 0.0 || css_height <= 0.0 {
+        fail .InvalidBoxModel("bounding box width and height must be positive")
+    }
+
+    let dpr = viewport.dpr.to_f64()
+    DomRect {
+        css_x,
+        css_y,
+        css_width,
+        css_height,
+        pixel_x: css_x * dpr,
+        pixel_y: css_y * dpr,
+        pixel_width: css_width * dpr,
+        pixel_height: css_height * dpr,
+        norm_x: css_x / viewport.css_width,
+        norm_y: css_y / viewport.css_height,
+        norm_width: css_width / viewport.css_width,
+        norm_height: css_height / viewport.css_height,
+    }
+}
+
+priv fn parse_result_bytes(resp: CdpResponse, method: str) -> Vec<u8> fails { DomError } {
+    let .Some(json) = resp.result_json else {
+        fail .MalformedResponse("${method} returned no result payload")
+    }
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch { b => fail .MalformedResponse(b.format_in(bytes.view_of())) }
+    if kind != .Object {
+        fail .MalformedResponse("${method} result must be a JSON object")
+    }
+    bytes
+}
+
+priv fn read_quad_bbox(quad_cur: std.json.Cursor, src: [u8]) -> (f64, f64, f64, f64) fails { DomError } {
+    let kind = quad_cur.kind() catch { b => fail .MalformedResponse(b.format_in(src)) }
+    if kind != .Array {
+        fail .InvalidBoxModel("box model quad must be a JSON array")
+    }
+    let coords: Vec<f64> = []
+    let iter = quad_cur
+    loop {
+        let .Some(elem) = (iter.next_elem() catch { b => fail .MalformedResponse(b.format_in(src)) }) else {
+            break
+        }
+        let v = elem.as_f64() catch { b => fail .MalformedResponse(b.format_in(src)) }
+        validate_finite_f64(v)?
+        coords.push(v)
+    }
+    if coords.len() != 8 {
+        fail .InvalidBoxModel("box model quad must contain 8 numbers")
+    }
+
+    let min_x = coords[0]
+    let max_x = coords[0]
+    let min_y = coords[1]
+    let max_y = coords[1]
+    for i in 1..4 {
+        let x = coords[i * 2]
+        let y = coords[i * 2 + 1]
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    let w = max_x - min_x
+    let h = max_y - min_y
+    if w <= 0.0 || h <= 0.0 {
+        fail .InvalidBoxModel("box model quad has zero or negative area")
+    }
+    (min_x, min_y, w, h)
+}
+
+/// Queries the browser's viewport dimensions, DPR, and scroll offset via `Runtime.evaluate`.
+pub fn query_viewport_metrics<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+) -> ViewportMetrics fails { DomError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(
+        "expression",
+        "({width:window.innerWidth,height:window.innerHeight,dpr:window.devicePixelRatio||1,scrollX:window.scrollX||0,scrollY:window.scrollY||0})",
+    )
+    w.field_bool("returnByValue", true)
+    w.end_object()
+    let params = w.finish()
+
+    let resp = client.call_session(session_id, "Runtime.evaluate", .Some(params)) catch {
+        e => fail .Client(e),
+    }
+    let bytes = parse_result_bytes(resp, "Runtime.evaluate")?
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+
+    let exc_opt = root.get_field("exceptionDetails") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    if exc_opt.is_some() {
+        fail .InvalidViewport("Runtime.evaluate threw an exception querying viewport metrics")
+    }
+
+    let res_cur = root.field("result") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let val_cur = res_cur.field("value") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let w_cur = val_cur.field("width") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let css_width = w_cur.as_f64() catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let h_cur = val_cur.field("height") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let css_height = h_cur.as_f64() catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let dpr_f64 = val_cur.f64_or("dpr", 1.0) catch { b => fail .MalformedResponse(b.format_in(src)) }
+    if !std.f64.is_finite(dpr_f64) || dpr_f64 <= 0.0 {
+        fail .InvalidDpr
+    }
+    let scroll_x = val_cur.f64_or("scrollX", 0.0) catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let scroll_y = val_cur.f64_or("scrollY", 0.0) catch { b => fail .MalformedResponse(b.format_in(src)) }
+    ViewportMetrics.new(css_width, css_height, dpr_f64.to_f32(), scroll_x, scroll_y)?
+}
+
+/// Fetches the root DOM document `nodeId` via CDP `DOM.getDocument`.
+pub fn get_document_root_id<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+) -> i64 fails { DomError } {
+    let resp = client.call_session(session_id, "DOM.getDocument", .Some("{\"depth\":0,\"pierce\":false}")) catch {
+        e => fail .Client(e),
+    }
+    let bytes = parse_result_bytes(resp, "DOM.getDocument")?
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+    let doc_root = root.field("root") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let nid_cur = doc_root.field("nodeId") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let node_id = nid_cur.as_i64() catch { b => fail .MalformedResponse(b.format_in(src)) }
+    if node_id <= 0 {
+        fail .MalformedResponse("DOM.getDocument returned non-positive root nodeId")
+    }
+    node_id
+}
+
+/// Resolves a CSS `selector` under `root_node_id` via CDP `DOM.querySelector`.
+pub fn query_selector_node_id<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+    root_node_id: i64,
+    selector: str,
+) -> i64 fails { DomError } {
+    if selector.is_empty() {
+        fail .EmptySelector
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("nodeId", root_node_id)
+    w.field_str("selector", selector)
+    w.end_object()
+    let params = w.finish()
+
+    let resp = client.call_session(session_id, "DOM.querySelector", .Some(params)) catch {
+        e => fail .Client(e),
+    }
+    let bytes = parse_result_bytes(resp, "DOM.querySelector")?
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+    let nid_cur = root.field("nodeId") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let node_id = nid_cur.as_i64() catch { b => fail .MalformedResponse(b.format_in(src)) }
+    if node_id <= 0 {
+        fail .NodeNotFound { selector: selector.clone() }
+    }
+    node_id
+}
+
+/// Queries the CSS-pixel bounding box `(x, y, width, height)` for `node_id` via `DOM.getBoxModel`.
+pub fn get_box_model_css_rect<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+    node_id: i64,
+) -> (f64, f64, f64, f64) fails { DomError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("nodeId", node_id)
+    w.end_object()
+    let params = w.finish()
+
+    let resp = client.call_session(session_id, "DOM.getBoxModel", .Some(params)) catch {
+        e => fail .Client(e),
+    }
+    let bytes = parse_result_bytes(resp, "DOM.getBoxModel")?
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+    let model = root.field("model") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let border_opt = model.get_field("border") catch { b => fail .MalformedResponse(b.format_in(src)) }
+    let quad_cur = match border_opt {
+        .Some(c) => c,
+        .None => model.field("content") catch { b => fail .MalformedResponse(b.format_in(src)) },
+    }
+    read_quad_bbox(quad_cur, src)?
+}
+
+/// Targets a DOM element by CSS `selector` and normalises its bounding box using `viewport`.
+pub fn target_dom_element<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+    selector: str,
+    viewport: ViewportMetrics,
+) -> DomTarget fails { DomError } {
+    ViewportMetrics.validate(viewport)?
+    if selector.is_empty() {
+        fail .EmptySelector
+    }
+    let root_id = get_document_root_id(mut client, session_id.clone())?
+    let node_id = query_selector_node_id(mut client, session_id.clone(), root_id, selector.clone())?
+    let (x, y, w, h) = get_box_model_css_rect(mut client, session_id, node_id)?
+    let rect = normalise_css_rect(x, y, w, h, viewport)?
+    DomTarget {
+        selector: selector.clone(),
+        node_id,
+        rect,
+    }
+}
+
+/// Queries `ViewportMetrics` via `Runtime.evaluate`, then targets `selector`.
+pub fn target_dom_element_auto<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+    selector: str,
+) -> (DomTarget, ViewportMetrics) fails { DomError } {
+    let viewport = query_viewport_metrics(mut client, session_id.clone())?
+    let target = target_dom_element(mut client, session_id, selector, viewport)?
+    (target, viewport)
+}
