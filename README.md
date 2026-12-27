@@ -52,6 +52,31 @@ blood lint
 blood test
 blood build blooddotdemo.main -o target/blood-demo
 ./target/blood-demo doctor
+./target/blood-demo demo --out blood-demo-launch.mp4
+```
+
+`blood-demo demo --out blood-demo-launch.mp4` runs zero-render `src/verify` preflight, synthesises beat-synced procedural foley mastered to `-14.0 LUFS`, emits `.vtt`/`.srt` caption sidecars and a poster PNG, and renders the flagship 1080p60 showcase atomically without overwriting existing files unless `--force` is passed.
+
+## Benchmark Numbers
+
+Measured with the native Blood benchmark suite ([bench/suite.blood](bench/suite.blood)) targeting the flagship 1080p60 showcase ([examples/hero-launch.json](examples/hero-launch.json): `1920x1080 @ 60 fps`, `600` frames / `10.0 s`, fixed seeds `frame_seed=1`, `audio_seed=4777280506601358405`):
+
+- **Toolchain:** Blood `0.0.23` (`#d1b78d0b`, `--release`)
+- **Platform:** `macos` `arm64` (`arm64-apple-darwin`, Apple Silicon)
+- **Encoder:** `ffmpeg` (`hevc_videotoolbox`, `2,071,801` total bundle bytes: `1,301,862`-byte MP4 + poster PNG + `.vtt`/`.srt` caption sidecars)
+
+| Metric | Median | p95 | Workload & Configuration |
+|---|---:|---:|---|
+| Frame rasterisation throughput | **8.374 FPS** (`119.412 ms/frame`) | **7.538 FPS** (`132.660 ms/frame`) | `60` strided `1920x1080` frames/iter, `4` workers, `1` warmup + `5` measured iters |
+| Zero-render `src/verify` latency | **0.077 ms** | **0.106 ms** | Full `600`-frame `CLEAN` check (`0` errors, `0` warnings), `1` warmup + `7` measured iters |
+| Procedural audio DSP + BS.1770-4 mastering | **104.437 ms** | **126.944 ms** | `10,000.0 ms` (`480,000` stereo frames @ `48,000 Hz`, `-14.0 LUFS`), `1` warmup + `5` measured iters |
+| End-to-end 1080p60 render | **103.625 s** (`0.097x realtime`) | **105.010 s** (`0.095x realtime`) | Full `600`-frame `1080p60` pipeline + `ffmpeg` muxing + poster/captions, `1` warmup + `3` measured iters |
+
+Reproduce locally:
+
+```sh
+blood run --release blooddotdemo.bench.main
+blood run --release blooddotdemo.bench.main -- --json
 ```
 
 ## Inspiration & Ecosystem

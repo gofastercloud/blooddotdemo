@@ -290,3 +290,59 @@ test "canonicalise_output_dir and publish_bundle handle relative output_dir and 
         assert(bad_res is .Err(.SymlinkEscape { .. }) || bad_res is .Err(.AbsoluteEscape { .. }))
     }
 }
+
+test "bundle_rel_paths, collect_output_paths, remove_output_paths, and preflight_no_existing_targets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-demo-publish-helpers")?
+        let root = tmp.path()
+        let test_res = try {
+            let rel = bundle_rel_paths(
+                "demo",
+                ".mp4",
+                BundleArtefactFlags { webm: true, poster: true, vtt: false, srt: true },
+            )
+            assert(rel.video == "demo.mp4")
+            assert(rel.webm == .Some("demo.webm"))
+            assert(rel.poster == .Some("demo.png"))
+            assert(rel.vtt is .None)
+            assert(rel.srt == .Some("demo.srt"))
+
+            let collected = collect_output_paths(rel)
+            assert(collected.len() == 4)
+            assert(collected[0] == "demo.mp4")
+            assert(collected[1] == "demo.webm")
+            assert(collected[2] == "demo.png")
+            assert(collected[3] == "demo.srt")
+
+            // Clean directory passes preflight.
+            assert((try preflight_no_existing_targets(root, collected)) is .Ok(()))
+
+            // Traversal in rel_paths fails closed.
+            let bad_preflight = try preflight_no_existing_targets(root, ["../escape.mp4"])
+            assert(bad_preflight is .Err(.PathTraversal { .. }))
+
+            // Create an existing file and verify preflight fails closed with TargetCollision.
+            let mp4_path = std.path.join_in(std.path.host_flavor(), root, "demo.mp4")
+            let srt_path = std.path.join_in(std.path.host_flavor(), root, "demo.srt")
+            write_bytes(mp4_path, "existing")?
+            write_bytes(srt_path, "existing-srt")?
+
+            let collision = try preflight_no_existing_targets(root, collected)
+            assert(collision is .Err(.TargetCollision { .. }))
+
+            // remove_output_paths removes existing files and ignores absent ones.
+            remove_output_paths(OutputPaths {
+                video: mp4_path.clone(),
+                webm: .None,
+                poster: .Some(std.path.join_in(std.path.host_flavor(), root, "missing.png")),
+                vtt: .None,
+                srt: .Some(srt_path.clone()),
+            })
+            assert(!std.sys.Fs.exists(mp4_path)?)
+            assert(!std.sys.Fs.exists(srt_path)?)
+            assert((try preflight_no_existing_targets(root, collected)) is .Ok(()))
+        }
+        tmp.close()?
+        test_res?
+    }
+}

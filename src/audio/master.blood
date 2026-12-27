@@ -441,7 +441,7 @@ priv fn limit_true_peak(buf: StereoBuffer, ceiling_dbtp: f64) -> StereoBuffer fa
 }
 
 /// Computes `AudioMetrics` (`integrated_lufs`, `true_peak_dbtp`, `sample_peak_dbfs`, `is_silent`, `duration_ns`).
-priv fn measure_audio_metrics(buf: StereoBuffer) -> AudioMetrics fails { AudioError } {
+pub fn measure_audio_metrics(buf: StereoBuffer) -> AudioMetrics fails { AudioError } {
     validate_audio_buffer(buf)?
     let silent = stereo_buffer_is_digital_silence(buf)
     let duration_ns = stereo_buffer_duration_ns(buf)

@@ -84,6 +84,30 @@ pub fn evaluate_plan_frame(
     })
 }
 
+/// Renders a single storyboard frame at `(frame_index, t_ns)` and tone-maps it
+/// into an `Rgba8` `RawFrame`.
+pub fn render_storyboard_raw_frame(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    frame_index: u64,
+    t_ns: u64,
+    tone_map: blooddotdemo.render.ToneMapMode,
+) -> std.Result<RawFrame, str> {
+    let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    let graded = blooddotdemo.render.grade_canvas(canvas, tone_map, .BlueNoise)
+    .Ok(RawFrame {
+        frame_index: frame_index,
+        timestamp_ns: t_ns,
+        width: graded.width.to_u32(),
+        height: graded.height.to_u32(),
+        pixel_format: .Rgba8,
+        bytes: graded.pixels,
+    })
+}
+
 /// Complete, self-contained render and encode plan consumed by `render_poster_png`
 /// and `render_bundle`.
 pub struct RenderPlan {
@@ -424,25 +448,6 @@ priv fn ensure_stage_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Pi
     }
 }
 
-priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if !exists {
-        return false
-    }
-    std.sys.Fs.remove(path) catch {
-        std.sys.IoError { .. } => return false,
-    }
-    true
-}
-
-priv fn cleanup_staged_files(paths: Vec<str>) needs { std.sys.Fs } {
-    for p in paths {
-        let _ = remove_if_present(p)
-    }
-}
-
 /// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
 /// captions -> atomic `publish` using the active `MuxProcess` service layer and
 /// caller-supplied pure frame callback, returning a populated `RenderTelemetry`.
@@ -521,7 +526,7 @@ pub fn render_bundle_with_service_and_fn(
 
     // Create the confined target directory only after all confinement checks succeed.
     ensure_stage_parent_dir(video_stage)?
-    errdefer cleanup_staged_files(staged_paths)
+    errdefer remove_files_if_present(staged_paths)
 
     let raster_cfg = RasterConfig {
         total_frames: request.plan.total_frames,

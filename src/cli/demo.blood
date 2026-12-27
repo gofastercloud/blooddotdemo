@@ -12,7 +12,8 @@ namespace blooddotdemo
 pub const DEFAULT_DEMO_OUT_PATH: str = "blood-demo-launch.mp4"
 
 priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
-priv const DEMO_AUDIO_SEED: u64 = 0x424c_4f4f_445f_4445
+/// Deterministic seed for procedural foley audio synthesis in `blood-demo demo` and benchmarks.
+pub const DEMO_AUDIO_SEED: u64 = 0x424c_4f4f_445f_4445
 
 /// Options for `blood-demo demo`.
 @derive(Eq)
@@ -420,19 +421,7 @@ pub fn run_demo_with_service(
     let tel = blooddotdemo.encode.render_bundle_with_service_and_fn(
         req,
         |frame_index, t_ns| {
-            let canvas = match blooddotdemo.verify.render_storyboard_canvas(render_sb, render_tl, frame_index, t_ns) {
-                .Ok(c) => c,
-                .Err(msg) => return .Err(msg),
-            }
-            let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
-            .Ok(blooddotdemo.encode.RawFrame {
-                frame_index: frame_index,
-                timestamp_ns: t_ns,
-                width: graded.width.to_u32(),
-                height: graded.height.to_u32(),
-                pixel_format: .Rgba8,
-                bytes: graded.pixels,
-            })
+            blooddotdemo.encode.render_storyboard_raw_frame(render_sb, render_tl, frame_index, t_ns, .Agx)
         },
     ) catch {
         e => return demo_err_result(blooddotdemo.encode.format_pipeline_error(e, "--force"), options.json),
