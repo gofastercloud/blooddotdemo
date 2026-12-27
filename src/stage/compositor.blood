@@ -310,7 +310,8 @@ priv fn estimate_cursor_peak_luminance(state: CursorState) -> f64 {
 }
 
 /// Evaluates a zero-render `LayoutSnapshot` at `t_ns` without pixel rasterisation.
-priv fn compute_layout_snapshot(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn compute_layout_snapshot(
     scene: StageScene,
     t_ns: i64,
 ) -> LayoutSnapshot fails { StageError } {
@@ -504,7 +505,8 @@ priv fn render_single_tap(
 
 /// Composes a single linear-light stage frame at `t_ns` enforcing the strict
 /// 5-step pipeline order and returns both the rendered frame and `LayoutSnapshot`.
-priv fn compose_stage_frame(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn compose_stage_frame(
     scene: StageScene,
     t_ns: i64,
     frame_dt_ns: i64,

@@ -299,7 +299,8 @@ priv fn eval_segment(a: CameraKeyframe, b: CameraKeyframe, t_ns: i64) -> CameraS
 }
 
 /// Creates a sanitised keyframe with the given motion curve.
-priv fn camera_keyframe_new(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn camera_keyframe_new(
     t_ns: i64,
     pan_x: f64,
     pan_y: f64,
@@ -334,7 +335,8 @@ priv fn camera_state_velocity(s: CameraState) -> CameraVelocity {
 }
 
 /// Builds a camera rig from keyframes, sorting by `t_ns` and clamping invalid values.
-priv fn camera_rig_new(move keyframes: Vec<CameraKeyframe>) -> CameraRig {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn camera_rig_new(move keyframes: Vec<CameraKeyframe>) -> CameraRig {
     let cleaned: Vec<CameraKeyframe> = [sanitise_keyframe(kf) for kf in keyframes]
     cleaned.sort_by { a, b =>
         if a.t_ns < b.t_ns {
@@ -354,7 +356,8 @@ priv fn camera_rig_len(rig: CameraRig) -> u64 {
 }
 
 /// Evaluates the camera rig purely at timestamp `t_ns`.
-priv fn camera_rig_evaluate(rig: CameraRig, t_ns: i64) -> CameraState {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn camera_rig_evaluate(rig: CameraRig, t_ns: i64) -> CameraState {
     let n = rig.keyframes.len()
     if n == 0 {
         return default_state()

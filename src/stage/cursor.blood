@@ -141,7 +141,8 @@ priv fn eval_segment_sample(
 }
 
 /// Evaluates `track` at nanosecond timestamp `t_ns` as a pure function.
-priv fn evaluate_cursor(track: CursorTrack, t_ns: i64) -> CursorState fails { CursorError } {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn evaluate_cursor(track: CursorTrack, t_ns: i64) -> CursorState fails { CursorError } {
     validate_cursor_track(track)?
 
     let scale = std.f64.clamp(track.scale, MIN_CURSOR_SCALE, MAX_CURSOR_SCALE)
@@ -334,7 +335,8 @@ priv fn expand_bounds(b: ScreenBounds, x0: f64, y0: f64, x1: f64, y1: f64) -> Sc
 
 /// Composites active expanding/fading click rings and the anti-aliased glowing
 /// pointer cursor onto `fb` in linear light.
-priv fn render_cursor_and_clicks(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn render_cursor_and_clicks(
     mut fb: LinearBuffer,
     state: CursorState,
 ) -> CursorRenderResult fails { CursorError } {

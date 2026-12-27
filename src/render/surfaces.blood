@@ -42,7 +42,8 @@ priv struct StudioPalette {
 }
 
 /// Returns a default `SurfaceConfig` with unit intensity and zero seed.
-priv fn surface_config_default(preset: StudioPreset, finish: SurfaceFinish) -> SurfaceConfig {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn surface_config_default(preset: StudioPreset, finish: SurfaceFinish) -> SurfaceConfig {
     SurfaceConfig {
         preset,
         finish,
@@ -308,7 +309,8 @@ priv fn evaluate_studio_surface(u: f32, v: f32, config: SurfaceConfig) -> Linear
 
 /// Populates an existing `LinearCanvas` with the configured studio surface in
 /// linear light.
-priv fn render_studio_surface(mut canvas: LinearCanvas, config: SurfaceConfig) {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn render_studio_surface(mut canvas: LinearCanvas, config: SurfaceConfig) {
     if canvas.width == 0 || canvas.height == 0 {
         return
     }
@@ -327,7 +329,8 @@ priv fn render_studio_surface(mut canvas: LinearCanvas, config: SurfaceConfig) {
 
 /// Allocates a `width x height` `LinearCanvas` and renders the configured
 /// studio surface into it in linear light.
-priv fn build_studio_surface(width: u64, height: u64, config: SurfaceConfig) -> LinearCanvas {
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn build_studio_surface(width: u64, height: u64, config: SurfaceConfig) -> LinearCanvas {
     let canvas = canvas_new(width, height)
     render_studio_surface(mut canvas, config)
     canvas

@@ -106,7 +106,8 @@ priv fn slab_kind_as_str(kind: SlabKind) -> str {
 }
 
 /// Constructs a default `SlabStyle` for the given `SlabKind` and screen geometry.
-priv fn slab_style_default(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn slab_style_default(
     kind: SlabKind,
     center_x: f64,
     center_y: f64,
@@ -513,7 +514,8 @@ priv fn linear_luminance(px: LinearPixel) -> f64 {
 /// homography with bilinear linear-light sampling, anti-aliased rounded bezel
 /// SDF masking, optional macOS traffic-light chrome, and layered linear-light
 /// drop shadows.
-priv fn render_slab(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn render_slab(
     blurred_plate: LinearBuffer,
     style: SlabStyle,
     mut dst: LinearBuffer,
