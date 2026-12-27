@@ -137,20 +137,10 @@ priv fn check_not_cancelled() -> () needs { RenderControl } fails { RpcError } {
     if RenderControl.is_cancelled() { fail RpcError { code: JSONRPC_INVALID_REQUEST, message: "render_demo cancelled by notifications/cancelled" } }
 }
 
-priv fn remove_staging_files(paths: Vec<str>) needs { std.sys.Fs } {
-    for p in paths {
-        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-        if exists {
-            let _removed: bool = match try std.sys.Fs.remove(p) { .Ok(()) => true, .Err(_) => false }
-        }
-    }
-}
-
 priv fn preflight_no_overwrite(root: OutputRoot, rel_paths: Vec<str>) needs { std.sys.Fs } fails { RpcError } {
-    for rel in rel_paths {
-        let resolved = root.resolve_file_path(rel) catch { e => fail invalid_params(ConfinementError.message(e)) }
-        let exists = match try std.sys.Fs.lstat(resolved) { .Ok(_) => true, .Err(_) => false }
-        if exists { fail invalid_params(ConfinementError.message(.FileAlreadyExists { path: resolved })) }
+    blooddotdemo.encode.preflight_no_existing_targets(root.canonical, rel_paths) catch {
+        blooddotdemo.encode.PublishError.TargetCollision { target_path, .. } => fail invalid_params(ConfinementError.message(.FileAlreadyExists { path: target_path })),
+        e => fail invalid_params(blooddotdemo.encode.format_publish_error(e, "overwrite=true")),
     }
 }
 
@@ -233,14 +223,23 @@ pub fn handle_render_demo_with_services(
     codec_plan.spec.height = sb.canvas.height
     codec_plan.spec.fps = tl.fps.to_u32()
 
-    let video_rel = "${args.bundle_name}${codec_plan.spec.container_ext}"
-    let rel_targets: Vec<str> = [video_rel.clone()]
-    let webm_rel: Option<str> = if codec_plan.webm is .Some(_) { let r = "${args.bundle_name}.webm"; rel_targets.push(r.clone()); .Some(r) } else { .None }
-    let poster_rel: Option<str> = if args.emit_poster { let r = "${args.bundle_name}.png"; rel_targets.push(r.clone()); .Some(r) } else { .None }
-    let vtt_rel: Option<str> = if args.export_vtt { let r = "${args.bundle_name}.vtt"; rel_targets.push(r.clone()); .Some(r) } else { .None }
-    let srt_rel: Option<str> = if args.export_srt { let r = "${args.bundle_name}.srt"; rel_targets.push(r.clone()); .Some(r) } else { .None }
+    let bundle_rel = blooddotdemo.encode.bundle_rel_paths(
+        args.bundle_name,
+        codec_plan.spec.container_ext,
+        blooddotdemo.encode.BundleArtefactFlags {
+            webm: codec_plan.webm is .Some(_),
+            poster: args.emit_poster,
+            vtt: args.export_vtt,
+            srt: args.export_srt,
+        },
+    )
+    let video_rel = bundle_rel.video.clone()
+    let webm_rel = bundle_rel.webm.clone()
+    let poster_rel = bundle_rel.poster.clone()
+    let vtt_rel = bundle_rel.vtt.clone()
+    let srt_rel = bundle_rel.srt.clone()
     if !args.overwrite {
-        if (try preflight_no_overwrite(root, rel_targets)) is .Err(e) { return .Err(e) }
+        if (try preflight_no_overwrite(root, blooddotdemo.encode.collect_output_paths(bundle_rel))) is .Err(e) { return .Err(e) }
     }
 
     let video_stage = match try stage_for(root, video_rel) { .Ok(p) => p, .Err(e) => return .Err(e) }
@@ -255,17 +254,17 @@ pub fn handle_render_demo_with_services(
             e => return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to create staging directory: ${e.kind.message()}" }),
         }
     }
-    errdefer remove_staging_files(staged_paths)
+    errdefer blooddotdemo.encode.remove_files_if_present(staged_paths)
 
     let frames: Vec<blooddotdemo.encode.RawFrame> = Vec.with_capacity(tot)
     for f_idx in 0..tot {
-        if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+        if (try check_not_cancelled()) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
         let t_ns = blooddotdemo.encode.frame_timestamp_ns(f_idx, codec_plan.spec.fps) catch {
-            _ => { remove_staging_files(staged_paths); return .Err(invalid_params("frame timestamp overflow")) }
+            _ => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params("frame timestamp overflow")) }
         }
         let frame = match blooddotdemo.encode.render_storyboard_raw_frame(sb, tl, f_idx, t_ns, args.tone_map) {
             .Ok(f) => f,
-            .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
+            .Err(m) => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params(m)) },
         }
         frames.push(frame)
         let done = f_idx + 1
@@ -274,7 +273,7 @@ pub fn handle_render_demo_with_services(
         emit_phase_progress(ctx.progress_token, "render", done, tot, eta_ms)
     }
 
-    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    if (try check_not_cancelled()) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     emit_phase_progress(ctx.progress_token, "mux", tot, tot, 0)
     let audio_frames = std.num.clamp((tl.total_duration_ns() * 48_000) / NS_PER_SEC_U64, 1, blooddotdemo.MAX_AUDIO_FRAMES)
     let audio = blooddotdemo.StereoBuffer { sample_rate: .Hz48000, frames: audio_frames, left: Vec.filled(audio_frames, 0.0), right: Vec.filled(audio_frames, 0.0) }
@@ -282,37 +281,37 @@ pub fn handle_render_demo_with_services(
         plan: codec_plan, frames, audio, primary_staging_path: video_stage.clone(), webm_staging_path: webm_stage.clone(), audio_staging_path: .None,
     }
     let mux_res = blooddotdemo.encode.mux_media_with_service(mux_req) catch {
-        e => { remove_staging_files(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "mux failed: ${std.json.encode(e)}" }) },
+        e => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "mux failed: ${std.json.encode(e)}" }) },
     }
 
-    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    if (try check_not_cancelled()) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     if poster_stage is .Some(ps) {
         let p_ns = match args.poster_at {
-            .Some(sel) => (blooddotdemo.verify.parse_time_selector(sel, tl.fps, .Some(tot)) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid poster_at selector")) } }).t_ns,
+            .Some(sel) => (blooddotdemo.verify.parse_time_selector(sel, tl.fps, .Some(tot)) catch { _ => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params("invalid poster_at selector")) } }).t_ns,
             .None => tl.total_duration_ns() / 2,
         }
         let p_idx = std.num.min(tot - 1, (p_ns * tl.fps) / NS_PER_SEC_U64)
         let p_canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, p_idx, p_ns) {
             .Ok(c) => c,
-            .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
+            .Err(m) => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params(m)) },
         }
         let p_png = blooddotdemo.render.encode_png(blooddotdemo.render.grade_canvas(p_canvas, args.tone_map, .BlueNoise))
         std.sys.Fs.write_atomic(ps, p_png.view_of()) catch {
-            e => { remove_staging_files(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to write staged poster: ${e.kind.message()}" }) },
+            e => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "failed to write staged poster: ${e.kind.message()}" }) },
         }
     }
 
     let cues = blooddotdemo.encode.extract_caption_cues(sb, tl)
     if vtt_stage is .Some(vs) {
-        let vtt = blooddotdemo.encode.format_webvtt(cues) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
-        if (try write_staged_sidecar(vs, vtt)) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+        let vtt = blooddotdemo.encode.format_webvtt(cues) catch { _ => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
+        if (try write_staged_sidecar(vs, vtt)) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     }
     if srt_stage is .Some(ss) {
-        let srt = blooddotdemo.encode.format_srt(cues) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
-        if (try write_staged_sidecar(ss, srt)) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+        let srt = blooddotdemo.encode.format_srt(cues) catch { _ => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
+        if (try write_staged_sidecar(ss, srt)) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     }
 
-    if (try check_not_cancelled()) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }
+    if (try check_not_cancelled()) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     emit_phase_progress(ctx.progress_token, "publish", tot, tot, 0)
     let pub_req = blooddotdemo.encode.PublishRequest {
         output_dir: root.canonical, overwrite: args.overwrite, recovery_tag: "clot-recovery",
@@ -323,7 +322,7 @@ pub fn handle_render_demo_with_services(
         srt: match (srt_stage, srt_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "srt", staged_path: s, target_rel_path: r }), _ => .None },
     }
     let pub_res = blooddotdemo.encode.publish_bundle(pub_req) catch {
-        e => { remove_staging_files(staged_paths); return .Err(invalid_params("publish failed: ${std.json.encode(e)}")) },
+        e => { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(invalid_params("publish failed: ${std.json.encode(e)}")) },
     }
 
     let wall_end_ns = std.sys.Clock.now()

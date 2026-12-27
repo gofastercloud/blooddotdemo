@@ -487,3 +487,82 @@ pub fn publish_bundle(req: PublishRequest) -> PublishResult needs { std.sys.Fs }
         overwrote_existing: first_collision is .Some(_),
     }
 }
+
+/// Optional companion artefacts emitted alongside the primary video.
+@derive(Copy, Eq)
+pub struct BundleArtefactFlags {
+    pub webm: bool = false,
+    pub poster: bool = false,
+    pub vtt: bool = false,
+    pub srt: bool = false,
+}
+
+/// Construct the canonical `OutputPaths` set for a bundle's emitted artefacts.
+pub fn bundle_rel_paths(
+    bundle_name: str,
+    container_ext: str,
+    flags: BundleArtefactFlags,
+) -> OutputPaths {
+    OutputPaths {
+        video: "${bundle_name}${container_ext}",
+        webm: if flags.webm { .Some("${bundle_name}.webm") } else { .None },
+        poster: if flags.poster { .Some("${bundle_name}.png") } else { .None },
+        vtt: if flags.vtt { .Some("${bundle_name}.vtt") } else { .None },
+        srt: if flags.srt { .Some("${bundle_name}.srt") } else { .None },
+    }
+}
+
+/// Flatten all present artefact paths in `OutputPaths` into a `Vec<str>`.
+pub fn collect_output_paths(paths: OutputPaths) -> Vec<str> {
+    let out: Vec<str> = []
+    if !paths.video.is_empty() {
+        out.push(paths.video.clone())
+    }
+    if paths.webm is .Some(w) {
+        out.push(w.clone())
+    }
+    if paths.poster is .Some(p) {
+        out.push(p.clone())
+    }
+    if paths.vtt is .Some(v) {
+        out.push(v.clone())
+    }
+    if paths.srt is .Some(s) {
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Best-effort removal of each path (or symlink) in `paths` if present on disk.
+pub fn remove_files_if_present(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        if path_exists_or_symlink(p) {
+            let _removed: bool = match try std.sys.Fs.remove(p) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+        }
+    }
+}
+
+/// Best-effort removal of all present artefact paths in `paths`.
+pub fn remove_output_paths(paths: OutputPaths) needs { std.sys.Fs } {
+    remove_files_if_present(collect_output_paths(paths))
+}
+
+/// Fail-closed preflight verifying every relative path in `rel_paths` is
+/// confined to `output_dir` and does not already exist (including symlinks).
+pub fn preflight_no_existing_targets(
+    output_dir: str,
+    rel_paths: Vec<str>,
+) -> () needs { std.sys.Fs } fails { PublishError } {
+    for rel in rel_paths {
+        let resolved = resolve_confined_output_path(output_dir, rel)?
+        if path_exists_or_symlink(resolved) {
+            fail .TargetCollision {
+                target_path: resolved,
+                recovery_paths: [],
+            }
+        }
+    }
+}

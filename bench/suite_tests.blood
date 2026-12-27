@@ -72,6 +72,10 @@ test "parse_args handles defaults, flags, help, and rejects invalid inputs" {
     let help = parse_args(["--help"]) catch { e => fail e }
     assert(help is .None)
 
+    let zero_warmup = parse_args(["--warmup", "0"]) catch { e => fail e }
+    let .Some(cz) = zero_warmup else { fail BenchFailure { message: "expected Some" } }
+    assert(cz.warmup_iters == 0)
+
     let r_unk = try parse_args(["--unknown"])
     assert(r_unk is .Err(_))
     let r_zero = try parse_args(["--iters", "0"])
@@ -140,7 +144,7 @@ test "micro-workload produces deterministic schema, JSON round-trip, table outpu
                 ffmpeg_available: false, h264_videotoolbox: false, hevc_videotoolbox: false,
                 prores_videotoolbox: false, libx264: false, libvpx_vp9: false, libaom_av1: false,
             }
-            let report = run_suite(cfg, sb, no_ffmpeg, out_dir.clone())?
+            let report = run_suite(cfg, sb, no_ffmpeg, out_dir)?
             assert(report.schema == "blood.demo.bench/v1")
             assert(report.blood_version == "0.0.23")
             assert(report.canvas_width == 320)
@@ -170,7 +174,7 @@ test "micro-workload produces deterministic schema, JSON round-trip, table outpu
             let target_mp4 = std.path.join_in(std.path.host_flavor(), out_dir, "bench-hero-launch.mp4")
             let sentinel = std.bytes.of_str("USER_EXISTING_BENCH_MP4")
             std.sys.Fs.write(target_mp4, sentinel) catch { _ => fail BenchFailure { message: "fs write failed" } }
-            let blocked = try run_suite(cfg, sb, no_ffmpeg, out_dir.clone())
+            let blocked = try run_suite(cfg, sb, no_ffmpeg, out_dir)
             assert(blocked is .Err(_))
             let preserved = std.sys.Fs.read_text(target_mp4) catch { _ => fail BenchFailure { message: "fs read failed" } }
             assert(preserved == "USER_EXISTING_BENCH_MP4")
