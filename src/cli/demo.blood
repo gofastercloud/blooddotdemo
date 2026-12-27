@@ -1,0 +1,565 @@
+/// Built-in one-command flagship showcase renderer (`blood-demo demo`).
+///
+/// Layer 5 CLI module (`namespace blooddotdemo`). Constructs the offline 16:9
+/// `hero-launch` showcase aligned with `examples/hero-launch.json`, runs
+/// zero-render `src/verify` preflight before any encoding, synthesises
+/// procedural beat-synced foley audio mastered to `-14.0 LUFS`, emits synced
+/// `.vtt`/`.srt` captions, and atomically publishes output without clobbering
+/// existing files unless `--force` is supplied.
+namespace blooddotdemo
+
+/// Default output filename for `blood-demo demo`.
+pub const DEFAULT_DEMO_OUT_PATH: str = "blood-demo-launch.mp4"
+
+priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
+priv const DEMO_AUDIO_SEED: u64 = 0x424c_4f4f_445f_4445
+
+/// Options for `blood-demo demo`.
+@derive(Eq)
+pub struct DemoOptions {
+    pub out_path: str,
+    pub preset: Option<str>,
+    pub force: bool,
+    pub json: bool,
+}
+
+/// Structured error raised during `blood-demo demo` validation, preflight, or rendering.
+@derive(Eq)
+pub struct DemoError {
+    pub message: str,
+}
+
+/// Resolved output directory, bundle stem, and target path for `blood-demo demo`.
+@derive(Eq)
+pub struct DemoOutputPath {
+    pub output_dir: str,
+    pub bundle_name: str,
+    pub target_path: str,
+}
+
+/// JSON error payload emitted by `blood-demo demo --json` on failure.
+@derive(Eq, std.Json)
+priv struct DemoErrorJson {
+    pub error: str,
+}
+
+priv fn spring_kf(at_beat: f64, zoom: f64, pan_x: f64, pan_y: f64, stiffness: f64) -> blooddotdemo.schema.CameraKeyframe {
+    blooddotdemo.schema.CameraKeyframe {
+        at_beat: at_beat, zoom: zoom, pan_x: pan_x, pan_y: pan_y,
+        dolly: 0.0, motion: .Spring, stiffness: stiffness, damping: 22.0,
+    }
+}
+
+/// Returns the built-in 16:9 `hero-launch` showcase storyboard aligned with
+/// `examples/hero-launch.json`.
+pub fn hero_launch_storyboard() -> blooddotdemo.schema.Storyboard {
+    blooddotdemo.schema.Storyboard {
+        schema: blooddotdemo.schema.SCHEMA_V2,
+        title: .Some("blood.demo v2 — Native Motion Engine"),
+        canvas: blooddotdemo.schema.Canvas { width: 1920, height: 1080, fps: 60, deep: true, aspect: "16:9" },
+        theme: .Blood,
+        beat_grid: blooddotdemo.schema.BeatGrid { bpm: 120.0, time_signature: "4/4" },
+        export: .Master,
+        audio: blooddotdemo.schema.AudioConfig { foley_kit: "studio-crisp", narration: .None, music: .None, lufs_target: -14.0 },
+        captions: blooddotdemo.schema.CaptionConfig {
+            enabled: true, style: "clean", position: "bottom", burn_in: false, export_vtt: true, export_srt: true,
+        },
+        scenes: [
+            blooddotdemo.schema.Scene {
+                id: .Some("hero-intro"),
+                kind: .Card {
+                    title: "blood.demo v2",
+                    subtitle: .Some("Deterministic Motion & Verification Engine"),
+                    badge: .Some("NATIVE BLOOD"),
+                    body: .Some("Pure-function frame evaluation with zero external runtimes."),
+                },
+                duration_beats: 4.0,
+                stage: blooddotdemo.schema.StageConfig {
+                    device: .FloatingSlab, tilt_x_deg: 2.0, tilt_y_deg: -3.0, elevation: 28.0, corner_radius: 18.0, shadow: true,
+                },
+                camera: [spring_kf(0.0, 0.96, 0.0, 0.0, 180.0), spring_kf(2.0, 1.0, 0.0, 0.0, 180.0)],
+                blur: [], highlights: [], cursor: [],
+                transition: blooddotdemo.schema.Transition { kind: .Whip, duration_beats: 0.5 },
+                pip: .None,
+                narration: .Some("Introducing blood dot demo v2, a native motion engine built for deterministic rendering."),
+            },
+            blooddotdemo.schema.Scene {
+                id: .Some("studio-preview"),
+                kind: .Browser { url: "https://blooddemo.local/studio", viewport_width: 1440, viewport_height: 900, scroll_y: 0.0 },
+                duration_beats: 6.0,
+                stage: blooddotdemo.schema.StageConfig {
+                    device: .MacbookPro, tilt_x_deg: 2.5, tilt_y_deg: -4.0, elevation: 32.0, corner_radius: 16.0, shadow: true,
+                },
+                camera: [
+                    spring_kf(0.0, 1.0, 0.0, 0.0, 180.0),
+                    spring_kf(2.0, 1.18, 0.0, -0.05, 190.0),
+                    spring_kf(4.5, 1.05, 0.04, 0.0, 180.0),
+                ],
+                blur: [],
+                highlights: [
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight, x: 0.5, y: 0.38, width: 0.42, height: 0.16,
+                        label: .Some("Beat-synced Timeline"), at_beat: 1.5, duration_beats: 2.0,
+                    },
+                ],
+                cursor: [
+                    blooddotdemo.schema.CursorCue { at_beat: 1.0, x: 0.48, y: 0.36, action: .Move, duration_beats: 0.5 },
+                    blooddotdemo.schema.CursorCue { at_beat: 1.5, x: 0.5, y: 0.38, action: .Click, duration_beats: 0.5 },
+                ],
+                transition: blooddotdemo.schema.Transition { kind: .Dissolve, duration_beats: 0.5 },
+                pip: .None,
+                narration: .Some("Compose 2.5D hardware stages with spring-physics camera moves and synced highlights."),
+            },
+            blooddotdemo.schema.Scene {
+                id: .Some("native-cli"),
+                kind: .Terminal {
+                    command: .Some("blood-demo verify --json examples/hero-launch.json"),
+                    lines: [
+                        "schema: blood.demo/v2 (0 diagnostics)",
+                        "verify: CLEAN (600 frames, 0 errors, 0 warnings)",
+                        "audio: -14.0 LUFS target | captions: enabled",
+                    ],
+                    shell: "zsh",
+                    cwd: .Some("~/blooddotdemo"),
+                },
+                duration_beats: 6.0,
+                stage: blooddotdemo.schema.StageConfig {
+                    device: .TerminalWindow, tilt_x_deg: 0.0, tilt_y_deg: 2.0, elevation: 24.0, corner_radius: 14.0, shadow: true,
+                },
+                camera: [spring_kf(0.0, 1.0, 0.0, 0.0, 180.0), spring_kf(2.5, 1.12, 0.0, 0.04, 180.0)],
+                blur: [],
+                highlights: [
+                    blooddotdemo.schema.Highlight {
+                        kind: .Callout, x: 0.5, y: 0.62, width: 0.48, height: 0.12,
+                        label: .Some("Zero-render verification"), at_beat: 2.0, duration_beats: 2.5,
+                    },
+                ],
+                cursor: [],
+                transition: blooddotdemo.schema.Transition { kind: .Morph, duration_beats: 0.5 },
+                pip: .None,
+                narration: .Some("Verify safe-title margins, overlaps, and flash limits before rendering a single pixel."),
+            },
+            blooddotdemo.schema.Scene {
+                id: .Some("outro"),
+                kind: .Card {
+                    title: "Render Bit-Identically",
+                    subtitle: .Some("Offline, verifiable, and fast"),
+                    badge: .Some("READY"),
+                    body: .Some("Export master, web, or vertical 9:16 deliverables."),
+                },
+                duration_beats: 4.0,
+                stage: blooddotdemo.schema.StageConfig {
+                    device: .StudioDisplay, tilt_x_deg: 0.0, tilt_y_deg: 0.0, elevation: 24.0, corner_radius: 16.0, shadow: true,
+                },
+                camera: [spring_kf(0.0, 1.0, 0.0, 0.0, 180.0), spring_kf(2.0, 1.04, 0.0, 0.0, 180.0)],
+                blur: [], highlights: [], cursor: [],
+                transition: blooddotdemo.schema.Transition { kind: .Cut, duration_beats: 0.0 },
+                pip: .None,
+                narration: .Some("Ship crisp product demos straight from a deterministic storyboard."),
+            },
+        ],
+    }
+}
+
+priv fn strip_container_ext(file_name: str) -> str {
+    if file_name.ends_with(".mp4") && file_name.len() >= 4 {
+        return file_name[0..(file_name.len() - 4)].clone()
+    }
+    if file_name.ends_with(".mov") && file_name.len() >= 4 {
+        return file_name[0..(file_name.len() - 4)].clone()
+    }
+    if file_name.ends_with(".webm") && file_name.len() >= 5 {
+        return file_name[0..(file_name.len() - 5)].clone()
+    }
+    file_name.clone()
+}
+
+/// Validates and resolves `--out <path>` into `(output_dir, bundle_name, target_path)`.
+pub fn resolve_demo_output(out_path: str) -> DemoOutputPath needs { std.sys.Fs } fails { DemoError } {
+    let trimmed = out_path.trim()
+    if trimmed.is_empty() {
+        fail DemoError { message: "output path must not be empty" }
+    }
+    if blooddotdemo.schema.has_control_chars(out_path) {
+        fail DemoError { message: "output path contains control characters" }
+    }
+    if blooddotdemo.schema.has_parent_traversal(out_path) {
+        fail DemoError { message: "output path must not contain '..' traversal: \"${out_path}\"" }
+    }
+    if out_path.ends_with("/") || out_path.ends_with("\\") || trimmed == "." || trimmed == ".." {
+        fail DemoError { message: "output path must name a file, not a directory: \"${out_path}\"" }
+    }
+
+    let flavour = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavour, out_path)
+    if norm.is_empty() || norm == "." || norm == ".." || norm.ends_with("/") || norm.ends_with("\\") {
+        fail DemoError { message: "malformed output path: \"${out_path}\"" }
+    }
+
+    let parts = norm.split("/")
+    let file_name = if !parts.is_empty() { parts[parts.len() - 1].clone() } else { norm.clone() }
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        fail DemoError { message: "malformed output filename in \"${out_path}\"" }
+    }
+
+    let bundle_name = strip_container_ext(file_name)
+    if bundle_name.is_empty() || bundle_name == "." || bundle_name == ".." {
+        fail DemoError { message: "malformed output file stem in \"${out_path}\"" }
+    }
+
+    let raw_dir = std.path.parent_in(flavour, norm) catch { std.NotFound => "." }
+    let dir_arg = if raw_dir.is_empty() { "." } else { raw_dir }
+    let canon_dir = blooddotdemo.encode.canonicalise_output_dir(dir_arg) catch {
+        _ => fail DemoError { message: "invalid output directory for \"${out_path}\"" },
+    }
+    let target_path = std.path.join_in(flavour, canon_dir, file_name)
+    DemoOutputPath { output_dir: canon_dir, bundle_name: bundle_name, target_path: target_path }
+}
+
+priv fn eval_demo_camera(kfs: Vec<blooddotdemo.schema.CameraKeyframe>, beat: f64) -> (f64, f64, f64) {
+    if kfs.is_empty() {
+        return (1.0, 0.0, 0.0)
+    }
+    if kfs.len() == 1 || beat <= kfs[0].at_beat {
+        return (std.f64.clamp(kfs[0].zoom, 0.01, 100.0), kfs[0].pan_x, kfs[0].pan_y)
+    }
+    let prev = kfs[0]
+    for i in 1..kfs.len() {
+        let curr = kfs[i]
+        if beat <= curr.at_beat {
+            let span = curr.at_beat - prev.at_beat
+            let u = if span <= 0.0 { 1.0 } else { std.f64.clamp((beat - prev.at_beat) / span, 0.0, 1.0) }
+            let t = match curr.motion { .Linear => u, _ => u * u * (3.0 - 2.0 * u) }
+            return (
+                std.f64.clamp(prev.zoom + (curr.zoom - prev.zoom) * t, 0.01, 100.0),
+                prev.pan_x + (curr.pan_x - prev.pan_x) * t,
+                prev.pan_y + (curr.pan_y - prev.pan_y) * t,
+            )
+        }
+        prev = curr
+    }
+    let last = kfs[kfs.len() - 1]
+    (std.f64.clamp(last.zoom, 0.01, 100.0), last.pan_x, last.pan_y)
+}
+
+priv fn demo_theme_rgb(theme: blooddotdemo.schema.StudioTheme) -> (f64, f64, f64) {
+    match theme {
+        .Blood => (0.188, 0.018, 0.031),
+        .Catppuccin => (0.080, 0.070, 0.144),
+        .Midnight => (0.030, 0.072, 0.155),
+        .Sunset => (0.224, 0.082, 0.030),
+        .Aurora => (0.022, 0.139, 0.104),
+        .Minimal => (0.080, 0.082, 0.086),
+    }
+}
+
+/// Runs zero-render `src/verify` preflight on a `Storyboard` and returns the `VerifyReport`.
+pub fn verify_demo_preflight(sb: blooddotdemo.schema.Storyboard) -> blooddotdemo.verify.VerifyReport {
+    let (tl, total_frames) = blooddotdemo.cli.build_storyboard_timeline(sb)
+    let fps = std.num.max(1, tl.fps)
+    let vw = sb.canvas.width.to_u64()
+    let vh = sb.canvas.height.to_u64()
+    let wf = vw.to_f64()
+    let hf = vh.to_f64()
+    let snapshots: Vec<blooddotdemo.verify.LayoutSnapshot> = Vec.with_capacity(total_frames)
+    let lums: Vec<blooddotdemo.verify.FrameLuminanceSample> = Vec.with_capacity(total_frames)
+    let (bg_r, bg_g, bg_b) = demo_theme_rgb(sb.theme)
+
+    for f in 0..total_frames {
+        let t_ns = (f * 1_000_000_000) / fps
+        let sched = match try tl.evaluate(t_ns) {
+            .Ok(s) => s,
+            .Err(_) => blooddotdemo.timeline.FrameSchedule {
+                active_scene: "scene_0", scene_index: 0, local_ns: 0, in_hold: false,
+                transition: .None, active_cues: [],
+                beat_phase: blooddotdemo.timeline.BeatPhase { beat: 0, phase: 0.0 },
+                matching_markers: [],
+            },
+        }
+        let scene_idx = std.num.min(sched.scene_index, sb.scenes.len() - 1)
+        let sc = sb.scenes[scene_idx]
+        let local_beat = (sched.local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
+        let (zoom, pan_x, pan_y) = eval_demo_camera(sc.camera, local_beat)
+        let stage_w = wf * 0.72 * zoom
+        let stage_h = hf * 0.72 * zoom
+        let cx = wf * 0.5 - pan_x * wf * zoom
+        let cy = hf * 0.5 - pan_y * hf * zoom
+
+        let boxes: Vec<blooddotdemo.verify.LayoutBox> = [
+            blooddotdemo.verify.LayoutBox {
+                id: "${sched.active_scene}.slab", kind: .Slab, parent_id: .None, group_id: .Some(sched.active_scene.clone()),
+                bounds: blooddotdemo.verify.BoxBounds {
+                    min_x: cx - stage_w * 0.5, min_y: cy - stage_h * 0.5,
+                    max_x: cx + stage_w * 0.5, max_y: cy + stage_h * 0.5,
+                },
+            },
+        ]
+        for j in 0..sc.highlights.len() {
+            let hl = sc.highlights[j]
+            if local_beat >= hl.at_beat && local_beat <= hl.at_beat + hl.duration_beats {
+                let hx = hl.x * wf
+                let hy = hl.y * hf
+                let hw = hl.width * wf
+                let hh = hl.height * hf
+                let kind: blooddotdemo.verify.BoxKind = match hl.kind { .Callout => .Callout, _ => .Badge }
+                boxes.push(blooddotdemo.verify.LayoutBox {
+                    id: "${sched.active_scene}.highlight_${j}", kind: kind,
+                    parent_id: .Some("${sched.active_scene}.slab"), group_id: .Some(sched.active_scene.clone()),
+                    bounds: blooddotdemo.verify.BoxBounds {
+                        min_x: hx - hw * 0.5, min_y: hy - hh * 0.5,
+                        max_x: hx + hw * 0.5, max_y: hy + hh * 0.5,
+                    },
+                })
+            }
+        }
+        snapshots.push(blooddotdemo.verify.LayoutSnapshot {
+            frame_index: f, t_ns: t_ns, viewport_w: vw, viewport_h: vh,
+            scene_id: sched.active_scene, boxes: boxes, visual_hash: .None,
+        })
+        lums.push(blooddotdemo.verify.FrameLuminanceSample.from_linear(f, t_ns, bg_r, bg_g, bg_b))
+    }
+
+    blooddotdemo.verify.verify_frames(snapshots, lums, .Some(tl), blooddotdemo.verify.VerifyConfig.default())
+}
+
+priv fn beat_to_offset_ns(beat: f64, bpm: f64) -> u64 {
+    if !std.f64.is_finite(beat) || beat <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 {
+        return 0
+    }
+    std.f64.round((beat * NS_PER_MIN_F64) / bpm).to_u64()
+}
+
+/// Synthesises deterministic, beat-synced procedural foley audio for a storyboard
+/// and masters it to `-14.0 LUFS` (`-1.0 dBTP`).
+pub fn synthesise_demo_audio(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    seed: u64,
+) -> StereoBuffer fails { DemoError } {
+    let total_ns = tl.total_duration_ns()
+    if total_ns == 0 {
+        fail DemoError { message: "storyboard timeline duration must be positive" }
+    }
+    let bpm = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
+    let events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Ambient, start_ns: 0, gain: 0.22, pan: 0.0,
+            source: .Foley { cue: .AmbientBed { root_hz: 110.0, duration_ns: total_ns }, seed: seed },
+        },
+    ]
+
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
+        let sc = sb.scenes[i]
+        events.push(AudioEvent {
+            bus: .Foley, start_ns: cursor_ns, gain: 0.42, pan: 0.0,
+            source: .Foley { cue: .BeatDrop { root_hz: 55.0, duration_ns: 320_000_000 }, seed: seed ^ (i + 1) },
+        })
+        if sc.transition.kind != .Cut && sc.transition.duration_beats > 0.0 {
+            let whoosh_ns = std.num.clamp(beat_to_offset_ns(sc.transition.duration_beats, bpm), 80_000_000, 450_000_000)
+            events.push(AudioEvent {
+                bus: .Foley, start_ns: cursor_ns, gain: 0.35, pan: 0.0,
+                source: .Foley { cue: .CameraWhoosh { velocity: 1.4, duration_ns: whoosh_ns }, seed: seed ^ (100 + i) },
+            })
+        }
+        for h in 0..sc.highlights.len() {
+            let hl = sc.highlights[h]
+            events.push(AudioEvent {
+                bus: .Foley, start_ns: std.u64.saturating_add(cursor_ns, beat_to_offset_ns(hl.at_beat, bpm)),
+                gain: 0.30, pan: 0.15,
+                source: .Foley { cue: .GlassChime { root_hz: 880.0, duration_ns: 280_000_000 }, seed: seed ^ (200 + h) },
+            })
+        }
+        for c in 0..sc.cursor.len() {
+            let cur = sc.cursor[c]
+            let cue: FoleyCue = match cur.action { .Move => .UiHover { pitch_hz: 2_200.0 }, _ => .UiClick { pitch_hz: 1_450.0 } }
+            events.push(AudioEvent {
+                bus: .Foley, start_ns: std.u64.saturating_add(cursor_ns, beat_to_offset_ns(cur.at_beat, bpm)),
+                gain: 0.45, pan: -0.1,
+                source: .Foley { cue: cue, seed: seed ^ (300 + c) },
+            })
+        }
+        if sc.kind is .Terminal { .. } {
+            for k in 0..6 {
+                let offset = (k + 1) * 180_000_000
+                if offset < dur_ns {
+                    events.push(AudioEvent {
+                        bus: .Foley, start_ns: std.u64.saturating_add(cursor_ns, offset),
+                        gain: 0.36, pan: -0.08 + k.to_f64() * 0.03,
+                        source: .Foley { cue: .Keystroke { key_code: (k * 5 + 3).to_u32(), velocity: 0.8 }, seed: seed ^ (400 + k) },
+                    })
+                }
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+    }
+
+    let sidechain = SidechainConfig {
+        enabled: true, rms_window_ns: 20_000_000, threshold_db: -32.0,
+        ratio: 4.0, max_duck_db: 12.0, attack_ns: 10_000_000, release_ns: 180_000_000,
+    }
+    let mixed = mix_timeline(events, total_ns, sidechain) catch {
+        _ => fail DemoError { message: "failed to mix procedural foley audio" },
+    }
+    let (mastered, _) = master_stereo(mixed, .Web) catch {
+        _ => fail DemoError { message: "failed to master procedural foley audio" },
+    }
+    mastered
+}
+
+priv fn extract_demo_captions(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+) -> Vec<blooddotdemo.encode.CaptionCue> {
+    let cues: Vec<blooddotdemo.encode.CaptionCue> = []
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
+        if sb.scenes[i].narration is .Some(text) {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() && dur_ns > 0 {
+                cues.push(blooddotdemo.encode.CaptionCue {
+                    start_ns: cursor_ns, end_ns: std.u64.saturating_add(cursor_ns, dur_ns), text: trimmed,
+                })
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+    }
+    cues
+}
+
+priv fn resolve_demo_preset(sb: blooddotdemo.schema.Storyboard, preset_override: Option<str>) -> blooddotdemo.encode.DeliveryPreset {
+    match preset_override {
+        .Some(p) => {
+            if p == "master" { return .Master }
+            if p == "social-9x16" { return .Social9x16 }
+            if p == "prores" { return .ProRes }
+            .Web
+        },
+        .None => blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export),
+    }
+}
+
+/// Validates `--out`, runs zero-render `src/verify` preflight, synthesises
+/// beat-synced foley audio + captions, and builds a `BundleRequest`.
+pub fn build_demo_bundle_request(
+    sb: blooddotdemo.schema.Storyboard,
+    options: DemoOptions,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+) -> blooddotdemo.encode.BundleRequest needs { std.sys.Fs } fails { DemoError } {
+    let resolved = resolve_demo_output(options.out_path)?
+    let diags = blooddotdemo.schema.validate_storyboard(sb)
+    if !diags.is_empty() {
+        fail DemoError { message: "built-in showcase failed schema validation: ${diags[0].message}" }
+    }
+
+    let report = verify_demo_preflight(sb)
+    if report.status != "CLEAN" || report.error_count > 0 || report.warning_count > 0 || !report.defects.is_empty() {
+        let first = if !report.defects.is_empty() { report.defects[0].message } else { "verification failed" }
+        fail DemoError {
+            message: "preflight verification failed (${report.status}: ${report.error_count} error(s), ${report.warning_count} warning(s)): ${first}",
+        }
+    }
+
+    let preset = resolve_demo_preset(sb, options.preset)
+    let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, false) catch {
+        _ => fail DemoError { message: "no supported video encoder found (install ffmpeg with VideoToolbox or libx264)" },
+    }
+    let spec = codec_plan.spec.clone()
+    let target_video = std.path.join_in(std.path.host_flavor(), resolved.output_dir, "${resolved.bundle_name}${spec.container_ext}")
+    let exists = std.sys.Fs.exists(target_video) catch {
+        e => fail DemoError { message: "failed to inspect \"${target_video}\": ${e.kind.message()}" },
+    }
+    if exists && !options.force {
+        fail DemoError { message: "refusing to overwrite existing output without --force: \"${target_video}\"" }
+    }
+
+    let (tl, total_frames) = blooddotdemo.cli.build_storyboard_timeline(sb)
+    let audio = synthesise_demo_audio(sb, tl, DEMO_AUDIO_SEED)?
+    let captions = extract_demo_captions(sb, tl)
+
+    let plan = blooddotdemo.encode.RenderPlan {
+        codec: codec_plan,
+        frame_spec: blooddotdemo.encode.FrameSpec {
+            width: spec.width, height: spec.height, fps: spec.fps, pixel_format: .Rgba8, seed: 1,
+        },
+        total_frames: total_frames, worker_count: 4, max_in_flight: 8, audio: audio,
+        peak_lufs: sb.audio.lufs_target, captions: captions,
+        export_vtt: sb.captions.enabled && sb.captions.export_vtt,
+        export_srt: sb.captions.enabled && sb.captions.export_srt,
+    }
+
+    blooddotdemo.encode.BundleRequest {
+        plan: plan, output_dir: resolved.output_dir, bundle_name: resolved.bundle_name,
+        poster_time_ns: .None, overwrite: options.force, emit_poster: true,
+        stage_tag: "stage", recovery_tag: "clot-recovery",
+    }
+}
+
+priv fn format_demo_pipeline_error(e: blooddotdemo.encode.PipelineError) -> str {
+    match e {
+        .InvalidConfig { reason } => "invalid render configuration: ${reason}",
+        .InvalidCaptionCue { index, reason } => "invalid caption cue ${index}: ${reason}",
+        .FrameRenderFailed { frame_index, message } => "frame f${frame_index} failed: ${message}",
+        .InvalidFrame { reason } => "invalid frame: ${reason}",
+        .Raster(_) => "parallel frame rasterisation failed",
+        .Mux(_) => "media muxing failed",
+        .Publish(pe) => match pe {
+            .TargetCollision { target_path, .. } => "refusing to overwrite existing output without --force: \"${target_path}\"",
+            .PathTraversal { path } => "path traversal rejected: \"${path}\"",
+            .AbsoluteEscape { path } => "out-of-root absolute path rejected: \"${path}\"",
+            .SymlinkEscape { path, resolved } => "symlink escape rejected for \"${path}\" -> \"${resolved}\"",
+            .InvalidPath { path, reason } => "invalid path \"${path}\": ${reason}",
+            .IoFailure { operation, path, message } => "I/O failure during ${operation} on \"${path}\": ${message}",
+            _ => "atomic publication failed",
+        },
+        .IoFailure { operation, path, message } => "I/O failure during ${operation} on \"${path}\": ${message}",
+    }
+}
+
+priv fn demo_err_result(msg: str, json: bool) -> (u8, str, str) {
+    if json {
+        let payload = DemoErrorJson { error: msg.clone() }
+        return (1, "${std.json.encode(payload)}\n", "")
+    }
+    (1, "", "${msg}\n")
+}
+
+priv fn demo_ok_result(tel: blooddotdemo.encode.RenderTelemetry, json: bool) -> (u8, str, str) {
+    if json {
+        return (0, "${blooddotdemo.encode.telemetry_to_json(tel)}\n", "")
+    }
+    let out = "rendered hero-launch showcase: ${tel.frames} frame(s) @ ${tel.fps} fps in ${tel.wall_ms} ms (${tel.output_bytes} bytes)\n"
+    out.push("video: ${tel.paths.video}\n")
+    if tel.paths.poster is .Some(p) { out.push("poster: ${p}\n") }
+    if tel.paths.vtt is .Some(v) { out.push("vtt: ${v}\n") }
+    if tel.paths.srt is .Some(s) { out.push("srt: ${s}\n") }
+    (0, out, "")
+}
+
+/// Runs `blood-demo demo` using an explicit `MuxProcess` service layer (for tests).
+pub fn run_demo_with_service(
+    sb: blooddotdemo.schema.Storyboard,
+    options: DemoOptions,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+) -> (u8, str, str) needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let req = build_demo_bundle_request(sb, options, caps) catch {
+        e => return demo_err_result(e.message, options.json),
+    }
+    let tel = blooddotdemo.encode.render_bundle_with_service(req) catch {
+        e => return demo_err_result(format_demo_pipeline_error(e), options.json),
+    }
+    demo_ok_result(tel, options.json)
+}
+
+/// Runs `blood-demo demo [--out <path>] [--preset <name>] [--force] [--json]`.
+pub fn run_demo_cli(
+    options: DemoOptions,
+) -> (u8, str, str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let caps = blooddotdemo.encode.probe_encoders()
+    let sb = hero_launch_storyboard()
+    provide { blooddotdemo.encode.SystemMuxProcess } {
+        run_demo_with_service(sb, options, caps)
+    }
+}
