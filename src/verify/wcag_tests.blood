@@ -28,23 +28,8 @@ test "relative luminance matches WCAG 2.3.1 reference values" {
     assert(approx_eq(relative_luminance_srgb(0.5, 0.5, 0.5), 0.214041, 0.0005))
 }
 
-test "2 opposing general flashes within 1 second pass CLEAN" {
-    // Cycle 1: 0 -> 100ms -> 200ms; Cycle 2: 400ms -> 500ms -> 600ms
-    let samples: Vec<FrameLuminanceSample> = [
-        lum_sample(0, 0, 0.05),
-        lum_sample(1, 100_000_000, 0.85),
-        lum_sample(2, 200_000_000, 0.05),
-        lum_sample(3, 400_000_000, 0.85),
-        lum_sample(4, 500_000_000, 0.05),
-    ]
-    let report = verify_wcag_flash(samples, VerifyConfig.default())
-    assert(report.status == "CLEAN")
-    assert(report.error_count == 0)
-    assert(report.defects.is_empty())
-}
-
-test "3 opposing general flashes within 1 second fail with WcagFlash" {
-    // 3 full flash pairs at 200ms, 500ms, 800ms (all within 1_000_000_000 ns)
+test "3 opposing general flashes within 1 second pass CLEAN" {
+    // 3 full flash pairs at 200ms, 500ms, 800ms (all within 1_000_000_000 ns) -> WCAG 2.3.1 permits up to 3.
     let samples: Vec<FrameLuminanceSample> = [
         lum_sample(0, 0, 0.05),
         lum_sample(1, 100_000_000, 0.90),
@@ -55,13 +40,32 @@ test "3 opposing general flashes within 1 second fail with WcagFlash" {
         lum_sample(6, 800_000_000, 0.05),
     ]
     let report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(report.status == "CLEAN")
+    assert(report.error_count == 0)
+    assert(report.defects.is_empty())
+}
+
+test "4 opposing general flashes within 1 second fail with WcagFlash" {
+    // 4 full flash pairs at 200ms, 450ms, 700ms, 950ms (all within 1_000_000_000 ns) -> >3 fails WCAG 2.3.1.
+    let samples: Vec<FrameLuminanceSample> = [
+        lum_sample(0, 0, 0.05),
+        lum_sample(1, 100_000_000, 0.90),
+        lum_sample(2, 200_000_000, 0.05),
+        lum_sample(3, 325_000_000, 0.90),
+        lum_sample(4, 450_000_000, 0.05),
+        lum_sample(5, 575_000_000, 0.90),
+        lum_sample(6, 700_000_000, 0.05),
+        lum_sample(7, 825_000_000, 0.90),
+        lum_sample(8, 950_000_000, 0.05),
+    ]
+    let report = verify_wcag_flash(samples, VerifyConfig.default())
     assert(report.status == "FAILED")
     assert(report.error_count == 1)
     assert(report.defects.len() == 1)
     assert(report.defects[0].kind == .WcagFlash)
     assert(report.defects[0].severity == .Error)
-    assert(report.defects[0].frame_index == 6)
-    assert(report.defects[0].t_ns == 800_000_000)
+    assert(report.defects[0].frame_index == 8)
+    assert(report.defects[0].t_ns == 950_000_000)
 }
 
 test "high-luminance transitions where darker state >= 0.8 are exempt" {
@@ -74,6 +78,8 @@ test "high-luminance transitions where darker state >= 0.8 are exempt" {
         lum_sample(4, 400_000_000, 0.82),
         lum_sample(5, 500_000_000, 0.97),
         lum_sample(6, 600_000_000, 0.82),
+        lum_sample(7, 700_000_000, 0.97),
+        lum_sample(8, 800_000_000, 0.82),
     ]
     let report = verify_wcag_flash(samples, VerifyConfig.default())
     assert(report.status == "CLEAN")
@@ -92,6 +98,8 @@ test "saturated-red flashes fail even when luminance delta is below 0.1" {
         linear_sample(4, 400_000_000, 0.0, 0.0, 0.0),
         linear_sample(5, 500_000_000, 0.1, 0.0, 0.0),
         linear_sample(6, 600_000_000, 0.0, 0.0, 0.0),
+        linear_sample(7, 700_000_000, 0.1, 0.0, 0.0),
+        linear_sample(8, 800_000_000, 0.0, 0.0, 0.0),
     ]
     let report = verify_wcag_flash(samples, VerifyConfig.default())
     assert(report.status == "FAILED")
@@ -125,9 +133,16 @@ test "mixed FPS windows (24/30/60/120 FPS) enforce 1-second nanosecond boundary"
     assert(clean_report.status == "CLEAN")
     assert(clean_report.error_count == 0)
 
-    // Adding a 3rd flash at 120 FPS (t=1_400_000_000) within 1s of 1_133_333_333 must FAIL.
+    // Adding a 3rd flash at 120 FPS (t=1_400_000_000) within 1s of 1_133_333_333 still passes CLEAN.
     samples.push(lum_sample(13, 1_383_333_333, 0.90))
     samples.push(lum_sample(14, 1_400_000_000, 0.05))
+    let three_report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(three_report.status == "CLEAN")
+    assert(three_report.error_count == 0)
+
+    // Adding a 4th flash at 120 FPS (t=1_500_000_000) within 1s of 1_133_333_333 must FAIL.
+    samples.push(lum_sample(15, 1_483_333_333, 0.90))
+    samples.push(lum_sample(16, 1_500_000_000, 0.05))
     let fail_report = verify_wcag_flash(samples, VerifyConfig.default())
     assert(fail_report.status == "FAILED")
     assert(fail_report.error_count == 1)
@@ -221,10 +236,12 @@ test "verify_frames aggregates layout, pacing, transition, and WCAG flash passes
         lum_sample(4, 400_000_000, 0.05),
         lum_sample(5, 500_000_000, 0.90),
         lum_sample(6, 600_000_000, 0.05),
+        lum_sample(7, 700_000_000, 0.90),
+        lum_sample(8, 800_000_000, 0.05),
     ]
     let combined = verify_frames([bad_snap], flash_lums, .Some(tl), VerifyConfig.default())
     assert(combined.status == "FAILED")
-    assert(combined.total_frames == 7)
+    assert(combined.total_frames == 9)
     assert(combined.error_count == 2)
     assert(combined.defects.len() == 2)
     assert(combined.defects[0].kind == .CanvasOverflow)

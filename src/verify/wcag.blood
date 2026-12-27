@@ -9,7 +9,7 @@ namespace blooddotdemo.verify
 pub const WCAG_FLASH_WINDOW_NS: u64 = 1_000_000_000
 
 /// Maximum permitted opposing flash pairs within any 1-second window.
-pub const WCAG_MAX_FLASHES_PER_SECOND: u64 = 2
+pub const WCAG_MAX_FLASHES_PER_SECOND: u64 = 3
 
 /// Minimum opposing relative-luminance delta for a general flash transition.
 pub const WCAG_MIN_LUMINANCE_DELTA: f64 = 0.1
