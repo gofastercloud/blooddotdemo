@@ -1,9 +1,20 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "blooddemo_pty.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#if defined(__APPLE__)
+#include <util.h>
+#elif defined(__linux__)
+#include <pty.h>
+#else
+#error "Unsupported POSIX platform for blooddemo PTY host"
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +23,6 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
-#include <util.h>
 
 struct blooddemo_pty_session {
     int master_fd;

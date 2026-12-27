@@ -229,6 +229,35 @@ priv fn bounded_slice(a: u64, b: u64) -> u64 {
     if m > POLL_SLICE_NS { POLL_SLICE_NS } else { m }
 }
 
+priv fn drain_pty_for_duration(
+    session: std.ffi.MutPtr<u8>,
+    duration_ns: u64,
+    mut eof_reached: bool,
+    config: TerminalSessionConfig,
+    total_timer: std.time.Timer,
+    mut vt_events: Vec<VtStreamEvent>,
+    mut wait_tail: std.bytes.Bytes,
+) -> () needs { PtyFfi, std.sys.Clock } fails { PtyRunnerError } {
+    if duration_ns == 0 {
+        return
+    }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < duration_ns {
+        let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
+        if rem_total == 0 {
+            fail .TotalTimedOut
+        }
+        let rem_dur = remaining_budget_ns(timer.elapsed_ns(), duration_ns)
+        let slice = bounded_slice(rem_dur, rem_total)
+        if eof_reached {
+            std.time.sleep(std.time.nanos(slice))
+        } else {
+            let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
+            if eof { eof_reached = true }
+        }
+    }
+}
+
 priv fn send_next_keystroke(
     session: std.ffi.MutPtr<u8>,
     cadence: CadenceSchedule,
@@ -248,23 +277,15 @@ priv fn send_next_keystroke(
     let delta_ns = if ev.t_ns > prev_key_ns { ev.t_ns - prev_key_ns } else { 0 }
     prev_key_ns = ev.t_ns
 
-    if delta_ns > 0 {
-        let key_timer = std.time.Timer.start()
-        while key_timer.elapsed_ns() < delta_ns {
-            let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
-            if rem_total == 0 {
-                fail .TotalTimedOut
-            }
-            let rem_key = remaining_budget_ns(key_timer.elapsed_ns(), delta_ns)
-            let slice = bounded_slice(rem_key, rem_total)
-            if eof_reached {
-                std.time.sleep(std.time.nanos(slice))
-            } else {
-                let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
-                if eof { eof_reached = true }
-            }
-        }
-    }
+    drain_pty_for_duration(
+        session,
+        delta_ns,
+        mut eof_reached,
+        config,
+        total_timer,
+        mut vt_events,
+        mut wait_tail,
+    )?
 
     if remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns) == 0 {
         fail .TotalTimedOut
@@ -326,21 +347,15 @@ priv fn run_steps_loop(
                 )?
             },
             .Pause { duration_ns } => {
-                let pause_timer = std.time.Timer.start()
-                while pause_timer.elapsed_ns() < duration_ns {
-                    let rem_total = remaining_budget_ns(total_timer.elapsed_ns(), config.total_timeout_ns)
-                    if rem_total == 0 {
-                        fail .TotalTimedOut
-                    }
-                    let rem_pause = remaining_budget_ns(pause_timer.elapsed_ns(), duration_ns)
-                    let slice = bounded_slice(rem_pause, rem_total)
-                    if eof_reached {
-                        std.time.sleep(std.time.nanos(slice))
-                    } else {
-                        let (_, eof) = poll_pty_once(session, mut vt_events, mut wait_tail, total_timer, slice)?
-                        if eof { eof_reached = true }
-                    }
-                }
+                drain_pty_for_duration(
+                    session,
+                    duration_ns,
+                    mut eof_reached,
+                    config,
+                    total_timer,
+                    mut vt_events,
+                    mut wait_tail,
+                )?
             },
             .Hide => {
                 vt_events.push(VtStreamEvent.Hide { t_ns: total_timer.elapsed_ns() })
