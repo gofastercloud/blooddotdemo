@@ -248,3 +248,100 @@ test "subpixel rasterisation and bit-identical repeatability" {
     }
     assert(has_subpixel_chroma)
 }
+
+test "srgb_to_linear matches IEC 61966-2-1 across linear and gamma segments" {
+    let black = LinearColor.from_srgb_u8(0, 0, 0, 255)
+    assert(approx_eq(black.r, 0.0, 1e-6))
+
+    let low = LinearColor.from_srgb_u8(10, 10, 10, 255)
+    let expected_low = (10.0 / 255.0) / 12.92
+    assert(approx_eq(low.r, expected_low, 1e-6))
+
+    // Just above 0.04045 (11 / 255 ~= 0.043137)
+    let above = LinearColor.from_srgb_u8(11, 11, 11, 255)
+    assert(above.r > low.r)
+    assert(approx_eq(above.r, 0.0033465, 1e-4))
+
+    // Mid-grey (128 / 255 ~= 0.50196) -> ~0.21586
+    let mid = LinearColor.from_srgb_u8(128, 128, 128, 255)
+    assert(approx_eq(mid.r, 0.21586, 1e-4))
+
+    let white = LinearColor.from_srgb_u8(255, 255, 255, 255)
+    assert(approx_eq(white.r, 1.0, 1e-6))
+}
+
+test "blend_subpixel preserves [0.0, 1.0] RGB invariant on transparent and semi-transparent canvases" {
+    let trans_bg = LinearColor.transparent()
+    let c_trans = LinearCanvas.new(4, 4, trans_bg)
+    c_trans.blend_subpixel(1, 1, LinearColor.white(), 1.0, 0.0, 0.0)
+    let .Some(p_trans) = c_trans.get_pixel(1, 1) else {
+        assert(false)
+        return
+    }
+    assert(p_trans.r >= 0.0 && p_trans.r <= 1.0)
+    assert(p_trans.g >= 0.0 && p_trans.g <= 1.0)
+    assert(p_trans.b >= 0.0 && p_trans.b <= 1.0)
+    assert(p_trans.a >= 0.0 && p_trans.a <= 1.0)
+    assert(approx_eq(p_trans.r, 1.0, 1e-5))
+    assert(approx_eq(p_trans.g, 0.0, 1e-5))
+
+    let semi_bg = LinearColor.rgba(0.2, 0.4, 0.6, 0.5)
+    let c_semi = LinearCanvas.new(4, 4, semi_bg)
+    c_semi.blend_subpixel(2, 2, LinearColor.white(), 0.9, 0.1, 0.3)
+    let .Some(p_semi) = c_semi.get_pixel(2, 2) else {
+        assert(false)
+        return
+    }
+    assert(p_semi.r >= 0.0 && p_semi.r <= 1.0)
+    assert(p_semi.g >= 0.0 && p_semi.g <= 1.0)
+    assert(p_semi.b >= 0.0 && p_semi.b <= 1.0)
+    assert(p_semi.a >= 0.0 && p_semi.a <= 1.0)
+}
+
+test "glyph ink_width covers rightmost inked column and zero font_size is safe" {
+    let font = Font.embedded()
+    let cps: Vec<u32> = [33, 34, 35, 36, 49, 105, 108, 0x00B0, 0x201C, 0x201D]
+    let ci: u64 = 0
+    while ci < cps.len() {
+        let g = font.glyph(cps[ci])
+        let r: i64 = 0
+        while r < 12 {
+            let c: i64 = 0
+            while c < 8 {
+                if g.is_ink(c, r) {
+                    assert((c + 1).to_f32() <= g.ink_width)
+                }
+                c += 1
+            }
+            r += 1
+        }
+        ci += 1
+    }
+
+    // Verify '"' at 24px renders both left and right quote marks without right-side clipping
+    let q_layout = layout_text(font, "\"", 4.0, 4.0, TextStyle.default(24.0))
+    let q_canvas = LinearCanvas.new(40, 40, LinearColor.black())
+    let q_stats = rasterise_layout(mut q_canvas, font, q_layout, RasterOptions.default(LinearColor.white()))
+    assert(q_stats.glyphs_drawn == 1)
+    let right_mark_x: u32 = 16
+    let has_right_quote_ink = false
+    let y: u32 = 0
+    while y < 40 {
+        let x: u32 = right_mark_x
+        while x < 40 {
+            let .Some(px) = q_canvas.get_pixel(x, y) else { break }
+            if px.r > 0.5 {
+                has_right_quote_ink = true
+            }
+            x += 1
+        }
+        y += 1
+    }
+    assert(has_right_quote_ink)
+
+    // Verify zero font_size does not divide by zero
+    let zero_layout = layout_text(font, "A", 0.0, 0.0, TextStyle.default(0.0))
+    let z_canvas = LinearCanvas.new(16, 16, LinearColor.black())
+    let z_stats = rasterise_layout(mut z_canvas, font, zero_layout, RasterOptions.default(LinearColor.white()))
+    assert(z_stats.glyphs_drawn == 0)
+}

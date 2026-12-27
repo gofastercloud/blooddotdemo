@@ -323,7 +323,7 @@ pub fn layout_text(
 
 /// Computes the exact pixel-covering bounding box for a glyph including SDF AA margin.
 priv fn glyph_raster_bounds(g: Glyph, pen_x: f32, baseline_y: f32, scale: f32) -> BoundsRect {
-    if g.ink_width <= 0.0 {
+    if g.ink_width <= 0.0 || scale <= 0.0 {
         return BoundsRect.empty()
     }
     let aa_pad: f32 = 1.5

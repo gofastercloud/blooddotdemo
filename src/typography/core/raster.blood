@@ -48,11 +48,7 @@ priv fn srgb_to_linear(c: f32) -> f32 {
     if clamped <= 0.04045 {
         clamped / 12.92
     } else {
-        // Deterministic 4th-order polynomial approximation to ((c + 0.055) / 1.055)^2.4
-        // matching IEC 61966-2-1 within < 2e-4 without requiring libm powf.
-        let t = (clamped + 0.055) / 1.055
-        let t2 = t * t
-        t2 * ((0.595 * t) + (0.405 * t2))
+        std.f32.pow((clamped + 0.055) / 1.055, 2.4)
     }
 }
 
@@ -131,13 +127,28 @@ pub fn LinearCanvas.blend_subpixel(
     let dst = c.pixels[idx]
     let da = std.f32.clamp(dst.a, 0.0, 1.0)
     let mean_a = (ar + ag + ab) / 3.0
-    let out_a = mean_a + (da * (1.0 - mean_a))
+    let out_a = std.f32.clamp(mean_a + (da * (1.0 - mean_a)), 0.0, 1.0)
     if out_a <= 0.0 {
         return
     }
-    let out_r = ((color.r * ar) + (dst.r * da * (1.0 - ar))) / out_a
-    let out_g = ((color.g * ag) + (dst.g * da * (1.0 - ag))) / out_a
-    let out_b = ((color.b * ab) + (dst.b * da * (1.0 - ab))) / out_a
+    let out_ar = ar + (da * (1.0 - ar))
+    let out_ag = ag + (da * (1.0 - ag))
+    let out_ab = ab + (da * (1.0 - ab))
+    let out_r = if out_ar > 0.0 {
+        std.f32.clamp(((color.r * ar) + (dst.r * da * (1.0 - ar))) / out_ar, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let out_g = if out_ag > 0.0 {
+        std.f32.clamp(((color.g * ag) + (dst.g * da * (1.0 - ag))) / out_ag, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let out_b = if out_ab > 0.0 {
+        std.f32.clamp(((color.b * ab) + (dst.b * da * (1.0 - ab))) / out_ab, 0.0, 1.0)
+    } else {
+        0.0
+    }
     c.pixels[idx] = LinearColor.rgba(out_r, out_g, out_b, out_a)
 }
 
@@ -240,7 +251,7 @@ priv fn rasterise_glyph(
     let min_y = if y_start < 0 { 0 } else { y_start }
     let max_y = if y_end >= canvas.height.to_i64() { canvas.height.to_i64() - 1 } else { y_end }
 
-    if min_x > max_x || min_y > max_y {
+    if min_x > max_x || min_y > max_y || pg.scale <= 0.0 {
         return 0
     }
 
