@@ -1,0 +1,327 @@
+/// Parallel frame rasteriser with bounded worker pool and ordered backpressure queue.
+///
+/// Layer 4 encoding module (`blooddotdemo.encode`). Evaluates independent pure-function
+/// frames `0..N` concurrently across a bounded `fork` worker pool and delivers
+/// completed frames strictly in ascending frame-index order `0, 1, ..., N - 1`
+/// to a downstream consumer sink while bounding memory to `max_in_flight` frames.
+namespace blooddotdemo.encode
+
+/// Hard upper bound on worker count to fail closed on absurd configurations.
+pub const MAX_WORKER_COUNT: u64 = 256
+
+/// Hard upper bound on in-flight frames to fail closed on unbounded queue requests.
+pub const MAX_IN_FLIGHT_FRAMES: u64 = 4096
+
+/// Configuration for the parallel frame rasteriser.
+@derive(Copy, Eq, std.Json)
+pub struct RasterConfig {
+    pub total_frames: u64 = 0,
+    pub fps: u32 = 60,
+    pub worker_count: u64 = 1,
+    pub max_in_flight: u64 = 8,
+}
+
+impl std.Default for RasterConfig {
+    pub fn default() -> RasterConfig {
+        RasterConfig {
+            total_frames: 0,
+            fps: 60,
+            worker_count: 1,
+            max_in_flight: 8,
+        }
+    }
+}
+
+/// Deterministic progress event emitted as frames are delivered in order.
+@derive(Copy, Eq, std.Json)
+pub struct RasterProgress {
+    pub completed_frames: u64,
+    pub total_frames: u64,
+}
+
+/// Summary statistics returned upon completion of `rasterise_frames`.
+@derive(Copy, Eq, std.Json)
+pub struct RasterStats {
+    pub completed_frames: u64,
+    pub total_frames: u64,
+    pub peak_in_flight: u64,
+}
+
+/// Errors raised by fail-closed rasteriser validation, worker evaluation, or
+/// downstream sink delivery.
+@derive(Eq)
+pub enum RasterError {
+    InvalidFps,
+    InvalidWorkerCount,
+    InvalidMaxInFlight,
+    InvalidFrameRange,
+    WorkerFailed { frame_index: u64, message: str },
+    SinkFailed { frame_index: u64, message: str },
+    Cancelled,
+}
+
+priv enum WorkerResult<T> {
+    Ok { frame_index: u64, payload: T },
+    Err { frame_index: u64, message: str },
+}
+
+/// Compute the deterministic nanosecond timestamp `t_ns` for `frame_index` at `fps`.
+///
+/// Uses quotient-remainder decomposition so large frame indices never overflow
+/// intermediate multiplication.
+pub fn frame_timestamp_ns(frame_index: u64, fps: u32) -> u64 fails { RasterError } {
+    if fps == 0 {
+        fail .InvalidFps
+    }
+    let fps_u64 = fps.to_u64()
+    let secs = frame_index / fps_u64
+    let rem = frame_index % fps_u64
+    if secs > std.u64.MAX / 1_000_000_000 {
+        fail .InvalidFrameRange
+    }
+    let sec_ns = secs * 1_000_000_000
+    let rem_ns = (rem * 1_000_000_000) / fps_u64
+    if sec_ns > std.u64.MAX - rem_ns {
+        fail .InvalidFrameRange
+    }
+    sec_ns + rem_ns
+}
+
+/// Validate `RasterConfig` bounds fail-closed.
+///
+/// Rejects zero `fps`, zero or excessive `worker_count`, zero (unbounded) or
+/// excessive `max_in_flight`, and frame ranges whose timestamp overflows `u64`.
+pub fn validate_raster_config(config: RasterConfig) -> () fails { RasterError } {
+    if config.fps == 0 {
+        fail .InvalidFps
+    }
+    if config.worker_count == 0 || config.worker_count > MAX_WORKER_COUNT {
+        fail .InvalidWorkerCount
+    }
+    if config.max_in_flight == 0 || config.max_in_flight > MAX_IN_FLIGHT_FRAMES {
+        fail .InvalidMaxInFlight
+    }
+    if config.total_frames > 0 {
+        let _ = frame_timestamp_ns(config.total_frames - 1, config.fps)?
+    }
+}
+
+priv fn update_peak_atomic(peak: std.sync.Atomic<u64>, candidate: u64) {
+    loop {
+        let cur = peak.load(std.sync.Ordering.Acquire)
+        if candidate <= cur {
+            return
+        }
+        let (_, swapped) = peak.compare_exchange(
+            cur,
+            candidate,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if swapped {
+            return
+        }
+    }
+}
+
+/// Downstream consumer sink receiving completed frames strictly in ascending
+/// frame-index order alongside deterministic progress events.
+pub trait FrameSink<T> {
+    fn push_frame(mut sink: Self, frame_index: u64, move frame: T) -> std.Result<(), str>;
+    fn on_progress(mut sink: Self, progress: RasterProgress);
+}
+
+/// Rasterise `0..config.total_frames` in parallel across `config.worker_count`
+/// workers and deliver completed frames strictly in ascending order to
+/// `sink`, bounding memory to `config.max_in_flight` frames.
+///
+/// Cancels all workers on the first worker or sink error and emits deterministic
+/// `RasterProgress` events `(completed_frames, total_frames)` as each frame is
+/// delivered in order.
+pub fn rasterise_frames<T: std.Portable + std.Storable, S: FrameSink<T>>(
+    config: RasterConfig,
+    render_frame: |u64, u64| -> std.Result<T, str> from {},
+    mut sink: S,
+) -> RasterStats needs { std.tasks.Tasks } fails { RasterError } {
+    validate_raster_config(config)?
+    if config.total_frames == 0 {
+        return RasterStats {
+            completed_frames: 0,
+            total_frames: 0,
+            peak_in_flight: 0,
+        }
+    }
+
+    let total = config.total_frames
+    let cap = config.max_in_flight
+    let workers = if config.worker_count < total { config.worker_count } else { total }
+
+    let permit_ch: std.sync.Channel<()> = std.sync.Channel.new(cap)
+    for _ in 0..cap {
+        let _ = permit_ch.try_send(())
+    }
+
+    let result_ch: std.sync.Channel<WorkerResult<T>> = std.sync.Channel.new(cap)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let cancelled = std.sync.Atomic.new(false)
+    let in_flight = std.sync.Atomic.new(0u64)
+    let peak_in_flight = std.sync.Atomic.new(0u64)
+    let first_error: Option<RasterError> = .None
+    let next_expected: u64 = 0
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            let t = fork {
+                let worker_sink = result_ch.sink()
+                loop {
+                    if cancelled.load(std.sync.Ordering.Acquire) {
+                        break
+                    }
+                    let got_permit = match try permit_ch.recv() {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if !got_permit {
+                        break
+                    }
+                    if cancelled.load(std.sync.Ordering.Acquire) {
+                        let _ = permit_ch.try_send(())
+                        break
+                    }
+                    let idx = next_idx.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    if idx >= total {
+                        let _ = permit_ch.try_send(())
+                        break
+                    }
+                    let cur = in_flight.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                    update_peak_atomic(peak_in_flight, cur)
+                    let ts_res = try frame_timestamp_ns(idx, config.fps)
+                    let t_ns = match ts_res {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                            cancelled.store(true, std.sync.Ordering.Release)
+                            std.sync.Channel.close(permit_ch)
+                            let _ = worker_sink.send(WorkerResult.Err {
+                                frame_index: idx,
+                                message: "frame timestamp overflow",
+                            })
+                            break
+                        }
+                    }
+                    let res = render_frame(idx, t_ns)
+                    match res {
+                        .Ok(frame) => {
+                            let _ = worker_sink.send(WorkerResult.Ok {
+                                frame_index: idx,
+                                payload: move frame,
+                            })
+                        }
+                        .Err(msg) => {
+                            cancelled.store(true, std.sync.Ordering.Release)
+                            std.sync.Channel.close(permit_ch)
+                            let _ = worker_sink.send(WorkerResult.Err {
+                                frame_index: idx,
+                                message: msg,
+                            })
+                            break
+                        }
+                    }
+                }
+                std.sync.Sink.release(move worker_sink)
+            }
+            tasks.push_linear(move t)
+        }
+
+        let ring: Vec<Option<T>> = Vec.with_capacity(cap)
+        for _ in 0..cap {
+            ring.push(.None)
+        }
+
+        while next_expected < total {
+            let msg_res = try result_ch.recv()
+            match msg_res {
+                .Err(_) => {
+                    if first_error.is_none() {
+                        first_error = .Some(.Cancelled)
+                    }
+                    break
+                }
+                .Ok(msg) => {
+                    match msg {
+                        .Err { frame_index, message } => {
+                            cancelled.store(true, std.sync.Ordering.Release)
+                            std.sync.Channel.close(permit_ch)
+                            first_error = .Some(.WorkerFailed {
+                                frame_index: frame_index,
+                                message: message,
+                            })
+                            break
+                        }
+                        .Ok { frame_index, payload } => {
+                            let slot = frame_index % cap
+                            let _ = std.mem.replace(mut ring[slot], .Some(move payload))
+                            while next_expected < total {
+                                let expected_slot = next_expected % cap
+                                let maybe_frame = std.mem.take(mut ring[expected_slot])
+                                if maybe_frame.is_none() {
+                                    break
+                                }
+                                let frame_res = try maybe_frame.get()
+                                let frame = match frame_res {
+                                    .Ok(f) => f,
+                                    .Err(_) => { break }
+                                }
+                                let consume_res = sink.push_frame(next_expected, move frame)
+                                let _ = in_flight.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                let _ = permit_ch.try_send(())
+                                match consume_res {
+                                    .Ok(_) => {
+                                        next_expected += 1u64
+                                        sink.on_progress(RasterProgress {
+                                            completed_frames: next_expected,
+                                            total_frames: total,
+                                        })
+                                    }
+                                    .Err(msg) => {
+                                        cancelled.store(true, std.sync.Ordering.Release)
+                                        std.sync.Channel.close(permit_ch)
+                                        first_error = .Some(.SinkFailed {
+                                            frame_index: next_expected,
+                                            message: msg,
+                                        })
+                                        break
+                                    }
+                                }
+                            }
+                            if first_error.is_some() {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if first_error.is_some() {
+            cancelled.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(permit_ch)
+            std.sync.Channel.close(result_ch)
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    std.sync.Channel.release(move permit_ch)
+    std.sync.Channel.release(move result_ch)
+
+    match first_error {
+        .Some(err) => { fail err }
+        .None => {
+            RasterStats {
+                completed_frames: next_expected,
+                total_frames: total,
+                peak_in_flight: peak_in_flight.load(std.sync.Ordering.Acquire),
+            }
+        }
+    }
+}
