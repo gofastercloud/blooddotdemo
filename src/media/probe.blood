@@ -1,0 +1,363 @@
+/// Bounded, fail-closed audio duration probing for `.wav` and `.flac` clips.
+///
+/// Inspects RIFF/WAVE (`fmt ` + `data`) and FLAC (`STREAMINFO`) headers purely in
+/// native Blood without spawning external processes, returning nanosecond durations
+/// and rejecting truncated, malformed, or excessive-duration inputs.
+namespace blooddotdemo.media
+
+/// Maximum file size accepted for audio duration probing (256 MiB).
+pub const MAX_PROBE_FILE_BYTES: u64 = 268_435_456
+
+/// Maximum permitted probed clip duration in nanoseconds (10 minutes).
+pub const MAX_PROBE_DURATION_NS: u64 = 600_000_000_000
+
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+priv const MAX_WAV_CHUNKS: u64 = 256
+priv const MIN_SAMPLE_RATE_HZ: u64 = 8_000
+priv const MAX_SAMPLE_RATE_HZ: u64 = 384_000
+priv const MAX_CHANNELS: u16 = 8
+priv const FLAC_STREAMINFO_LEN: u64 = 34
+priv const FLAC_HEADER_BYTES: u64 = 42
+
+/// Classification of fail-closed audio probing errors.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProbeErrorKind {
+    EmptyPath,
+    IoFailure,
+    FileTooLarge,
+    TruncatedHeader,
+    InvalidRiffHeader,
+    InvalidFlacHeader,
+    UnsupportedFormat,
+    UnsupportedSampleRate,
+    UnsupportedChannels,
+    UnsupportedBitDepth,
+    InvalidChunkSize,
+    MissingFmtChunk,
+    MissingDataChunk,
+    MissingStreamInfo,
+    InvalidStreamInfo,
+    TruncatedData,
+    UnknownDuration,
+    DurationExceedsCap,
+    Overflow,
+}
+
+/// Structured error returned by audio duration probing.
+@derive(Eq)
+pub struct ProbeError {
+    pub kind: ProbeErrorKind,
+    pub message: str,
+}
+
+/// Verified audio stream metadata extracted from a `.wav` or `.flac` header.
+@derive(Copy, Eq, std.Json)
+pub struct AudioProbeInfo {
+    pub format: AudioFormat,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub total_frames: u64,
+    pub duration_ns: u64,
+}
+
+priv fn make_probe_error(kind: ProbeErrorKind, message: str) -> ProbeError {
+    ProbeError { kind: kind, message: message.clone() }
+}
+
+priv fn tag_eq(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at + 4 > bytes.len() {
+        return false
+    }
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() + (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        + (bytes[at + 1].to_u32() << 8)
+        + (bytes[at + 2].to_u32() << 16)
+        + (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn read_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) + bytes[at + 1].to_u16()
+}
+
+priv fn read_u24_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 16) + (bytes[at + 1].to_u64() << 8) + bytes[at + 2].to_u64()
+}
+
+priv fn frames_to_duration_ns(total_frames: u64, sample_rate_hz: u64) -> u64 fails { ProbeError } {
+    if sample_rate_hz == 0 {
+        fail make_probe_error(.UnsupportedSampleRate, "sample rate must be non-zero")
+    }
+    let w = std.u64.mul_wide(total_frames, NS_PER_SECOND)
+    if w.hi >= sample_rate_hz {
+        fail make_probe_error(.Overflow, "duration calculation overflowed u64")
+    }
+    let (ns, rem) = std.u64.div_rem_wide(w, sample_rate_hz) catch {
+        std.DivByZero => fail make_probe_error(.UnsupportedSampleRate, "sample rate must be non-zero"),
+        std.Overflow => fail make_probe_error(.Overflow, "duration calculation overflowed u64"),
+    }
+    let rounded = if rem >= (sample_rate_hz - rem) {
+        std.u64.checked_add(ns, 1) catch {
+            std.Overflow => fail make_probe_error(.Overflow, "duration rounding overflowed u64"),
+        }
+    } else {
+        ns
+    }
+    if rounded > MAX_PROBE_DURATION_NS {
+        fail make_probe_error(.DurationExceedsCap, "audio clip duration exceeds 10-minute cap")
+    }
+    rounded
+}
+
+priv fn validate_wav_fmt(
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u64,
+    byte_rate: u64,
+    block_align: u64,
+    bits: u16,
+) fails { ProbeError } {
+    if audio_format != 1 && audio_format != 3 {
+        fail make_probe_error(.UnsupportedFormat, "WAV format must be PCM (1) or IEEE float (3)")
+    }
+    if channels == 0 || channels > MAX_CHANNELS {
+        fail make_probe_error(.UnsupportedChannels, "WAV channel count must be within 1..=8")
+    }
+    if sample_rate < MIN_SAMPLE_RATE_HZ || sample_rate > MAX_SAMPLE_RATE_HZ {
+        fail make_probe_error(.UnsupportedSampleRate, "WAV sample rate outside 8..=384 kHz")
+    }
+    let valid_bits = if audio_format == 1 {
+        bits == 8 || bits == 16 || bits == 24 || bits == 32
+    } else {
+        bits == 32 || bits == 64
+    }
+    if !valid_bits {
+        fail make_probe_error(.UnsupportedBitDepth, "unsupported WAV bit depth for format")
+    }
+    let expected_block_align = channels.to_u64() * (bits / 8).to_u64()
+    let expected_byte_rate = sample_rate * expected_block_align
+    if block_align != expected_block_align || byte_rate != expected_byte_rate {
+        fail make_probe_error(.InvalidChunkSize, "WAV block_align or byte_rate mismatch")
+    }
+}
+
+/// Probes a RIFF/WAVE byte slice and returns verified stream metadata and duration.
+pub fn probe_wav_bytes(bytes: [u8]) -> AudioProbeInfo fails { ProbeError } {
+    if bytes.len() < 12 {
+        fail make_probe_error(.TruncatedHeader, "WAV header shorter than 12 bytes")
+    }
+    // "RIFF" (82, 73, 70, 70) and "WAVE" (87, 65, 86, 69).
+    if !tag_eq(bytes, 0, 82, 73, 70, 70) || !tag_eq(bytes, 8, 87, 65, 86, 69) {
+        fail make_probe_error(.InvalidRiffHeader, "missing RIFF/WAVE header magic")
+    }
+
+    let riff_size = read_u32_le(bytes, 4).to_u64()
+    if riff_size < 4 {
+        fail make_probe_error(.InvalidChunkSize, "RIFF chunk size smaller than WAVE tag")
+    }
+    if riff_size > bytes.len() - 8 {
+        fail make_probe_error(.TruncatedData, "RIFF payload truncated")
+    }
+    let riff_end = 8 + riff_size
+
+    let has_fmt = false
+    let fmt_channels: u16 = 0
+    let fmt_sample_rate: u64 = 0
+    let fmt_bits: u16 = 0
+    let has_data = false
+    let data_size: u64 = 0
+
+    let offset: u64 = 12
+    let chunk_count: u64 = 0
+    while offset < riff_end {
+        if chunk_count >= MAX_WAV_CHUNKS {
+            fail make_probe_error(.InvalidChunkSize, "WAV chunk count exceeded safety cap")
+        }
+        chunk_count += 1
+
+        if riff_end - offset < 8 {
+            fail make_probe_error(.TruncatedHeader, "WAV chunk header truncated")
+        }
+        let chunk_size = read_u32_le(bytes, offset + 4).to_u64()
+        let payload_start = offset + 8
+        if chunk_size > riff_end - payload_start {
+            fail make_probe_error(.InvalidChunkSize, "WAV chunk size exceeds RIFF bounds")
+        }
+        let payload_end = payload_start + chunk_size
+
+        // "fmt " (102, 109, 116, 32).
+        if tag_eq(bytes, offset, 102, 109, 116, 32) {
+            if chunk_size < 16 {
+                fail make_probe_error(.TruncatedHeader, "WAV fmt chunk shorter than 16 bytes")
+            }
+            let audio_format = read_u16_le(bytes, payload_start)
+            let channels = read_u16_le(bytes, payload_start + 2)
+            let sample_rate = read_u32_le(bytes, payload_start + 4).to_u64()
+            let byte_rate = read_u32_le(bytes, payload_start + 8).to_u64()
+            let block_align = read_u16_le(bytes, payload_start + 12).to_u64()
+            let bits = read_u16_le(bytes, payload_start + 14)
+            validate_wav_fmt(audio_format, channels, sample_rate, byte_rate, block_align, bits)?
+            has_fmt = true
+            fmt_channels = channels
+            fmt_sample_rate = sample_rate
+            fmt_bits = bits
+        } else if tag_eq(bytes, offset, 100, 97, 116, 97) {
+            // "data" (100, 97, 116, 97).
+            if !has_fmt {
+                fail make_probe_error(.MissingFmtChunk, "WAV data chunk appeared before fmt chunk")
+            }
+            if !has_data {
+                has_data = true
+                data_size = chunk_size
+            }
+        }
+
+        let next_offset = payload_end
+        if chunk_size % 2 == 1 && next_offset < riff_end {
+            next_offset += 1
+        }
+        offset = next_offset
+    }
+
+    if !has_fmt {
+        fail make_probe_error(.MissingFmtChunk, "WAV stream missing fmt chunk")
+    }
+    if !has_data {
+        fail make_probe_error(.MissingDataChunk, "WAV stream missing data chunk")
+    }
+
+    let frame_bytes = fmt_channels.to_u64() * (fmt_bits / 8).to_u64()
+    if frame_bytes == 0 || data_size % frame_bytes != 0 {
+        fail make_probe_error(.TruncatedData, "WAV data chunk not aligned to frame boundary")
+    }
+    let total_frames = data_size / frame_bytes
+    let duration_ns = frames_to_duration_ns(total_frames, fmt_sample_rate)?
+
+    AudioProbeInfo {
+        format: .Wav,
+        sample_rate_hz: fmt_sample_rate.to_u32(),
+        channels: fmt_channels,
+        bits_per_sample: fmt_bits,
+        total_frames: total_frames,
+        duration_ns: duration_ns,
+    }
+}
+
+/// Probes a FLAC byte slice via its mandatory `STREAMINFO` metadata block.
+pub fn probe_flac_bytes(bytes: [u8]) -> AudioProbeInfo fails { ProbeError } {
+    if bytes.len() < FLAC_HEADER_BYTES {
+        fail make_probe_error(.TruncatedHeader, "FLAC header shorter than 42 bytes")
+    }
+    // "fLaC" (102, 76, 97, 67).
+    if !tag_eq(bytes, 0, 102, 76, 97, 67) {
+        fail make_probe_error(.InvalidFlacHeader, "missing fLaC stream marker")
+    }
+
+    let block_header = bytes[4]
+    let block_type = block_header & 127u8
+    if block_type != 0u8 {
+        fail make_probe_error(.MissingStreamInfo, "first FLAC metadata block must be STREAMINFO")
+    }
+    let block_len = read_u24_be(bytes, 5)
+    if block_len != FLAC_STREAMINFO_LEN {
+        fail make_probe_error(.InvalidStreamInfo, "FLAC STREAMINFO block length must be 34 bytes")
+    }
+
+    let min_block = read_u16_be(bytes, 8)
+    let max_block = read_u16_be(bytes, 10)
+    if min_block < 16 || max_block < min_block {
+        fail make_probe_error(.InvalidStreamInfo, "invalid FLAC block size bounds in STREAMINFO")
+    }
+
+    let b18 = bytes[18].to_u64()
+    let b19 = bytes[19].to_u64()
+    let b20 = bytes[20].to_u64()
+    let b21 = bytes[21].to_u64()
+    let b22 = bytes[22].to_u64()
+    let b23 = bytes[23].to_u64()
+    let b24 = bytes[24].to_u64()
+    let b25 = bytes[25].to_u64()
+
+    let sample_rate = (b18 << 12) + (b19 << 4) + (b20 >> 4)
+    if sample_rate < MIN_SAMPLE_RATE_HZ || sample_rate > MAX_SAMPLE_RATE_HZ {
+        fail make_probe_error(.UnsupportedSampleRate, "FLAC sample rate outside 8..=384 kHz")
+    }
+
+    let channels = (((b20 >> 1) & 7) + 1).to_u16()
+    if channels == 0 || channels > MAX_CHANNELS {
+        fail make_probe_error(.UnsupportedChannels, "FLAC channel count must be within 1..=8")
+    }
+
+    let bits = ((((b20 & 1) << 4) + (b21 >> 4)) + 1).to_u16()
+    if bits < 4 || bits > 32 {
+        fail make_probe_error(.UnsupportedBitDepth, "FLAC bits per sample must be within 4..=32")
+    }
+
+    let total_samples = ((b21 & 15) << 32)
+        + (b22 << 24)
+        + (b23 << 16)
+        + (b24 << 8)
+        + b25
+    if total_samples == 0 {
+        fail make_probe_error(.UnknownDuration, "FLAC STREAMINFO has unknown (zero) total samples")
+    }
+
+    let duration_ns = frames_to_duration_ns(total_samples, sample_rate)?
+
+    AudioProbeInfo {
+        format: .Flac,
+        sample_rate_hz: sample_rate.to_u32(),
+        channels: channels,
+        bits_per_sample: bits,
+        total_frames: total_samples,
+        duration_ns: duration_ns,
+    }
+}
+
+/// Probes raw `.wav` or `.flac` bytes according to `format`.
+pub fn probe_audio_bytes(bytes: [u8], format: AudioFormat) -> AudioProbeInfo fails { ProbeError } {
+    match format {
+        .Wav => probe_wav_bytes(bytes)?,
+        .Flac => probe_flac_bytes(bytes)?,
+    }
+}
+
+/// Probes raw `.wav` or `.flac` bytes and returns the duration in nanoseconds.
+pub fn probe_duration_ns(bytes: [u8], format: AudioFormat) -> u64 fails { ProbeError } {
+    let info = probe_audio_bytes(bytes, format)?
+    info.duration_ns
+}
+
+/// Probes a local/cached `.wav` or `.flac` file via bounded `std.sys.Fs` reads.
+pub fn probe_audio_file(path: str, format: AudioFormat) -> AudioProbeInfo needs { std.sys.Fs } fails { ProbeError } {
+    if path.trim().is_empty() {
+        fail make_probe_error(.EmptyPath, "audio file path must not be empty")
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail make_probe_error(.IoFailure, "failed to stat audio file: ${e}"),
+    }
+    if st.kind != .File {
+        fail make_probe_error(.IoFailure, "audio path is not a regular file")
+    }
+    if st.len > MAX_PROBE_FILE_BYTES {
+        fail make_probe_error(.FileTooLarge, "audio file exceeds 256 MiB probe cap")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail make_probe_error(.IoFailure, "failed to read audio file: ${e}"),
+    }
+    probe_audio_bytes(bytes.view_of(), format)?
+}
+
+/// Probes a local/cached `.wav` or `.flac` file and returns its duration in nanoseconds.
+pub fn probe_file_duration_ns(path: str, format: AudioFormat) -> u64 needs { std.sys.Fs } fails { ProbeError } {
+    let info = probe_audio_file(path, format)?
+    info.duration_ns
+}
