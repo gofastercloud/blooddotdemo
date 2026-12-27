@@ -1,0 +1,318 @@
+/// Linear-light antialiased SDF and subpixel text rasteriser.
+///
+/// Composites laid-out glyphs into a linear-light RGBA `LinearCanvas` with
+/// deterministic Porter-Duff alpha blending and optional clip-rect enforcement.
+namespace blooddotdemo.typography.core
+
+/// Linear-light RGBA colour in `[0.0, 1.0]` (unpremultiplied straight alpha).
+@derive(Copy)
+pub struct LinearColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+/// Constructs a `LinearColor` from linear-light RGBA components.
+pub fn LinearColor.rgba(r: f32, g: f32, b: f32, a: f32) -> LinearColor {
+    LinearColor { r: r, g: g, b: b, a: a }
+}
+
+/// Constructs a `LinearColor` from 8-bit sRGB channels using IEC 61966-2-1.
+pub fn LinearColor.from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> LinearColor {
+    LinearColor {
+        r: srgb_to_linear(r.to_f32() / 255.0),
+        g: srgb_to_linear(g.to_f32() / 255.0),
+        b: srgb_to_linear(b.to_f32() / 255.0),
+        a: a.to_f32() / 255.0,
+    }
+}
+
+/// Opaque linear white `(1, 1, 1, 1)`.
+pub fn LinearColor.white() -> LinearColor {
+    LinearColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+}
+
+/// Opaque linear black `(0, 0, 0, 1)`.
+pub fn LinearColor.black() -> LinearColor {
+    LinearColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+/// Fully transparent linear black `(0, 0, 0, 0)`.
+pub fn LinearColor.transparent() -> LinearColor {
+    LinearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+priv fn srgb_to_linear(c: f32) -> f32 {
+    let clamped = std.f32.clamp(c, 0.0, 1.0)
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        std.f32.pow((clamped + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Linear-light 32-bit-per-channel RGBA canvas compatible with `src/render/`.
+pub struct LinearCanvas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<LinearColor>,
+}
+
+/// Allocates a `LinearCanvas` filled with `clear`.
+pub fn LinearCanvas.new(width: u32, height: u32, clear: LinearColor) -> LinearCanvas {
+    let count = width.to_u64() * height.to_u64()
+    let pixels = Vec.filled(count, clear)
+    LinearCanvas { width: width, height: height, pixels: pixels }
+}
+
+/// Reads the pixel at `(x, y)` or returns `.None` if out of bounds.
+pub fn LinearCanvas.get_pixel(c: LinearCanvas, x: u32, y: u32) -> Option<LinearColor> {
+    if x >= c.width || y >= c.height {
+        return .None
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    .Some(c.pixels[idx])
+}
+
+/// Overwrites the pixel at `(x, y)` if in bounds.
+pub fn LinearCanvas.set_pixel(mut c: LinearCanvas, x: u32, y: u32, color: LinearColor) {
+    if x >= c.width || y >= c.height {
+        return
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    c.pixels[idx] = color
+}
+
+/// Composites `src` over the destination pixel at `(x, y)` in linear-light space.
+pub fn LinearCanvas.blend_pixel(mut c: LinearCanvas, x: u32, y: u32, src: LinearColor) {
+    if x >= c.width || y >= c.height || src.a <= 0.0 {
+        return
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    let dst = c.pixels[idx]
+    let sa = std.f32.clamp(src.a, 0.0, 1.0)
+    let da = std.f32.clamp(dst.a, 0.0, 1.0)
+    let inv_sa = 1.0 - sa
+    let out_a = sa + (da * inv_sa)
+    if out_a <= 0.0 {
+        return
+    }
+    let out_r = ((src.r * sa) + (dst.r * da * inv_sa)) / out_a
+    let out_g = ((src.g * sa) + (dst.g * da * inv_sa)) / out_a
+    let out_b = ((src.b * sa) + (dst.b * da * inv_sa)) / out_a
+    c.pixels[idx] = LinearColor.rgba(out_r, out_g, out_b, out_a)
+}
+
+/// Composites per-channel subpixel coverage `(cov_r, cov_g, cov_b)` in linear-light space.
+pub fn LinearCanvas.blend_subpixel(
+    mut c: LinearCanvas,
+    x: u32,
+    y: u32,
+    color: LinearColor,
+    cov_r: f32,
+    cov_g: f32,
+    cov_b: f32,
+) {
+    if x >= c.width || y >= c.height || color.a <= 0.0 {
+        return
+    }
+    let ar = std.f32.clamp(color.a * cov_r, 0.0, 1.0)
+    let ag = std.f32.clamp(color.a * cov_g, 0.0, 1.0)
+    let ab = std.f32.clamp(color.a * cov_b, 0.0, 1.0)
+    if ar <= 0.0 && ag <= 0.0 && ab <= 0.0 {
+        return
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    let dst = c.pixels[idx]
+    let da = std.f32.clamp(dst.a, 0.0, 1.0)
+    let mean_a = (ar + ag + ab) / 3.0
+    let out_a = std.f32.clamp(mean_a + (da * (1.0 - mean_a)), 0.0, 1.0)
+    if out_a <= 0.0 {
+        return
+    }
+    let out_ar = ar + (da * (1.0 - ar))
+    let out_ag = ag + (da * (1.0 - ag))
+    let out_ab = ab + (da * (1.0 - ab))
+    let out_r = if out_ar > 0.0 {
+        std.f32.clamp(((color.r * ar) + (dst.r * da * (1.0 - ar))) / out_ar, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let out_g = if out_ag > 0.0 {
+        std.f32.clamp(((color.g * ag) + (dst.g * da * (1.0 - ag))) / out_ag, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let out_b = if out_ab > 0.0 {
+        std.f32.clamp(((color.b * ab) + (dst.b * da * (1.0 - ab))) / out_ab, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    c.pixels[idx] = LinearColor.rgba(out_r, out_g, out_b, out_a)
+}
+
+/// Options controlling SDF/subpixel text rasterisation.
+@derive(Copy)
+pub struct RasterOptions {
+    pub color: LinearColor,
+    pub clip_rect: Option<BoundsRect>,
+    pub subpixel: bool,
+    pub softness: f32,
+}
+
+/// Constructs default antialiased grayscale SDF `RasterOptions`.
+pub fn RasterOptions.default(color: LinearColor) -> RasterOptions {
+    RasterOptions {
+        color: color,
+        clip_rect: .None,
+        subpixel: false,
+        softness: 0.75,
+    }
+}
+
+/// Telemetry returned by `rasterise_layout`.
+@derive(Copy)
+pub struct RasterStats {
+    pub glyphs_drawn: u64,
+    pub glyphs_clipped: u64,
+    pub pixels_touched: u64,
+}
+
+/// Rasterises all glyphs in `layout` into `canvas` in linear-light space.
+pub fn rasterise_layout(
+    mut canvas: LinearCanvas,
+    font: Font,
+    layout: TextLayout,
+    options: RasterOptions,
+) -> RasterStats {
+    let glyphs_drawn: u64 = 0
+    let glyphs_clipped: u64 = 0
+    let pixels_touched: u64 = 0
+
+    let canvas_rect = BoundsRect.new(0.0, 0.0, canvas.width.to_f32(), canvas.height.to_f32())
+    let active_clip = match options.clip_rect {
+        .Some(cr) => intersect_rects(canvas_rect, cr),
+        .None => canvas_rect,
+    }
+    if active_clip.is_empty() {
+        return RasterStats { glyphs_drawn: 0, glyphs_clipped: layout.glyphs.len(), pixels_touched: 0 }
+    }
+
+    let softness = std.f32.clamp(options.softness, 0.1, 1.5)
+    let gi: u64 = 0
+    while gi < layout.glyphs.len() {
+        let pg = layout.glyphs[gi]
+        if pg.bounds.is_empty() {
+            gi += 1
+            continue
+        }
+        let clipped_box = intersect_rects(pg.bounds, active_clip)
+        if clipped_box.is_empty() {
+            glyphs_clipped += 1
+            gi += 1
+            continue
+        }
+        if !active_clip.contains_rect(pg.bounds) {
+            glyphs_clipped += 1
+        }
+
+        let g = font.glyph(pg.codepoint)
+        let touched = rasterise_glyph(mut canvas, g, pg, clipped_box, options, softness)
+        if touched > 0 {
+            glyphs_drawn += 1
+            pixels_touched += touched
+        }
+        gi += 1
+    }
+
+    RasterStats {
+        glyphs_drawn: glyphs_drawn,
+        glyphs_clipped: glyphs_clipped,
+        pixels_touched: pixels_touched,
+    }
+}
+
+priv fn rasterise_glyph(
+    mut canvas: LinearCanvas,
+    g: Glyph,
+    pg: PositionedGlyph,
+    box_rect: BoundsRect,
+    options: RasterOptions,
+    softness: f32,
+) -> u64 {
+    let x_start = std.f32.ceil(box_rect.x - 0.5).to_i64()
+    let x_end = std.f32.floor(box_rect.right() - 0.5).to_i64()
+    let y_start = std.f32.ceil(box_rect.y - 0.5).to_i64()
+    let y_end = std.f32.floor(box_rect.bottom() - 0.5).to_i64()
+
+    let min_x = if x_start < 0 { 0 } else { x_start }
+    let max_x = if x_end >= canvas.width.to_i64() { canvas.width.to_i64() - 1 } else { x_end }
+    let min_y = if y_start < 0 { 0 } else { y_start }
+    let max_y = if y_end >= canvas.height.to_i64() { canvas.height.to_i64() - 1 } else { y_end }
+
+    if min_x > max_x || min_y > max_y || pg.scale <= 0.0 {
+        return 0
+    }
+
+    let inv_scale = 1.0 / pg.scale
+    let glyph_origin_x = pg.pen_x + (g.bearing_x * pg.scale)
+    let glyph_origin_y = pg.baseline_y - (g.bearing_y * pg.scale)
+    let atlas_softness = softness * inv_scale
+    let touched: u64 = 0
+
+    let py = min_y
+    while py <= max_y {
+        let gy = ((py.to_f32() + 0.5) - glyph_origin_y) * inv_scale
+        let px = min_x
+        while px <= max_x {
+            let cx = px.to_f32() + 0.5
+            if options.subpixel {
+                let sub = 0.33333334 * inv_scale
+                let gx_c = (cx - glyph_origin_x) * inv_scale
+                let cov_r = sdf_coverage(g.sample_sdf(gx_c - sub, gy), atlas_softness)
+                let cov_g = sdf_coverage(g.sample_sdf(gx_c, gy), atlas_softness)
+                let cov_b = sdf_coverage(g.sample_sdf(gx_c + sub, gy), atlas_softness)
+                if cov_r > 0.0 || cov_g > 0.0 || cov_b > 0.0 {
+                    canvas.blend_subpixel(px.to_u32(), py.to_u32(), options.color, cov_r, cov_g, cov_b)
+                    touched += 1
+                }
+            } else {
+                let gx = (cx - glyph_origin_x) * inv_scale
+                let cov = sdf_coverage(g.sample_sdf(gx, gy), atlas_softness)
+                if cov > 0.0 {
+                    let src = LinearColor.rgba(
+                        options.color.r,
+                        options.color.g,
+                        options.color.b,
+                        options.color.a * cov,
+                    )
+                    canvas.blend_pixel(px.to_u32(), py.to_u32(), src)
+                    touched += 1
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+    touched
+}
+
+priv fn sdf_coverage(sdf: f32, edge: f32) -> f32 {
+    std.f32.smoothstep(edge, -edge, sdf)
+}
+
+priv fn intersect_rects(a: BoundsRect, b: BoundsRect) -> BoundsRect {
+    if a.is_empty() || b.is_empty() {
+        return BoundsRect.empty()
+    }
+    let x0 = std.f32.max(a.x, b.x)
+    let y0 = std.f32.max(a.y, b.y)
+    let x1 = std.f32.min(a.right(), b.right())
+    let y1 = std.f32.min(a.bottom(), b.bottom())
+    if x1 <= x0 || y1 <= y0 {
+        BoundsRect.empty()
+    } else {
+        BoundsRect.new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
