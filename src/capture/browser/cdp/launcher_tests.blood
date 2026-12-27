@@ -1,0 +1,285 @@
+/// Offline unit tests for headless Chromium discovery, loopback-confined launch
+/// arguments, DevTools stderr parsing, and `defer` subprocess cleanup semantics.
+namespace blooddotdemo
+
+priv fn touch_memfs_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, [])?
+}
+
+test "discover_browser_binary prioritises BLOOD_DEMO_BROWSER and fails closed when missing" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let chrome_path = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        let override_path = "/custom/bin/chromium-headless"
+        touch_memfs_file(chrome_path)?
+        touch_memfs_file(override_path)?
+
+        // Without env override, discovers standard Chrome path.
+        let standard = discover_browser_binary()?
+        assert standard.kind == .Chrome
+        assert standard.path == chrome_path
+
+        // With valid BLOOD_DEMO_BROWSER, override wins over standard paths.
+        std.sys.Env.Test.set("BLOOD_DEMO_BROWSER", override_path)
+        let overridden = discover_browser_binary()?
+        assert overridden.kind == .Chromium
+        assert overridden.path == override_path
+
+        // With missing BLOOD_DEMO_BROWSER, must fail closed even though Chrome exists.
+        std.sys.Env.Test.set("BLOOD_DEMO_BROWSER", "/does/not/exist/chromium")
+        let missing_res = try { discover_browser_binary()? }
+        assert missing_res == .Err(.BrowserOverrideNotFound { path: "/does/not/exist/chromium" })
+
+        // Empty/whitespace BLOOD_DEMO_BROWSER also fails closed.
+        std.sys.Env.Test.set("BLOOD_DEMO_BROWSER", "   ")
+        let empty_res = try { discover_browser_binary()? }
+        assert empty_res == .Err(.BrowserOverrideNotFound { path: "   " })
+    }
+}
+
+test "discover_browser_binary probes Linux and Edge paths and fails with BrowserNotFound when empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let none_res = try { discover_browser_binary()? }
+        assert none_res == .Err(.BrowserNotFound)
+
+        touch_memfs_file("/usr/bin/microsoft-edge")?
+        let edge = discover_browser_binary()?
+        assert edge.kind == .Edge
+        assert edge.path == "/usr/bin/microsoft-edge"
+
+        // Chromium standard path takes precedence over Edge in probe order.
+        touch_memfs_file("/usr/bin/chromium")?
+        let chromium = discover_browser_binary()?
+        assert chromium.kind == .Chromium
+        assert chromium.path == "/usr/bin/chromium"
+    }
+}
+
+test "build_launch_args enforces headless loopback invariants and rejects non-loopback" {
+    let args = build_launch_args(LaunchConfig { user_data_dir: "/tmp/cdp-profile-1" })?
+    assert args.contains("--headless=new")
+    assert args.contains("--remote-debugging-address=127.0.0.1")
+    assert args.contains("--remote-debugging-port=0")
+    assert args.contains("--user-data-dir=/tmp/cdp-profile-1")
+    assert args.contains("--no-first-run")
+
+    let custom_port = build_launch_args(LaunchConfig {
+        debugging_port: 9222,
+        user_data_dir: "/tmp/cdp-profile-2",
+        extra_args: ["--window-size=1280,720"],
+    })?
+    assert custom_port.contains("--remote-debugging-port=9222")
+    assert custom_port.contains("--window-size=1280,720")
+
+    for bad_addr in ["0.0.0.0", "::", "192.168.1.50", "localhost"] {
+        let res = try {
+            build_launch_args(LaunchConfig {
+                bind_address: bad_addr.clone(),
+                user_data_dir: "/tmp/cdp-profile-bad",
+            })?
+        }
+        assert res == .Err(.NonLoopbackBindAddress { address: bad_addr.clone() })
+    }
+
+    let no_dir = try { build_launch_args(LaunchConfig { user_data_dir: "  " })? }
+    assert no_dir == .Err(.MissingUserDataDir)
+
+    let smuggled = try {
+        build_launch_args(LaunchConfig {
+            user_data_dir: "/tmp/cdp-profile-3",
+            extra_args: ["--remote-debugging-address=0.0.0.0"],
+        })?
+    }
+    assert smuggled == .Err(.ReservedLaunchFlag { flag: "--remote-debugging-address=0.0.0.0" })
+}
+
+test "parse_devtools_listening_line allows loopback ws and rejects non-loopback or non-ws" {
+    let v4 = parse_devtools_listening_line(
+        "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc-123\r\n",
+    )?
+    assert v4 == .Some(CdpEndpoint {
+        scheme: .Ws,
+        host: .Ipv4Loopback,
+        port: 9222,
+        path: "/devtools/browser/abc-123",
+    })
+
+    let v6 = parse_devtools_listening_line(
+        "[0101/120000:INFO:headless_shell.cc] DevTools listening on ws://[::1]:54321/devtools/browser/xyz",
+    )?
+    assert v6 == .Some(CdpEndpoint {
+        scheme: .Ws,
+        host: .Ipv6Loopback,
+        port: 54321,
+        path: "/devtools/browser/xyz",
+    })
+
+    let noise = parse_devtools_listening_line("[0101/120000:WARNING:gpu_init.cc] GPU process disabled")?
+    assert noise == .None
+
+    for bad_line in [
+        "DevTools listening on ws://0.0.0.0:9222/devtools/browser/abc",
+        "DevTools listening on ws://evil.example:9222/devtools/browser/abc",
+        "DevTools listening on ws://localhost:9222/devtools/browser/abc",
+    ] {
+        let res = try { parse_devtools_listening_line(bad_line)? }
+        assert res == .Err(.InvalidDevToolsEndpoint(.NonLoopbackHost))
+    }
+
+    let http_res = try {
+        parse_devtools_listening_line("DevTools listening on http://127.0.0.1:9222/json/version")?
+    }
+    assert http_res == .Err(.InvalidDevToolsEndpoint(.InvalidScheme))
+}
+
+priv struct MockProcessState {
+    spawn_calls: u64,
+    terminate_calls: u64,
+    chunk_idx: u64,
+    chunks: Vec<Vec<u8>>,
+    last_program: str,
+    last_args: Vec<str>,
+}
+
+@derive(Copy)
+priv enum BodyError {
+    IntentionalAbort,
+}
+
+priv service MockProcControl {
+    fn reset(chunks: Vec<Vec<u8>>);
+    fn stats() -> (u64, u64);
+}
+
+priv layer MockProcLayer: MockBrowserProcess, MockProcControl {
+    let state: std.sync.Shared<std.sync.Mutex<MockProcessState>> =
+        std.sync.Shared.new_mutex<MockProcessState>(MockProcessState {
+            spawn_calls: 0,
+            terminate_calls: 0,
+            chunk_idx: 0,
+            chunks: [],
+            last_program: "",
+            last_args: [],
+        })
+    fn spawn(program: str, args: Vec<str>) -> u64 fails { LaunchError } {
+        state.with_mutex { s =>
+            s.spawn_calls += 1
+            s.last_program = program.clone()
+            s.last_args = args.clone()
+            1
+        }
+    }
+    fn read_stderr_chunk(handle: u64, timeout_ns: u64) -> Vec<u8> fails { LaunchError } {
+        let _ = handle
+        let _ = timeout_ns
+        state.with_mutex { s =>
+            if s.chunk_idx >= s.chunks.len() {
+                return []
+            }
+            let c = s.chunks[s.chunk_idx].clone()
+            s.chunk_idx += 1
+            c
+        }
+    }
+    fn pid(handle: u64) -> u32 {
+        let _ = handle
+        4242
+    }
+    fn terminate(handle: u64) {
+        let _ = handle
+        state.with_mutex { s => s.terminate_calls += 1 }
+    }
+    fn reset(chunks: Vec<Vec<u8>>) {
+        state.with_mutex { s =>
+            s.spawn_calls = 0
+            s.terminate_calls = 0
+            s.chunk_idx = 0
+            s.chunks = chunks.clone()
+            s.last_program = ""
+            s.last_args = []
+        }
+    }
+    fn stats() -> (u64, u64) {
+        state.with_mutex { s => (s.spawn_calls, s.terminate_calls) }
+    }
+}
+
+priv fn run_mock_lifecycle_test(
+    chunks: Vec<Vec<u8>>,
+    fail_body: bool,
+) -> (Result<str, str>, u64, u64) needs { std.sys.Fs, std.sys.Env } {
+    let cfg = LaunchConfig { user_data_dir: "/tmp/mock-profile" }
+    provide { MockProcLayer } {
+        MockProcControl.reset(chunks)
+        let outcome: Result<str, str> = try {
+            .Ok(with_mock_browser_session<str, BodyError>(cfg, { sess =>
+                assert sess.pid == 4242
+                assert sess.endpoint.port == 41234
+                if fail_body {
+                    fail BodyError.IntentionalAbort
+                }
+                sess.endpoint.to_url()
+            })?)
+        } catch {
+            BodyError.IntentionalAbort => .Err("BodyError.IntentionalAbort"),
+            e => .Err("${e}"),
+        }
+        let (spawns, terms) = MockProcControl.stats()
+        (outcome, spawns, terms)
+    }
+}
+
+test "with_mock_browser_session cleans up via defer on normal, body-error, and startup-error paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        touch_memfs_file("/usr/bin/chromium")?
+
+        let normal_chunks: Vec<Vec<u8>> = [
+            std.bytes.of_str("Starting headless\nDevTools listening on "),
+            std.bytes.of_str("ws://127.0.0.1:41234/devtools/browser/test\n"),
+        ]
+        let (ok_res, ok_spawns, ok_terms) = run_mock_lifecycle_test(normal_chunks, false)
+        assert ok_res == .Ok("ws://127.0.0.1:41234/devtools/browser/test")
+        assert ok_spawns == 1
+        assert ok_terms == 1
+
+        let err_chunks: Vec<Vec<u8>> = [
+            std.bytes.of_str("DevTools listening on ws://127.0.0.1:41234/devtools/browser/test\n"),
+        ]
+        let (body_err, err_spawns, err_terms) = run_mock_lifecycle_test(err_chunks, true)
+        assert body_err.is_err()
+        assert err_spawns == 1
+        assert err_terms == 1
+
+        let bad_url_chunks: Vec<Vec<u8>> = [
+            std.bytes.of_str("DevTools listening on ws://0.0.0.0:41234/devtools/browser/test\n"),
+        ]
+        let (bad_res, bad_spawns, bad_terms) = run_mock_lifecycle_test(bad_url_chunks, false)
+        assert bad_res.is_err()
+        assert bad_spawns == 1
+        assert bad_terms == 1
+
+        let eof_chunks: Vec<Vec<u8>> = [
+            std.bytes.of_str("Chromium exited early\n"),
+        ]
+        let (eof_res, eof_spawns, eof_terms) = run_mock_lifecycle_test(eof_chunks, false)
+        assert eof_res.is_err()
+        assert eof_spawns == 1
+        assert eof_terms == 1
+    }
+}
+
+test "with_browser_session fails cleanly under Process.Test without native spawn" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        touch_memfs_file("/usr/bin/chromium")?
+        let res = try {
+            with_browser_session<u32, BodyError>(
+                LaunchConfig { user_data_dir: "/tmp/test-profile" },
+                { sess => sess.pid },
+            )?
+        }
+        assert res.is_err()
+    }
+}

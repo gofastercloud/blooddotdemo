@@ -1,0 +1,337 @@
+/// Headless Chromium/Chrome/Edge auto-discovery, loopback-confined launch
+/// argument construction, DevTools stderr endpoint parsing, and `defer`-scoped
+/// child process lifecycle management.
+namespace blooddotdemo
+
+/// Default startup timeout waiting for Chromium's DevTools listening URL (10s).
+pub const DEFAULT_STARTUP_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Maximum stderr bytes buffered while waiting for the DevTools listening URL.
+pub const MAX_STARTUP_STDERR_BYTES: u64 = 131_072
+
+/// Environment variable overriding automatic browser binary discovery.
+pub const BROWSER_OVERRIDE_ENV: str = "BLOOD_DEMO_BROWSER"
+
+/// Supported Chromium-family headless browser binaries.
+@derive(Copy, Eq, Show)
+pub enum BrowserKind {
+    Chromium,
+    Chrome,
+    Edge,
+}
+
+/// Discovered browser executable path and inferred browser flavour.
+@derive(Eq, Show)
+pub struct DiscoveredBrowser {
+    pub kind: BrowserKind,
+    pub path: str,
+}
+
+/// Configuration for headless browser launch and DevTools discovery.
+@derive(Eq, Show)
+pub struct LaunchConfig {
+    pub binary_path: Option<str> = .None,
+    pub bind_address: str = "127.0.0.1",
+    pub debugging_port: u16 = 0,
+    pub user_data_dir: str,
+    pub extra_args: Vec<str> = [],
+    pub startup_timeout_ns: u64 = DEFAULT_STARTUP_TIMEOUT_NS,
+}
+
+/// Typed errors returned during browser discovery, argument construction,
+/// process launch, or DevTools endpoint extraction.
+@derive(Eq, Show)
+pub enum LaunchError {
+    BrowserOverrideNotFound { path: str },
+    BrowserNotFound,
+    NonLoopbackBindAddress { address: str },
+    MissingUserDataDir,
+    ReservedLaunchFlag { flag: str },
+    InvalidDevToolsEndpoint(EndpointError),
+    MissingDevToolsUrl,
+    StartupTimeout,
+    StderrLimitExceeded { limit: u64 },
+    SpawnFailed { message: str },
+    ProcessIo { message: str },
+}
+
+/// Mockable subprocess service for deterministic offline lifecycle testing.
+pub service MockBrowserProcess {
+    fn spawn(program: str, args: Vec<str>) -> u64 fails { LaunchError };
+    fn read_stderr_chunk(handle: u64, timeout_ns: u64) -> Vec<u8> fails { LaunchError };
+    fn pid(handle: u64) -> u32;
+    fn terminate(handle: u64);
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn infer_browser_kind(path: str) -> BrowserKind {
+    if path.contains("Edge") || path.contains("edge") {
+        return .Edge
+    }
+    if path.contains("Chrome") || path.contains("chrome") {
+        return .Chrome
+    }
+    .Chromium
+}
+
+/// Discovers a headless Chromium, Chrome, or Edge binary deterministically.
+///
+/// Checks `BLOOD_DEMO_BROWSER` first (failing closed if set to a missing or
+/// empty path), then probes standard macOS and Linux installation paths.
+pub fn discover_browser_binary() -> DiscoveredBrowser needs { std.sys.Env, std.sys.Fs } fails { LaunchError } {
+    if std.sys.Env.var(BROWSER_OVERRIDE_ENV) is .Some(override_path) {
+        let trimmed = override_path.trim()
+        if trimmed.is_empty() || !fs_exists(trimmed) {
+            fail .BrowserOverrideNotFound { path: override_path }
+        }
+        return DiscoveredBrowser {
+            kind: infer_browser_kind(trimmed),
+            path: trimmed,
+        }
+    }
+
+    let candidates: [(BrowserKind, str)] = [
+        (.Chrome, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        (.Chrome, "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+        (.Chromium, "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        (.Edge, "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        (.Chromium, "/usr/bin/chromium"),
+        (.Chromium, "/usr/bin/chromium-browser"),
+        (.Chrome, "/usr/bin/google-chrome"),
+        (.Chrome, "/usr/bin/google-chrome-stable"),
+        (.Edge, "/usr/bin/microsoft-edge"),
+        (.Edge, "/usr/bin/microsoft-edge-stable"),
+        (.Chromium, "/snap/bin/chromium"),
+        (.Chromium, "/usr/local/bin/chromium"),
+        (.Chrome, "/usr/local/bin/google-chrome"),
+    ]
+    for (kind, path) in candidates {
+        if fs_exists(path) {
+            return DiscoveredBrowser { kind: kind, path: path.clone() }
+        }
+    }
+    fail .BrowserNotFound
+}
+
+priv fn is_reserved_flag(arg: str) -> bool {
+    let prefixes = [
+        "--headless",
+        "--remote-debugging-address",
+        "--remote-debugging-port",
+        "--user-data-dir",
+        "--no-first-run",
+    ]
+    for p in prefixes {
+        if arg == p || arg.starts_with("${p}=") {
+            return true
+        }
+    }
+    false
+}
+
+/// Constructs deterministic headless Chromium launch arguments, locking
+/// `--remote-debugging-address` to `127.0.0.1` and rejecting any non-loopback
+/// bind address or missing `--user-data-dir`.
+pub fn build_launch_args(config: LaunchConfig) -> Vec<str> fails { LaunchError } {
+    if config.bind_address != "127.0.0.1" {
+        fail .NonLoopbackBindAddress { address: config.bind_address.clone() }
+    }
+    if config.user_data_dir.trim().is_empty() {
+        fail .MissingUserDataDir
+    }
+    for arg in config.extra_args {
+        if is_reserved_flag(arg) {
+            fail .ReservedLaunchFlag { flag: arg.clone() }
+        }
+    }
+
+    let args: Vec<str> = [
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=${config.debugging_port}",
+        "--user-data-dir=${config.user_data_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        "--mute-audio",
+    ]
+    for arg in config.extra_args {
+        args.push(arg.clone())
+    }
+    args
+}
+
+/// Extracts and loopback-validates a DevTools WebSocket endpoint from a single
+/// Chromium stderr line (`DevTools listening on ws://127.0.0.1:<port>/...`).
+///
+/// Returns `.None` for unrelated log lines, `.Some(ep)` for valid loopback `ws://`
+/// endpoints, and fails closed on non-loopback or malformed DevTools URLs.
+pub fn parse_devtools_listening_line(line: str) -> Option<CdpEndpoint> fails { LaunchError } {
+    let marker = "DevTools listening on "
+    let idx = line.find(marker) catch {
+        NotFound { .. } => return .None
+    }
+    let raw_url = line[idx + marker.len()..line.len()].trim()
+    let ep = parse_loopback_endpoint(raw_url) catch {
+        e => fail .InvalidDevToolsEndpoint(e)
+    }
+    if ep.scheme != .Ws {
+        fail .InvalidDevToolsEndpoint(.InvalidScheme)
+    }
+    .Some(ep)
+}
+
+priv fn drain_complete_lines(mut buf: std.bytes.Bytes) -> Option<CdpEndpoint> fails { LaunchError } {
+    let raw = buf.view_of()
+    let consumed: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 10 {
+            let line = std.text.from_utf8_slice(raw[consumed..i]) catch {
+                std.Malformed { .. } => fail .ProcessIo { message: "invalid UTF-8 in browser stderr" }
+            }
+            consumed = i + 1
+            if parse_devtools_listening_line(line)? is .Some(ep) {
+                return .Some(ep)
+            }
+        }
+    }
+    if consumed > 0 {
+        let rem = buf.view_of()[consumed..raw.len()]
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(rem)
+        buf = move next
+    }
+    .None
+}
+
+/// Active headless browser subprocess session with loopback-validated DevTools endpoint.
+@derive(Eq, Show)
+pub struct BrowserSession {
+    pub browser: DiscoveredBrowser,
+    pub endpoint: CdpEndpoint,
+    pub pid: u32,
+}
+
+priv fn resolve_browser(config: LaunchConfig) -> DiscoveredBrowser needs { std.sys.Env, std.sys.Fs } fails { LaunchError } {
+    match config.binary_path {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if trimmed.is_empty() || !fs_exists(trimmed) {
+                fail .BrowserOverrideNotFound { path: p.clone() }
+            }
+            DiscoveredBrowser { kind: infer_browser_kind(trimmed), path: trimmed }
+        }
+        .None => discover_browser_binary()?,
+    }
+}
+
+priv fn read_child_stderr_chunk(mut child: std.sys.IoChild, timeout_ns: u64) -> Vec<u8> fails { LaunchError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = child.read_stderr_within(mut buf, timeout_ns) catch {
+        e => {
+            if e.kind == .TimedOut {
+                fail .StartupTimeout
+            }
+            fail .ProcessIo { message: e.kind.message() }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn step_devtools_buffer(
+    mut buf: std.bytes.Bytes,
+    chunk: Vec<u8>,
+) -> Option<CdpEndpoint> fails { LaunchError } {
+    if chunk.is_empty() {
+        if !buf.is_empty() {
+            let tail = std.text.from_utf8_slice(buf.view_of()) catch {
+                std.Malformed { .. } => fail .ProcessIo { message: "invalid UTF-8 in browser stderr" }
+            }
+            if parse_devtools_listening_line(tail)? is .Some(ep) {
+                return .Some(ep)
+            }
+        }
+        fail .MissingDevToolsUrl
+    }
+    if buf.len() + chunk.len() > MAX_STARTUP_STDERR_BYTES {
+        fail .StderrLimitExceeded { limit: MAX_STARTUP_STDERR_BYTES }
+    }
+    buf.push_bytes(chunk.view_of())
+    drain_complete_lines(mut buf)?
+}
+
+/// Launches a headless browser via `std.sys.Process`, waits for its
+/// loopback-validated DevTools URL, and guarantees child process termination
+/// via `defer` on both normal and error return paths.
+pub fn with_browser_session<R, E>(
+    config: LaunchConfig,
+    body: (BrowserSession) -> R fails E,
+) -> R needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { LaunchError, E } {
+    let browser = resolve_browser(config)?
+    let args = build_launch_args(config)?
+    let cmd = std.sys.command(browser.path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail .SpawnFailed { message: e.kind.message() }
+    }
+    let pid = child.pid()
+    defer std.sys.IoChild.abort(move child)
+
+    let buf = std.bytes.Bytes.new()
+    let endpoint = loop {
+        let chunk = read_child_stderr_chunk(mut child, config.startup_timeout_ns)?
+        if step_devtools_buffer(mut buf, chunk)? is .Some(ep) {
+            break ep
+        }
+    }
+
+    let session = BrowserSession {
+        browser: browser,
+        endpoint: endpoint,
+        pid: pid,
+    }
+    body(session)?
+}
+
+/// Launches a headless browser using `MockBrowserProcess` for deterministic
+/// offline lifecycle and `defer` cleanup verification.
+pub fn with_mock_browser_session<R, E>(
+    config: LaunchConfig,
+    body: (BrowserSession) -> R fails E,
+) -> R needs { MockBrowserProcess, std.sys.Fs, std.sys.Env } fails { LaunchError, E } {
+    let browser = resolve_browser(config)?
+    let args = build_launch_args(config)?
+    let handle = MockBrowserProcess.spawn(browser.path, args)?
+    defer MockBrowserProcess.terminate(handle)
+
+    let buf = std.bytes.Bytes.new()
+    let endpoint = loop {
+        let chunk = MockBrowserProcess.read_stderr_chunk(handle, config.startup_timeout_ns)?
+        if step_devtools_buffer(mut buf, chunk)? is .Some(ep) {
+            break ep
+        }
+    }
+
+    let session = BrowserSession {
+        browser: browser,
+        endpoint: endpoint,
+        pid: MockBrowserProcess.pid(handle),
+    }
+    body(session)?
+}
