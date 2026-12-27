@@ -1,44 +1,40 @@
 /// `blooddotdemo` (`blood.demo`) native entrypoint.
 ///
-/// Provides the bootstrap CLI dispatcher (`--version`, `doctor`, `help`) and
-/// serves as the clean Day-1 compilation target for autonomous BorderSquirrel
-/// development.
+/// Thin host entrypoint delegating CLI parsing, subcommand execution, and
+/// scoped MCP server dispatch to `blooddotdemo.cli`.
 namespace blooddotdemo
 
-pub fn version_string() -> str {
-    "blood.demo 0.1.0 (Blood 0.0.23)"
+/// Returns the canonical `blood.demo` version string.
+priv fn version_string() -> str {
+    blooddotdemo.cli.version_string()
 }
 
-pub fn format_doctor_report() -> str {
-    "blood.demo 0.1.0\nengine: native-blood (0.0.23)\nmcp: pending-m1\nstatus: ok\n"
-}
-
-pub fn format_usage() -> str {
-    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo --version\n  blood-demo doctor\n  blood-demo help\n"
-}
-
-pub fn dispatch_args(args: Vec<str>) -> (u8, str) {
-    if args.is_empty() {
-        return (0, format_usage())
+/// Pure smoke-test dispatcher for basic non-I/O commands (`--version`, `help`,
+/// pure `doctor`, and usage errors).
+priv fn dispatch_args(args: Vec<str>) -> (u8, str) {
+    let cmd = match try blooddotdemo.cli.parse_args(args) {
+        .Ok(c) => c,
+        .Err(e) => return (2, e.message),
     }
-    let cmd = args[0].clone()
-    if cmd == "--version" || cmd == "-V" || cmd == "version" {
-        return (0, "${version_string()}\n")
+    match cmd {
+        .Version => (0, "${version_string()}\n"),
+        .Help => (0, blooddotdemo.cli.format_usage()),
+        .Doctor { .. } => (0, "blood.demo 0.1.0\nengine: native-blood (0.0.23)\nstatus: ok\n"),
+        _ => (2, blooddotdemo.cli.format_usage()),
     }
-    if cmd == "doctor" {
-        return (0, format_doctor_report())
-    }
-    if cmd == "help" || cmd == "--help" || cmd == "-h" {
-        return (0, format_usage())
-    }
-    (2, "unknown command: $cmd\n\n${format_usage()}")
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let (code, out) = dispatch_args(args)
-        std.sys.Stdio.write_out(std.bytes.of_str(out))?
-        code
+    provide { std.sys.Host, std.Unsafe } {
+        provide { CaptureHost.Native } {
+            let out = blooddotdemo.cli.run_cli(std.os.args())
+            if !out.stdout.is_empty() {
+                std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))?
+            }
+            if !out.stderr.is_empty() {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr))?
+            }
+            out.exit_code
+        }
     }
 }
