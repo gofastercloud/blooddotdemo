@@ -191,7 +191,7 @@ priv fn scene_id_at(sc: blooddotdemo.schema.Scene, idx: u64) -> str {
 
 priv fn eval_camera_state(sb: blooddotdemo.schema.Storyboard, scene_idx: u64, local_ns: u64) -> blooddotdemo.CameraState {
     let sc = sb.scenes[scene_idx]
-    let beat = (local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
+    let beat = (local_ns.to_f64() * sb.beat_grid.bpm) / blooddotdemo.verify.NS_PER_MIN_F64
     let (zoom, pan_x, pan_y, dolly) = blooddotdemo.eval_schema_camera_pose(sc.camera, beat)
     blooddotdemo.CameraState {
         pan_x, pan_y, zoom, dolly, tilt_x: sc.stage.tilt_x_deg, tilt_y: sc.stage.tilt_y_deg, focus_depth: 0.0,
@@ -203,7 +203,7 @@ priv fn eval_layout_snapshot(sb: blooddotdemo.schema.Storyboard, frame_index: u6
     let sc = sb.scenes[scene_idx]; let sid = scene_id_at(sc, scene_idx)
     let vw = sb.canvas.width.to_u64(); let vh = sb.canvas.height.to_u64()
     let wf = vw.to_f64(); let hf = vh.to_f64()
-    let local_beat = (local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
+    let local_beat = (local_ns.to_f64() * sb.beat_grid.bpm) / blooddotdemo.verify.NS_PER_MIN_F64
     let (zoom, pan_x, pan_y, _) = blooddotdemo.eval_schema_camera_pose(sc.camera, local_beat)
     let sw = wf * 0.72 * zoom; let sh = hf * 0.72 * zoom
     let x0 = wf * 0.5 - pan_x * wf * zoom - sw * 0.5

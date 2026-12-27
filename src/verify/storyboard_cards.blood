@@ -43,19 +43,19 @@ priv fn sanitise_f64_alpha(v: f64) -> f64 {
     if std.f64.is_finite(v) { std.f64.clamp(v, 0.0, 1.0) } else { 0.0 }
 }
 
-/// Composites a straight-alpha `typography.core.LinearColor` over a
-/// straight-alpha `LinearPixel` using linear-light Porter-Duff `Over`.
-priv fn blend_straight_over(
+/// Composites a straight-alpha `LinearPixel` over another straight-alpha
+/// `LinearPixel` using linear-light Porter-Duff `Over`.
+pub fn blend_straight_pixel_over(
     dst: blooddotdemo.LinearPixel,
-    src: blooddotdemo.typography.core.LinearColor,
+    src: blooddotdemo.LinearPixel,
 ) -> blooddotdemo.LinearPixel {
-    let sa = sanitise_f32_alpha(src.a)
+    let sa = sanitise_f64_alpha(src.a)
     if sa <= 0.0 {
         return dst
     }
-    let sr = sanitise_f32_nonneg(src.r)
-    let sg = sanitise_f32_nonneg(src.g)
-    let sb = sanitise_f32_nonneg(src.b)
+    let sr = sanitise_f64_nonneg(src.r)
+    let sg = sanitise_f64_nonneg(src.g)
+    let sb = sanitise_f64_nonneg(src.b)
 
     let da = sanitise_f64_alpha(dst.a)
     let dr = sanitise_f64_nonneg(dst.r)
@@ -75,6 +75,23 @@ priv fn blend_straight_over(
         b: ((sb * sa) + (db * dst_weight)) * inv_out_a,
         a: out_a,
     }
+}
+
+/// Composites a straight-alpha `typography.core.LinearColor` over a
+/// straight-alpha `LinearPixel` using linear-light Porter-Duff `Over`.
+priv fn blend_straight_over(
+    dst: blooddotdemo.LinearPixel,
+    src: blooddotdemo.typography.core.LinearColor,
+) -> blooddotdemo.LinearPixel {
+    blend_straight_pixel_over(
+        dst,
+        blooddotdemo.LinearPixel {
+            r: sanitise_f32_nonneg(src.r),
+            g: sanitise_f32_nonneg(src.g),
+            b: sanitise_f32_nonneg(src.b),
+            a: sanitise_f32_alpha(src.a),
+        },
+    )
 }
 
 /// Composites a straight-alpha `typography.core.LinearCanvas` over `dst`

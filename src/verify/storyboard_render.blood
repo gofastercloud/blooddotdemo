@@ -6,7 +6,11 @@
 /// composition, beat-locked transitions, and burned-in captions.
 namespace blooddotdemo.verify
 
-priv const NS_PER_MIN_RENDER: f64 = 60_000_000_000.0
+/// Named pre-loaded `TimedPlateStore` entry for storyboard rendering.
+pub struct NamedPlateStore {
+    pub path: str,
+    pub store: blooddotdemo.TimedPlateStore,
+}
 
 priv fn hash_text(s: str) -> u64 {
     let h: u64 = 5381
@@ -16,21 +20,8 @@ priv fn hash_text(s: str) -> u64 {
 
 priv fn beat_to_local_ns(beat: f64, bpm: f64) -> i64 {
     if !std.f64.is_finite(beat) || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 0 }
-    let ns_f = (beat * NS_PER_MIN_RENDER) / bpm
+    let ns_f = (beat * NS_PER_MIN_F64) / bpm
     if !std.f64.is_finite(ns_f) { 0 } else { std.f64.round(ns_f).to_i64() }
-}
-
-priv fn eval_schedule_safe(tl: blooddotdemo.timeline.Timeline, t_ns: u64) -> blooddotdemo.timeline.FrameSchedule {
-    match try tl.evaluate(t_ns) {
-        .Ok(s) => s,
-        .Err(err) => match err {
-            _ => blooddotdemo.timeline.FrameSchedule {
-                active_scene: "scene_0", scene_index: 0, local_ns: 0, in_hold: false,
-                transition: .None, active_cues: [],
-                beat_phase: blooddotdemo.timeline.BeatPhase { beat: 0, phase: 0.0 }, matching_markers: [],
-            },
-        },
-    }
 }
 
 priv fn map_slab_kind(device: blooddotdemo.schema.DeviceKind) -> blooddotdemo.SlabKind {
@@ -160,38 +151,75 @@ priv fn px_rgb(r: f64, g: f64, b: f64) -> blooddotdemo.LinearPixel {
     blooddotdemo.LinearPixel { r: r, g: g, b: b, a: 1.0 }
 }
 
+@derive(Copy)
+priv struct PlateVariantSeed {
+    variant: u64,
+    seed_u64: u64,
+    seed_f64: f64,
+    scroll_y: f64,
+}
+
+priv fn compute_plate_variant_seed(kind: blooddotdemo.schema.SceneKind) -> PlateVariantSeed {
+    match kind {
+        .Terminal { command, lines, shell, cwd: _ } => PlateVariantSeed {
+            variant: 0,
+            seed_u64: hash_text(shell) + hash_text(command ?? "") + lines.len(),
+            seed_f64: 0.0,
+            scroll_y: 0.0,
+        },
+        .Browser { url, viewport_width: _, viewport_height: _, scroll_y } => PlateVariantSeed {
+            variant: 1,
+            seed_u64: 0,
+            seed_f64: (hash_text(url) % 100).to_f64() * 0.002,
+            scroll_y: scroll_y,
+        },
+        .Window { app, title: _ } => PlateVariantSeed {
+            variant: 2,
+            seed_u64: 0,
+            seed_f64: (hash_text(app) % 50).to_f64() * 0.005,
+            scroll_y: 0.0,
+        },
+        .Plate { path, alt: _ } => PlateVariantSeed {
+            variant: 3,
+            seed_u64: 0,
+            seed_f64: (hash_text(path) % 40).to_f64() * 0.004,
+            scroll_y: 0.0,
+        },
+        _ => PlateVariantSeed { variant: 4, seed_u64: 0, seed_f64: 0.0, scroll_y: 0.0 },
+    }
+}
+
 priv fn make_variant_plate(kind: blooddotdemo.schema.SceneKind, pw: u64, ph: u64, accent: blooddotdemo.LinearPixel) -> blooddotdemo.LinearBuffer {
     let pixels: Vec<blooddotdemo.LinearPixel> = Vec.with_capacity(pw * ph)
     let pw_f = pw.to_f64()
     let ph_f = ph.to_f64()
+    let info = compute_plate_variant_seed(kind)
+    let term_green = 0.60 + ((info.seed_u64 % 10).to_f64() * 0.03)
     for y in 0..ph {
         let v = y.to_f64() / ph_f
+        let term_stripe = (((y * 7) / ph) % 2) == 0
         for x in 0..pw {
             let u = x.to_f64() / pw_f
-            let px = match kind {
-                .Terminal { command, lines, shell, cwd: _ } => {
-                    let seed = hash_text(shell) + hash_text(command ?? "") + lines.len()
-                    if u > 0.08 && u < 0.72 && v > 0.18 && v < 0.82 && (((y * 7) / ph) % 2 == 0) {
-                        px_rgb(0.12, 0.60 + ((seed % 10).to_f64() * 0.03), 0.22)
+            let px = match info.variant {
+                0 => {
+                    if u > 0.08 && u < 0.72 && v > 0.18 && v < 0.82 && term_stripe {
+                        px_rgb(0.12, term_green, 0.22)
                     } else { px_rgb(0.015, 0.018, 0.025) }
                 },
-                .Browser { url, viewport_width: _, viewport_height: _, scroll_y } => {
-                    let seed = (hash_text(url) % 100).to_f64() * 0.002
-                    let sv = v + scroll_y * 0.001
+                1 => {
+                    let sv = v + info.scroll_y * 0.001
                     if v < 0.16 { px_rgb(0.12, 0.15, 0.21) }
-                    else if u > 0.12 && u < 0.88 && sv > 0.24 && sv < 0.76 { px_rgb(0.18 + seed, 0.28, 0.45 + seed) }
+                    else if u > 0.12 && u < 0.88 && sv > 0.24 && sv < 0.76 { px_rgb(0.18 + info.seed_f64, 0.28, 0.45 + info.seed_f64) }
                     else { px_rgb(0.86, 0.88, 0.92) }
                 },
-                .Window { app, title: _ } => {
-                    let seed = (hash_text(app) % 50).to_f64() * 0.005
-                    if u < 0.24 { px_rgb(0.04 + seed, 0.05, 0.08) }
+                2 => {
+                    if u < 0.24 { px_rgb(0.04 + info.seed_f64, 0.05, 0.08) }
                     else if v < 0.18 { px_rgb(accent.r * 0.65, accent.g * 0.65, accent.b * 0.65) }
-                    else { px_rgb(0.08, 0.09, 0.12 + seed) }
+                    else { px_rgb(0.08, 0.09, 0.12 + info.seed_f64) }
                 },
-                .Plate { path, alt: _ } => {
-                    let seed = (hash_text(path) % 40).to_f64() * 0.004
+                3 => {
                     let base = if ((x + y) % 2) == 0 { 0.16 + u * 0.18 } else { 0.10 + v * 0.14 }
-                    px_rgb(base + seed, base + 0.04, base + 0.12)
+                    px_rgb(base + info.seed_f64, base + 0.04, base + 0.12)
                 },
                 _ => px_rgb(0.05, 0.05, 0.06),
             }
@@ -201,7 +229,8 @@ priv fn make_variant_plate(kind: blooddotdemo.schema.SceneKind, pw: u64, ph: u64
     blooddotdemo.LinearBuffer { width: pw, height: ph, pixels: pixels }
 }
 
-priv fn composite_premul_over_backdrop(
+/// Composites a straight-alpha `fg` buffer over a straight-alpha `backdrop` buffer.
+pub fn composite_straight_over_backdrop(
     backdrop: blooddotdemo.LinearBuffer, fg: blooddotdemo.LinearBuffer,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     let count = blooddotdemo.validate_linear_buffer(backdrop)?
@@ -209,15 +238,53 @@ priv fn composite_premul_over_backdrop(
     if backdrop.width != fg.width || backdrop.height != fg.height { fail .InvalidDimensions }
     let pixels: Vec<blooddotdemo.LinearPixel> = Vec.with_capacity(count)
     for i in 0..count {
-        let src = fg.pixels[i]
-        let dst = backdrop.pixels[i]
-        let sa = if std.f64.is_finite(src.a) { std.f64.clamp(src.a, 0.0, 1.0) } else { 0.0 }
-        let inv = 1.0 - sa
-        pixels.push(blooddotdemo.LinearPixel {
-            r: src.r + dst.r * inv, g: src.g + dst.g * inv, b: src.b + dst.b * inv, a: sa + dst.a * inv,
-        })
+        pixels.push(blend_straight_pixel_over(backdrop.pixels[i], fg.pixels[i]))
     }
     blooddotdemo.LinearBuffer { width: backdrop.width, height: backdrop.height, pixels: pixels }
+}
+
+/// Builds the canonical `StageScene` for a schema `Scene` at `local_beat`,
+/// shared by both zero-render layout/verification and pixel rendering.
+pub fn build_stage_scene_for_schema(
+    sc: blooddotdemo.schema.Scene,
+    scene_id: str,
+    local_beat: f64,
+    bpm: f64,
+    theme: blooddotdemo.schema.StudioTheme,
+    w: u64,
+    h: u64,
+    move plate: blooddotdemo.LinearBuffer,
+) -> blooddotdemo.StageScene {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let scale = std.f64.max(std.f64.min(wf / 1280.0, hf / 720.0), 0.05)
+    let (_, _, accent_srgba) = blooddotdemo.render.studio_theme_colours(theme)
+    let accent = px_rgb(accent_srgba.r.to_f64(), accent_srgba.g.to_f64(), accent_srgba.b.to_f64())
+    let slab = blooddotdemo.StageSlab {
+        id: "${scene_id}.slab",
+        plate: plate,
+        privacy_rects: build_privacy_rects(sc.blur),
+        style: build_slab_style(sc.stage, w, h, scale),
+        z_order: 10,
+    }
+    let (spotlights, callouts) = build_stage_overlays(sc.highlights, local_beat, wf, hf, scale, accent)
+    blooddotdemo.StageScene {
+        width: w,
+        height: h,
+        background: blooddotdemo.LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+        slabs: [slab],
+        camera: build_camera_rig(sc.camera, bpm, wf, hf),
+        spotlights: spotlights,
+        callouts: callouts,
+        pips: [],
+        cursor: build_cursor_track(sc.cursor, bpm, wf, hf, scale, accent),
+        cursor_z_order: 100,
+        shutter: blooddotdemo.ShutterConfig {
+            shutter_angle_deg: blooddotdemo.DEFAULT_SHUTTER_ANGLE_DEG,
+            tap_count: 1,
+            speed_threshold: 10_000.0,
+        },
+    }
 }
 
 priv fn build_procedural_hero_scene(preset: str, w: u64, h: u64, dur_ns: u64) -> blooddotdemo.scene3d.trace.Scene3d {
@@ -262,9 +329,34 @@ priv fn build_procedural_hero_scene(preset: str, w: u64, h: u64, dur_ns: u64) ->
     blooddotdemo.scene3d.trace.scene3d_new(anim_cam, prims, mats, true, 0.75)
 }
 
+priv fn resolve_plate_buffer(
+    kind: blooddotdemo.schema.SceneKind,
+    local_ns: u64,
+    pw: u64,
+    ph: u64,
+    accent: blooddotdemo.LinearPixel,
+    plates: Vec<NamedPlateStore>,
+) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
+    if kind is .Plate { path, alt: _ } {
+        for i in 0..plates.len() {
+            if plates[i].path == path {
+                let pf_opt: Option<view blooddotdemo.PlateFrame> = match try plates[i].store.sample_at(local_ns) {
+                    .Ok(pf) => .Some(pf),
+                    .Err(_) => match try plates[i].store.frame_at(0) { .Ok(pf0) => .Some(pf0), .Err(_) => .None },
+                }
+                if pf_opt is .Some(pf) {
+                    return blooddotdemo.canvas_to_linear_buffer(pf.canvas)?
+                }
+            }
+        }
+    }
+    make_variant_plate(kind, pw, ph, accent)
+}
+
 priv fn render_single_scene_buffer(
     sc: blooddotdemo.schema.Scene, scene_idx: u64, local_ns: u64, bpm: f64,
     theme: blooddotdemo.schema.StudioTheme, backdrop: blooddotdemo.LinearBuffer, w: u64, h: u64, frame_dt_ns: i64,
+    plates: Vec<NamedPlateStore>,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     let scene_id = match sc.id { .Some(s) => s.clone(), .None => "scene_${scene_idx}" }
     match sc.kind {
@@ -288,36 +380,24 @@ priv fn render_single_scene_buffer(
             blooddotdemo.evaluate_scene3d_frame_serial(hero, local_ns)?.frame
         },
         _ => {
-            let wf = w.to_f64()
-            let hf = h.to_f64()
-            let scale = std.f64.max(std.f64.min(wf / 1280.0, hf / 720.0), 0.05)
             let (_, _, accent_srgba) = blooddotdemo.render.studio_theme_colours(theme)
             let accent = px_rgb(accent_srgba.r.to_f64(), accent_srgba.g.to_f64(), accent_srgba.b.to_f64())
-            let plate = make_variant_plate(sc.kind, std.num.max(16, (w * 72) / 100), std.num.max(16, (h * 72) / 100), accent)
-            let slab = blooddotdemo.StageSlab {
-                id: scene_id, plate: plate,
-                privacy_rects: build_privacy_rects(sc.blur), style: build_slab_style(sc.stage, w, h, scale), z_order: 10,
-            }
-            let local_beat = (local_ns.to_f64() * bpm) / NS_PER_MIN_RENDER
-            let (spotlights, callouts) = build_stage_overlays(sc.highlights, local_beat, wf, hf, scale, accent)
-            let stage_scene = blooddotdemo.StageScene {
-                width: w, height: h, background: blooddotdemo.LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
-                slabs: [slab], camera: build_camera_rig(sc.camera, bpm, wf, hf),
-                spotlights: spotlights, callouts: callouts, pips: [],
-                cursor: build_cursor_track(sc.cursor, bpm, wf, hf, scale, accent), cursor_z_order: 100,
-                shutter: blooddotdemo.ShutterConfig {
-                    shutter_angle_deg: blooddotdemo.DEFAULT_SHUTTER_ANGLE_DEG, tap_count: 1, speed_threshold: 10_000.0,
-                },
-            }
+            let plate = resolve_plate_buffer(
+                sc.kind, local_ns, std.num.max(16, (w * 72) / 100), std.num.max(16, (h * 72) / 100), accent, plates,
+            )?
+            let local_beat = (local_ns.to_f64() * bpm) / NS_PER_MIN_F64
+            let stage_scene = build_stage_scene_for_schema(sc, scene_id, local_beat, bpm, theme, w, h, move plate)
             let sf = blooddotdemo.compose_stage_frame(stage_scene, local_ns.to_i64(), frame_dt_ns)?
-            composite_premul_over_backdrop(backdrop, sf.frame)?
+            composite_straight_over_backdrop(backdrop, sf.frame)?
         },
     }
 }
 
-/// Purely renders a storyboard frame at `(frame_index, t_ns)` into a linear-light `LinearBuffer`.
-pub fn render_storyboard_frame(
+/// Purely renders a storyboard frame at `(frame_index, t_ns)` into a linear-light `LinearBuffer`
+/// with optional pre-loaded `NamedPlateStore` plates.
+pub fn render_storyboard_frame_with_plates(
     sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline, frame_index: u64, t_ns: u64,
+    plates: Vec<NamedPlateStore>,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
     let _ = frame_index
     let w = sb.canvas.width.to_u64()
@@ -327,21 +407,28 @@ pub fn render_storyboard_frame(
     let backdrop = render_studio_backdrop_buffer(w, h, sb.theme)?
     if sb.scenes.is_empty() { return apply_storyboard_captions_buffer(backdrop, sb, tl, t_ns)? }
 
-    let sched = eval_schedule_safe(tl, t_ns)
+    let sched = eval_storyboard_schedule(tl, t_ns)
     let scene_idx = std.num.min(sched.scene_index, sb.scenes.len() - 1)
     let sc = sb.scenes[scene_idx]
     let fps = std.num.max(1, tl.fps)
     let frame_dt_ns = (1_000_000_000 / fps).to_i64()
     let bpm = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
 
-    let to_buf = render_single_scene_buffer(sc, scene_idx, sched.local_ns, bpm, sb.theme, backdrop, w, h, frame_dt_ns)?
+    let to_buf = render_single_scene_buffer(sc, scene_idx, sched.local_ns, bpm, sb.theme, backdrop, w, h, frame_dt_ns, plates)?
     let composited = if sched.transition is .Some(_) && scene_idx > 0 {
         let prev_sc = sb.scenes[scene_idx - 1]
         let prev_dur_ns = scene_duration_ns(prev_sc, bpm)
-        let from_buf = render_single_scene_buffer(prev_sc, scene_idx - 1, prev_dur_ns, bpm, sb.theme, backdrop, w, h, frame_dt_ns)?
+        let from_buf = render_single_scene_buffer(prev_sc, scene_idx - 1, prev_dur_ns, bpm, sb.theme, backdrop, w, h, frame_dt_ns, plates)?
         blooddotdemo.compose_scene3d_transition_at(from_buf, to_buf, sched)?
     } else {
         to_buf
     }
     apply_storyboard_captions_buffer(composited, sb, tl, t_ns)?
+}
+
+/// Purely renders a storyboard frame at `(frame_index, t_ns)` into a linear-light `LinearBuffer`.
+pub fn render_storyboard_frame(
+    sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline, frame_index: u64, t_ns: u64,
+) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
+    render_storyboard_frame_with_plates(sb, tl, frame_index, t_ns, [])?
 }

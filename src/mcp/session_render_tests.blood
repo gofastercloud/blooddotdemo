@@ -45,16 +45,19 @@ test "render_session_frame is pure and deterministic across repeat renders" {
     let (sel_a, frame_a, lum_a) = render_session_frame(store.get(sid)?, "f0")?
     let (sel_b, frame_b, lum_b) = render_session_frame(store.get(sid)?, "f60")?
     let (sel_c, frame_c, lum_c) = render_session_frame(store.get(sid)?, "0ms")?
+    let (sel_d, frame_d, lum_d) = render_session_frame(store.get(sid)?, "1.0s")?
 
     assert(sel_a.frame_index == 0)
     assert(sel_b.frame_index == 60)
     assert(sel_c == sel_a)
+    assert(sel_d == sel_b)
     assert(frame_a.width == 160 && frame_a.height == 96)
     assert(frame_a.pixels == frame_c.pixels)
     assert(lum_a == lum_c)
     assert(lum_a > 0.0 && lum_a < 1.0)
-    assert(frame_b.pixels == frame_a.pixels)
-    assert(lum_b == lum_a)
+    assert(frame_b.pixels == frame_d.pixels)
+    assert(lum_b == lum_d)
+    assert(frame_b.pixels != frame_a.pixels)
 
     // Repeat render via SessionStore.render_frame yields delta_rms == 0.0 and changed_bbox == .None
     let r1 = store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })?
