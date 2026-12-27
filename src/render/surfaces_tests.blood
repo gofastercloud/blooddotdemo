@@ -1,0 +1,185 @@
+/// Unit tests for studio background presets and linear-light surface shaders.
+namespace blooddotdemo.render
+
+fn surf_luminance(c: LinearRgba) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+fn surf_rgba_bits_eq(a: LinearRgba, b: LinearRgba) -> bool {
+    std.f32.to_bits(a.r) == std.f32.to_bits(b.r) &&
+    std.f32.to_bits(a.g) == std.f32.to_bits(b.g) &&
+    std.f32.to_bits(a.b) == std.f32.to_bits(b.b) &&
+    std.f32.to_bits(a.a) == std.f32.to_bits(b.a)
+}
+
+fn all_presets() -> Vec<StudioPreset> {
+    [.Blood, .Catppuccin, .Midnight, .Sunset, .Aurora, .Minimal]
+}
+
+fn all_finishes() -> Vec<SurfaceFinish> {
+    [.SculptedVignette, .Glass, .BrushedMetal]
+}
+
+test "all 6 presets x 3 finishes produce finite non-uniform linear-light pixels" {
+    let presets = all_presets()
+    let finishes = all_finishes()
+
+    for preset in presets {
+        for finish in finishes {
+            let cfg = surface_config_default(preset, finish)
+            let canvas = build_studio_surface(24, 16, cfg)
+            assert(canvas.width == 24 && canvas.height == 16)
+            assert(canvas.pixels.len() == 384)
+
+            let min_lum: f32 = 1e9
+            let max_lum: f32 = -1.0
+            for px in canvas.pixels {
+                assert(std.f32.is_finite(px.r) && px.r >= 0.0)
+                assert(std.f32.is_finite(px.g) && px.g >= 0.0)
+                assert(std.f32.is_finite(px.b) && px.b >= 0.0)
+                assert(std.f32.is_finite(px.a) && px.a == 1.0)
+                let lum = surf_luminance(px)
+                if lum < min_lum { min_lum = lum }
+                if lum > max_lum { max_lum = lum }
+            }
+            // Every preset x finish combination must have spatial variation.
+            assert(max_lum - min_lum > 0.005)
+        }
+    }
+}
+
+test "studio presets have distinct linear-light chromaticity signatures" {
+    let blood = evaluate_studio_gradient(0.48, 0.40, .Blood)
+    let cat = evaluate_studio_gradient(0.48, 0.40, .Catppuccin)
+    let mid = evaluate_studio_gradient(0.48, 0.40, .Midnight)
+    let sun = evaluate_studio_gradient(0.48, 0.40, .Sunset)
+    let aur = evaluate_studio_gradient(0.48, 0.40, .Aurora)
+    let min_p = evaluate_studio_gradient(0.48, 0.40, .Minimal)
+
+    // Blood: strongly red-dominant.
+    assert(blood.r > blood.b && blood.r > blood.g * 2.0)
+
+    // Catppuccin: lavender-mauve (blue highest, red > green).
+    assert(cat.b > cat.r && cat.r > cat.g)
+
+    // Midnight: cool cobalt-blue (blue > green > red).
+    assert(mid.b > mid.g && mid.g > mid.r)
+
+    // Sunset: warm amber-orange (red > green > blue).
+    assert(sun.r > sun.g && sun.g > sun.b)
+
+    // Aurora: emerald-teal (green > blue > red).
+    assert(aur.g > aur.b && aur.b > aur.r)
+
+    // Minimal: near-achromatic neutral.
+    assert(std.f32.abs(min_p.r - min_p.g) < 0.015)
+    assert(std.f32.abs(min_p.g - min_p.b) < 0.015)
+
+    // Pairwise distinctness across all 6 presets.
+    let samples: Vec<LinearRgba> = [blood, cat, mid, sun, aur, min_p]
+    for i in 0..samples.len() {
+        for j in (i + 1)..samples.len() {
+            let a = samples[i]
+            let b = samples[j]
+            let dist = std.f32.abs(a.r - b.r) + std.f32.abs(a.g - b.g) + std.f32.abs(a.b - b.b)
+            assert(dist > 0.05)
+        }
+    }
+}
+
+test "sculpted vignette exhibits centre-vs-corner falloff across all presets" {
+    let presets = all_presets()
+    for preset in presets {
+        let cfg = surface_config_default(preset, .SculptedVignette)
+        let canvas = build_studio_surface(32, 24, cfg)
+        let centre = canvas_get_linear(canvas, 15, 11)
+        let c_lum = surf_luminance(centre)
+
+        let tl = surf_luminance(canvas_get_linear(canvas, 0, 0))
+        let tr = surf_luminance(canvas_get_linear(canvas, 31, 0))
+        let bl = surf_luminance(canvas_get_linear(canvas, 0, 23))
+        let br = surf_luminance(canvas_get_linear(canvas, 31, 23))
+
+        assert(c_lum > tl * 2.0)
+        assert(c_lum > tr * 2.0)
+        assert(c_lum > bl * 2.0)
+        assert(c_lum > br * 2.0)
+    }
+}
+
+test "glass edge refraction and brushed metal anisotropic grain behave as designed" {
+    // Glass: border pixel receives Fresnel edge refraction lift relative to slightly inward.
+    let glass_cfg = surface_config_default(.Minimal, .Glass)
+    let border = evaluate_studio_surface(0.0, 0.5, glass_cfg)
+    let inward = evaluate_studio_surface(0.12, 0.5, glass_cfg)
+    let base_border = evaluate_studio_gradient(0.0, 0.5, .Minimal)
+    assert(surf_luminance(border) > surf_luminance(base_border))
+    assert(surf_luminance(border) > surf_luminance(inward))
+
+    // BrushedMetal: anisotropic grain varies more across v (vertical) than u (horizontal).
+    let ref_px = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50, 0.50, 1.5, 42)
+    let du_sum: f32 = 0.0
+    let dv_sum: f32 = 0.0
+    for step in 1..16 {
+        let delta = step.to_f32() * 0.002
+        let px_u = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50 + delta, 0.50, 1.5, 42)
+        let px_v = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50, 0.50 + delta, 1.5, 42)
+        du_sum += std.f32.abs(px_u.r - ref_px.r)
+        dv_sum += std.f32.abs(px_v.r - ref_px.r)
+    }
+    assert(dv_sum > du_sum * 2.0)
+
+    // Different seeds produce distinct brushed-metal micro-grain.
+    let metal_other = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50, 0.50, 1.5, 99)
+    assert(!surf_rgba_bits_eq(ref_px, metal_other))
+}
+
+test "bit-identical repeatability and edge-case sanitisation" {
+    let cfg = SurfaceConfig {
+        preset: .Aurora,
+        finish: .BrushedMetal,
+        intensity: 1.0,
+        seed: 1337,
+    }
+    let a = build_studio_surface(20, 12, cfg)
+    let b = build_studio_surface(20, 12, cfg)
+    assert(a.pixels.len() == b.pixels.len())
+    for i in 0..a.pixels.len() {
+        assert(surf_rgba_bits_eq(a.pixels[i], b.pixels[i]))
+    }
+
+    // Empty and 1x1 canvas safety.
+    let empty = build_studio_surface(0, 10, cfg)
+    assert(empty.pixels.is_empty())
+
+    let single = build_studio_surface(1, 1, cfg)
+    assert(single.pixels.len() == 1)
+    assert(surf_rgba_bits_eq(single.pixels[0], evaluate_studio_surface(0.5, 0.5, cfg)))
+
+    // Non-finite inputs sanitise cleanly.
+    let bad_cfg = SurfaceConfig {
+        preset: .Blood,
+        finish: .Glass,
+        intensity: std.f32.NAN,
+        seed: 7,
+    }
+    let s = evaluate_studio_surface(std.f32.NAN, std.f32.INFINITY, bad_cfg)
+    assert(std.f32.is_finite(s.r) && std.f32.is_finite(s.g) && std.f32.is_finite(s.b))
+    assert(s.a == 1.0)
+
+    // High seeds near u64::MAX must not overflow or trap in BrushedMetal.
+    let high_seeds: Vec<u64> = [0xfffffffffffffff0, std.u64.MAX]
+    for high_seed in high_seeds {
+        let high_cfg = SurfaceConfig {
+            preset: .Midnight,
+            finish: .BrushedMetal,
+            intensity: 1.0,
+            seed: high_seed,
+        }
+        let px = evaluate_studio_surface(0.37, 0.61, high_cfg)
+        assert(std.f32.is_finite(px.r) && std.f32.is_finite(px.g) && std.f32.is_finite(px.b))
+        assert(px.a == 1.0)
+        let metal_px = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50, 0.50, 1.0, high_seed)
+        assert(std.f32.is_finite(metal_px.r) && metal_px.a == 1.0)
+    }
+}
