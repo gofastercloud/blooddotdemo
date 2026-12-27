@@ -191,7 +191,8 @@ priv fn validate_spotlight_mask(mask: SpotlightMask) -> Vec<FocusRect> fails { O
 
 /// Smoothly dims surround pixels outside one or more rounded focus rectangles
 /// in linear light.
-priv fn apply_spotlight_dimming(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn apply_spotlight_dimming(
     mut fb: LinearBuffer,
     mask: SpotlightMask,
 ) -> () fails { OverlayError } {
@@ -429,7 +430,8 @@ priv fn validate_pip_overlay(pip: PipOverlay, source: LinearBuffer) -> () fails 
 }
 
 /// Renders an anti-aliased highlight `CalloutBox` onto `fb` in linear light.
-priv fn render_callout(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn render_callout(
     mut fb: LinearBuffer,
     callout: CalloutBox,
 ) -> OverlayRenderResult fails { OverlayError } {
@@ -440,7 +442,8 @@ priv fn render_callout(
 
 /// Renders a Picture-in-Picture (`PipOverlay`) source plate onto `fb` with
 /// rounded clipping, anti-aliased border, and soft linear-light drop shadow.
-priv fn render_pip(
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn render_pip(
     mut fb: LinearBuffer,
     source: LinearBuffer,
     pip: PipOverlay,
