@@ -1,0 +1,286 @@
+/// Unit tests for `blood.demo/v2` storyboard IR defaults and strict JSON parsing.
+namespace blooddotdemo.schema
+
+fn expect_parse_error(input: str, expected_kind: ParseErrorKind) {
+    let res = try parse_v2(input)
+    match res {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.kind == expected_kind),
+    }
+}
+
+test "minimal v2 storyboard decodes with deterministic defaults" {
+    let sb = parse_v2("{\"schema\":\"blood.demo/v2\"}")?
+    assert(sb.schema == "blood.demo/v2")
+    assert(sb.title == .None)
+    assert(sb.canvas.width == 1920)
+    assert(sb.canvas.height == 1080)
+    assert(sb.canvas.fps == 60)
+    assert(sb.canvas.deep == true)
+    assert(sb.canvas.aspect == "16:9")
+    assert(sb.theme == .Midnight)
+    assert(sb.beat_grid.bpm == 120.0)
+    assert(sb.beat_grid.time_signature == "4/4")
+    assert(sb.export == .Web)
+    assert(sb.audio.foley_kit == "studio-crisp")
+    assert(sb.audio.lufs_target == -14.0)
+    assert(sb.audio.narration == .None)
+    assert(sb.audio.music == .None)
+    assert(sb.captions.enabled == true)
+    assert(sb.captions.export_vtt == true)
+    assert(sb.captions.export_srt == true)
+    assert(sb.scenes.is_empty())
+    assert(sb == Storyboard.default())
+}
+
+test "full v2 storyboard parses all top-level and staging primitives" {
+    let json = """
+    {
+        "schema": "blood.demo/v2",
+        "title": "Blood Launch Teaser",
+        "canvas": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 60,
+            "deep": true,
+            "aspect": "9:16"
+        },
+        "theme": "blood",
+        "beat_grid": {
+            "bpm": 128.0,
+            "time_signature": "4/4"
+        },
+        "export": "social-9x16",
+        "audio": {
+            "foley_kit": "mechanical-tactile",
+            "narration": {
+                "path": "assets/vo.wav",
+                "text": "Deterministic rendering in pure Blood.",
+                "voice": "studio-en-au",
+                "gain_db": -1.5
+            },
+            "music": {
+                "path": "assets/bed.wav",
+                "gain_db": -14.0,
+                "duck_db": -8.0,
+                "fade_in_ms": 300,
+                "fade_out_ms": 800
+            },
+            "lufs_target": -14.0
+        },
+        "captions": {
+            "enabled": true,
+            "style": "bold-pill",
+            "position": "top",
+            "burn_in": true,
+            "export_vtt": true,
+            "export_srt": false
+        },
+        "scenes": [
+            {
+                "id": "intro",
+                "duration_beats": 8.0,
+                "kind": {
+                    "type": "card",
+                    "title": "blood.demo",
+                    "subtitle": "Zero-Python Motion Engine",
+                    "badge": "v2",
+                    "body": "Bit-identical frames."
+                },
+                "stage": {
+                    "device": "macbook_pro",
+                    "tilt_x_deg": 4.5,
+                    "tilt_y_deg": -8.0,
+                    "elevation": 32.0,
+                    "corner_radius": 20.0,
+                    "shadow": true
+                },
+                "camera": [
+                    {
+                        "at_beat": 0.0,
+                        "zoom": 1.0,
+                        "pan_x": 0.0,
+                        "pan_y": 0.0,
+                        "dolly": 0.0,
+                        "motion": "spring",
+                        "stiffness": 220.0,
+                        "damping": 24.0
+                    },
+                    {
+                        "at_beat": 4.0,
+                        "zoom": 1.4,
+                        "pan_x": 0.1,
+                        "pan_y": -0.05,
+                        "dolly": 12.0,
+                        "motion": "ballistic"
+                    }
+                ],
+                "blur": [
+                    {
+                        "x": 0.05,
+                        "y": 0.85,
+                        "width": 0.3,
+                        "height": 0.1,
+                        "radius": 24.0
+                    }
+                ],
+                "highlights": [
+                    {
+                        "kind": "callout",
+                        "x": 0.5,
+                        "y": 0.4,
+                        "width": 0.3,
+                        "height": 0.15,
+                        "label": "16-bit linear light",
+                        "at_beat": 2.0,
+                        "duration_beats": 3.0
+                    }
+                ],
+                "cursor": [
+                    {
+                        "at_beat": 1.0,
+                        "x": 0.42,
+                        "y": 0.55,
+                        "action": "click",
+                        "duration_beats": 0.5
+                    }
+                ],
+                "transition": {
+                    "kind": "whip",
+                    "duration_beats": 0.75
+                },
+                "pip": {
+                    "source": "assets/presenter.mp4",
+                    "corner": "top_right",
+                    "scale": 0.22,
+                    "margin": 0.03,
+                    "rounded": true
+                },
+                "narration": "Intro beat."
+            }
+        ]
+    }
+    """
+    let sb = parse_v2(json)?
+    assert(sb.title == .Some("Blood Launch Teaser"))
+    assert(sb.canvas.width == 1080)
+    assert(sb.canvas.height == 1920)
+    assert(sb.canvas.aspect == "9:16")
+    assert(sb.theme == .Blood)
+    assert(sb.beat_grid.bpm == 128.0)
+    assert(sb.export == .Social9x16)
+    assert(sb.audio.foley_kit == "mechanical-tactile")
+    assert(sb.audio.narration.is_some())
+    assert(sb.audio.music.is_some())
+    assert(sb.captions.burn_in == true)
+    assert(sb.captions.export_srt == false)
+    assert(sb.scenes.len() == 1)
+
+    let s = sb.scenes[0]
+    assert(s.id == .Some("intro"))
+    assert(s.duration_beats == 8.0)
+    assert(s.stage.device == .MacbookPro)
+    assert(s.stage.tilt_x_deg == 4.5)
+    assert(s.camera.len() == 2)
+    assert(s.camera[1].motion == .Ballistic)
+    assert(s.blur.len() == 1)
+    assert(s.blur[0].radius == 24.0)
+    assert(s.highlights.len() == 1)
+    assert(s.highlights[0].kind == .Callout)
+    assert(s.cursor.len() == 1)
+    assert(s.cursor[0].action == .Click)
+    assert(s.transition.kind == .Whip)
+    assert(s.pip.is_some())
+    assert(s.narration == .Some("Intro beat."))
+}
+
+test "all scene variants decode cleanly" {
+    let json = """
+    {
+        "schema": "blood.demo/v2",
+        "scenes": [
+            {"kind": {"type": "card", "title": "Title"}},
+            {"kind": {"type": "terminal", "command": "blood test", "lines": ["ok passed=90"]}},
+            {"kind": {"type": "browser", "url": "https://blood-lang.org"}},
+            {"kind": {"type": "window", "app": "Terminal"}},
+            {"kind": {"type": "plate", "path": "assets/arch.png"}},
+            {"kind": {"type": "code_diff", "before": "let x = 1", "after": "let x = 2"}}
+        ]
+    }
+    """
+    let sb = parse_v2(json)?
+    assert(sb.scenes.len() == 6)
+    assert(sb.scenes[0].kind is .Card { .. })
+    assert(sb.scenes[1].kind is .Terminal { .. })
+    assert(sb.scenes[2].kind is .Browser { .. })
+    assert(sb.scenes[3].kind is .Window { .. })
+    assert(sb.scenes[4].kind is .Plate { .. })
+    assert(sb.scenes[5].kind is .CodeDiff { .. })
+}
+
+test "all studio themes decode cleanly" {
+    let pairs: Vec<(str, StudioTheme)> = [
+        ("catppuccin", .Catppuccin),
+        ("midnight", .Midnight),
+        ("sunset", .Sunset),
+        ("aurora", .Aurora),
+        ("blood", .Blood),
+        ("minimal", .Minimal),
+    ]
+    for i in 0..pairs.len() {
+        let (wire, expected) = pairs[i]
+        let sb = parse_v2("{\"schema\":\"blood.demo/v2\",\"theme\":\"${wire}\"}")?
+        assert(sb.theme == expected)
+    }
+}
+
+test "all export presets and transitions decode cleanly" {
+    let exports: Vec<(str, ExportPreset)> = [
+        ("master", .Master),
+        ("web", .Web),
+        ("social-9x16", .Social9x16),
+        ("prores", .ProRes),
+    ]
+    for i in 0..exports.len() {
+        let (wire, expected) = exports[i]
+        let sb = parse_v2("{\"schema\":\"blood.demo/v2\",\"export\":\"${wire}\"}")?
+        assert(sb.export == expected)
+    }
+
+    let transitions: Vec<(str, TransitionKind)> = [
+        ("cut", .Cut),
+        ("whip", .Whip),
+        ("dissolve", .Dissolve),
+        ("morph", .Morph),
+    ]
+    for i in 0..transitions.len() {
+        let (wire, expected) = transitions[i]
+        let sb = parse_v2("{\"schema\":\"blood.demo/v2\",\"scenes\":[{\"kind\":{\"type\":\"card\",\"title\":\"t\"},\"transition\":{\"kind\":\"${wire}\"}}]}")?
+        assert(sb.scenes[0].transition.kind == expected)
+    }
+}
+
+test "rejects missing schema, unsupported schema, and malformed json fail-closed" {
+    expect_parse_error("", .MalformedJson)
+    expect_parse_error("   ", .MalformedJson)
+    expect_parse_error("[1, 2, 3]", .MalformedJson)
+    expect_parse_error("{bad json", .MalformedJson)
+    expect_parse_error("{}", .MissingSchema)
+    expect_parse_error("{\"schema\":\"demo-builder/v1\"}", .UnsupportedSchema)
+    expect_parse_error("{\"schema\":\"blood.demo/v99\"}", .UnsupportedSchema)
+    expect_parse_error("{\"schema\":123}", .DecodeFailed)
+    expect_parse_error("{\"schema\":\"blood.demo/v2\"} trailing", .DecodeFailed)
+    expect_parse_error("{\"schema\":\"blood.demo/v2\",\"canvas\":{\"fps\":\"sixty\"}}", .DecodeFailed)
+}
+
+test "rejects payloads exceeding 1 MiB fail-closed" {
+    let b = std.bytes.Bytes.with_capacity(MAX_PAYLOAD_BYTES + 32)
+    b.push_str("{\"schema\":\"blood.demo/v2\",\"title\":\"")
+    for _ in 0..MAX_PAYLOAD_BYTES {
+        b.push_byte('a')
+    }
+    b.push_str("\"}")
+    let big = b.to_str()?
+    assert(big.len() > MAX_PAYLOAD_BYTES)
+    expect_parse_error(big, .PayloadTooLarge)
+}

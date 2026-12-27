@@ -1,0 +1,92 @@
+/// Strict `blood.demo/v2` storyboard JSON parser.
+///
+/// Enforces payload size bounds, required `schema` version `"blood.demo/v2"`,
+/// and RFC 8259 syntax via `std.json` with structured `ParseError` diagnostics.
+namespace blooddotdemo.schema
+
+/// Classification of storyboard parse failures.
+@derive(Copy, Eq)
+pub enum ParseErrorKind {
+    PayloadTooLarge,
+    MalformedJson,
+    MissingSchema,
+    UnsupportedSchema,
+    DecodeFailed,
+}
+
+/// Structured error returned by `parse_v2` on invalid or oversized input.
+@derive(Eq)
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub message: str,
+    pub offset: u64,
+    pub field: Option<str>,
+}
+
+priv fn from_json_bad(kind: ParseErrorKind, bad: std.json.Bad, src: [u8]) -> ParseError {
+    ParseError {
+        kind: kind,
+        message: bad.format_in(src),
+        offset: bad.offset(),
+        field: bad.path(),
+    }
+}
+
+/// Parses a `blood.demo/v2` JSON storyboard string into a `Storyboard` IR value.
+///
+/// Fails closed on payloads exceeding `MAX_PAYLOAD_BYTES` (1 MiB), malformed JSON,
+/// missing `schema`, or any schema version other than `"blood.demo/v2"`.
+pub fn parse_v2(input: str) -> Storyboard fails { ParseError } {
+    if input.len() > MAX_PAYLOAD_BYTES {
+        fail ParseError {
+            kind: .PayloadTooLarge,
+            message: "storyboard payload exceeds 1 MiB limit (${input.len()} bytes)",
+            offset: MAX_PAYLOAD_BYTES,
+            field: .None,
+        }
+    }
+
+    let bytes = std.bytes.of_str(input)
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+
+    let root_kind = root.kind() catch {
+        b => fail from_json_bad(.MalformedJson, b, src),
+    }
+    if root_kind != .Object {
+        fail ParseError {
+            kind: .MalformedJson,
+            message: "storyboard root must be a JSON object",
+            offset: root.offset(),
+            field: .None,
+        }
+    }
+
+    let schema_opt = root.get_field("schema") catch {
+        b => fail from_json_bad(.MalformedJson, b, src),
+    }
+    let schema_cur = match schema_opt {
+        .Some(c) => c,
+        .None => fail ParseError {
+            kind: .MissingSchema,
+            message: "missing required \"schema\" field",
+            offset: 0,
+            field: .Some("schema"),
+        },
+    }
+    let schema_ver = schema_cur.as_str() catch {
+        b => fail from_json_bad(.DecodeFailed, b, src),
+    }
+    if schema_ver != SCHEMA_V2 {
+        fail ParseError {
+            kind: .UnsupportedSchema,
+            message: "unsupported schema version: \"${schema_ver}\" (expected \"${SCHEMA_V2}\")",
+            offset: schema_cur.offset(),
+            field: .Some("schema"),
+        }
+    }
+
+    std.json.decode_bytes<Storyboard>(src) catch {
+        b => fail from_json_bad(.DecodeFailed, b, src),
+    }
+}
