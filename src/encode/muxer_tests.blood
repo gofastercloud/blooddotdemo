@@ -1,0 +1,429 @@
+/// Unit tests for the audio-video muxer (`src/encode/muxer.blood`).
+namespace blooddotdemo.encode
+
+priv fn caps_all_hw() -> EncoderCapabilities {
+    EncoderCapabilities {
+        ffmpeg_available: true,
+        h264_videotoolbox: true,
+        hevc_videotoolbox: true,
+        prores_videotoolbox: true,
+        libx264: true,
+        libvpx_vp9: true,
+        libaom_av1: true,
+    }
+}
+
+priv fn caps_software_only() -> EncoderCapabilities {
+    EncoderCapabilities {
+        ffmpeg_available: true,
+        h264_videotoolbox: false,
+        hevc_videotoolbox: false,
+        prores_videotoolbox: false,
+        libx264: true,
+        libvpx_vp9: false,
+        libaom_av1: true,
+    }
+}
+
+priv fn has_flag_pair(args: Vec<str>, flag: str, value: str) -> bool {
+    let n = args.len()
+    if n < 2 {
+        return false
+    }
+    for i in 0..(n - 1) {
+        if args[i] == flag && args[i + 1] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_test_frames(count: u64, width: u32, height: u32, fps: u32, fmt: RawPixelFormat) -> Vec<RawFrame> {
+    let bpp = RawPixelFormat.bytes_per_pixel(fmt)
+    let byte_len = width.to_u64() * height.to_u64() * bpp
+    let frames: Vec<RawFrame> = Vec.with_capacity(count)
+    for i in 0..count {
+        let t_ns = match try frame_timestamp_ns(i, fps) {
+            .Ok(v) => v,
+            .Err(_) => 0,
+        }
+        let bytes = Vec.filled(byte_len, (i % 251).to_u8())
+        frames.push(RawFrame {
+            frame_index: i,
+            timestamp_ns: t_ns,
+            width: width,
+            height: height,
+            pixel_format: fmt,
+            bytes: bytes,
+        })
+    }
+    frames
+}
+
+priv fn build_test_audio(frames: u64) -> blooddotdemo.StereoBuffer {
+    let left = Vec.filled(frames, 0.25)
+    let right = Vec.filled(frames, -0.25)
+    blooddotdemo.StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: left,
+        right: right,
+    }
+}
+
+priv fn assert_common_sync_and_bt709(argv: Vec<str>, audio_path: str, out_path: str) {
+    assert(has_flag(argv, "-y"))
+    assert(has_flag_pair(argv, "-f", "rawvideo"))
+    assert(has_flag_pair(argv, "-i", "pipe:0"))
+    assert(has_flag_pair(argv, "-f", "wav"))
+    assert(has_flag_pair(argv, "-i", audio_path))
+    assert(has_flag_pair(argv, "-map", "0:v:0"))
+    assert(has_flag_pair(argv, "-map", "1:a:0"))
+    assert(has_flag_pair(argv, "-fps_mode", "cfr"))
+    assert(has_flag_pair(argv, "-af", "aresample=async=1:first_pts=0"))
+    assert(has_flag_pair(argv, "-ac", "2"))
+    assert(has_flag(argv, "-start_at_zero"))
+    assert(has_flag_pair(argv, "-avoid_negative_ts", "make_zero"))
+    assert(has_flag(argv, "-shortest"))
+    assert(has_flag_pair(argv, "-colorspace", "bt709"))
+    assert(has_flag_pair(argv, "-color_primaries", "bt709"))
+    assert(has_flag_pair(argv, "-color_trc", "bt709"))
+    assert(has_flag_pair(argv, "-color_range", "tv"))
+    assert(!argv.is_empty())
+    assert(argv[argv.len() - 1] == out_path)
+}
+
+priv layer StubMuxSuccess: MuxProcess needs { std.sys.Fs } {
+    fn run_pass(
+        pass_name: str,
+        program: str,
+        args: Vec<str>,
+        frames: Vec<RawFrame>,
+        output_path: str,
+    ) -> u64 fails { MuxError } {
+        assert(program == "ffmpeg")
+        assert(!frames.is_empty())
+        assert(has_flag_pair(args, "-i", "pipe:0"))
+        assert(has_flag_pair(args, "-colorspace", "bt709"))
+        let payload_len: u64 = if pass_name == "webm" { 2048 } else { 4096 }
+        let out_bytes = Vec.filled(payload_len, 0xAAu8)
+        std.sys.Fs.write_atomic(output_path, out_bytes.view_of()) catch {
+            e => fail .IoFailure { operation: "stub_write", message: e.kind.message() }
+        }
+        payload_len
+    }
+}
+
+priv layer StubMuxFailureBoundedStderr: MuxProcess {
+    fn run_pass(
+        pass_name: str,
+        _program: str,
+        _args: Vec<str>,
+        _frames: Vec<RawFrame>,
+        _output_path: str,
+    ) -> u64 fails { MuxError } {
+        let long_err = ""
+        for _ in 0..300 {
+            long_err.push("encoder error line 0123456789\n")
+        }
+        let bounded = bound_stderr(long_err, MAX_STDERR_BYTES)
+        fail .EncoderFailed { pass: pass_name.clone(), exit_code: 1, stderr: bounded }
+    }
+}
+
+test "build_mux_argv constructs shell-free args for all four presets with bt709 and sync" {
+    let hw = caps_all_hw()
+
+    // 1. Web (H.264 VideoToolbox + WebM VP9 companion)
+    let .Ok(web_plan) = try resolve_codec_plan(.Web, hw, true) else { assert(false); return }
+    let .Ok(web_argv) = try build_mux_argv(
+        web_plan.primary,
+        1920,
+        1080,
+        60,
+        .Rgba8,
+        "staging/audio.wav",
+        "staging/web.mp4",
+    ) else { assert(false); return }
+    assert_common_sync_and_bt709(web_argv, "staging/audio.wav", "staging/web.mp4")
+    assert(has_flag_pair(web_argv, "-pixel_format", "rgba"))
+    assert(has_flag_pair(web_argv, "-video_size", "1920x1080"))
+    assert(has_flag_pair(web_argv, "-framerate", "60"))
+    assert(has_flag_pair(web_argv, "-c:v", "h264_videotoolbox"))
+    assert(has_flag_pair(web_argv, "-movflags", "+faststart"))
+    assert(has_flag_pair(web_argv, "-c:a", "aac"))
+    assert(has_flag_pair(web_argv, "-ar", "48000"))
+
+    let .Some(webm_inv) = web_plan.webm else {
+        assert(false)
+        return
+    }
+    let .Ok(webm_argv) = try build_mux_argv(
+        webm_inv,
+        1920,
+        1080,
+        60,
+        .Rgba8,
+        "staging/audio.wav",
+        "staging/web.webm",
+    ) else { assert(false); return }
+    assert_common_sync_and_bt709(webm_argv, "staging/audio.wav", "staging/web.webm")
+    assert(has_flag_pair(webm_argv, "-c:v", "libvpx-vp9"))
+    assert(has_flag_pair(webm_argv, "-c:a", "libopus"))
+    assert(has_flag_pair(webm_argv, "-ar", "48000"))
+    assert(!has_flag_pair(webm_argv, "-movflags", "+faststart"))
+
+    // 2. Master (10-bit HEVC VideoToolbox)
+    let .Ok(master_plan) = try resolve_codec_plan(.Master, hw, false) else { assert(false); return }
+    let .Ok(master_argv) = try build_mux_argv(
+        master_plan.primary,
+        1920,
+        1080,
+        60,
+        .Rgba16Le,
+        "staging/audio.wav",
+        "staging/master.mp4",
+    ) else { assert(false); return }
+    assert_common_sync_and_bt709(master_argv, "staging/audio.wav", "staging/master.mp4")
+    assert(has_flag_pair(master_argv, "-pixel_format", "rgba64le"))
+    assert(has_flag_pair(master_argv, "-c:v", "hevc_videotoolbox"))
+    assert(has_flag_pair(master_argv, "-pix_fmt", "p010le"))
+    assert(has_flag_pair(master_argv, "-tag:v", "hvc1"))
+    assert(has_flag_pair(master_argv, "-movflags", "+faststart"))
+
+    // 3. Social 9x16 (1080x1920 60fps)
+    let .Ok(social_plan) = try resolve_codec_plan(.Social9x16, hw, false) else { assert(false); return }
+    let .Ok(social_argv) = try build_mux_argv(
+        social_plan.primary,
+        1080,
+        1920,
+        60,
+        .Rgba8,
+        "staging/audio.wav",
+        "staging/social.mp4",
+    ) else { assert(false); return }
+    assert_common_sync_and_bt709(social_argv, "staging/audio.wav", "staging/social.mp4")
+    assert(has_flag_pair(social_argv, "-video_size", "1080x1920"))
+    assert(has_flag_pair(social_argv, "-s", "1080x1920"))
+    assert(has_flag_pair(social_argv, "-c:v", "h264_videotoolbox"))
+
+    // 4. ProRes 422 HQ (.mov, no faststart)
+    let .Ok(prores_plan) = try resolve_codec_plan(.ProRes, hw, false) else { assert(false); return }
+    let .Ok(prores_argv) = try build_mux_argv(
+        prores_plan.primary,
+        1920,
+        1080,
+        60,
+        .Rgba16Le,
+        "staging/audio.wav",
+        "staging/master.mov",
+    ) else { assert(false); return }
+    assert_common_sync_and_bt709(prores_argv, "staging/audio.wav", "staging/master.mov")
+    assert(has_flag_pair(prores_argv, "-c:v", "prores_videotoolbox"))
+    assert(has_flag_pair(prores_argv, "-profile:v", "3"))
+    assert(has_flag_pair(prores_argv, "-pix_fmt", "yuv422p10le"))
+    assert(!has_flag_pair(prores_argv, "-movflags", "+faststart"))
+}
+
+test "software fallback selects libx264 and libaom-av1 when hardware encoders are absent" {
+    let sw = caps_software_only()
+    let .Ok(web_plan) = try resolve_codec_plan(.Web, sw, true) else { assert(false); return }
+    assert(web_plan.primary.codec == "libx264")
+    assert(!web_plan.primary.hardware_accelerated)
+    let .Some(webm_inv) = web_plan.webm else {
+        assert(false)
+        return
+    }
+    assert(webm_inv.codec == "libaom-av1")
+
+    let .Ok(web_argv) = try build_mux_argv(
+        web_plan.primary,
+        1920,
+        1080,
+        60,
+        .Rgb24,
+        "staging/audio.wav",
+        "staging/web_sw.mp4",
+    ) else { assert(false); return }
+    assert(has_flag_pair(web_argv, "-pixel_format", "rgb24"))
+    assert(has_flag_pair(web_argv, "-c:v", "libx264"))
+    assert(has_flag_pair(web_argv, "-movflags", "+faststart"))
+
+    let .Ok(master_plan) = try resolve_codec_plan(.Master, sw, false) else { assert(false); return }
+    assert(master_plan.primary.codec == "libx264")
+}
+
+test "validate_mux_request rejects shell invocations, path traversal, clock drift, and bad frames" {
+    let .Ok(plan) = try resolve_codec_plan(.Web, caps_all_hw(), false) else { assert(false); return }
+    let bad_inv = CodecInvocation {
+        program: "sh",
+        codec: "libx264",
+        hardware_accelerated: false,
+        container_ext: ".mp4",
+        pixel_format: "yuv420p",
+        audio_codec: "aac",
+        audio_sample_rate_hz: 48_000,
+        faststart: true,
+        args: ["-c", "echo pwned"],
+    }
+    let shell_res = try build_mux_argv(bad_inv, 1920, 1080, 60, .Rgba8, "a.wav", "out.mp4")
+    assert(shell_res is .Err(.InvalidInvocationArgs { .. }))
+
+    let frames = build_test_frames(2, 1920, 1080, 60, .Rgba8)
+    let audio = build_test_audio(1600)
+
+    // Path traversal rejected
+    let bad_path_req = MuxRequest {
+        plan: plan.clone(),
+        frames: frames.clone(),
+        audio: audio.clone(),
+        primary_staging_path: "../escape/out.mp4",
+    }
+    assert((try validate_mux_request(bad_path_req)) is .Err(.InvalidStagingPath { .. }))
+
+    // Empty frame stream rejected
+    let empty_req = MuxRequest {
+        plan: plan.clone(),
+        frames: [],
+        audio: audio.clone(),
+        primary_staging_path: "staging/out.mp4",
+    }
+    assert((try validate_mux_request(empty_req)) is .Err(.EmptyFrameStream))
+
+    // Clock mismatch rejected
+    let bad_clock_frames = frames.clone()
+    bad_clock_frames[1].timestamp_ns = 999_999
+    let clock_req = MuxRequest {
+        plan: plan.clone(),
+        frames: bad_clock_frames,
+        audio: audio.clone(),
+        primary_staging_path: "staging/out.mp4",
+    }
+    assert((try validate_mux_request(clock_req)) is .Err(.ClockMismatch { .. }))
+
+    // Missing WebM staging path rejected when WebM pass is planned
+    let .Ok(webm_plan) = try resolve_codec_plan(.Web, caps_all_hw(), true) else { assert(false); return }
+    let missing_webm_req = MuxRequest {
+        plan: webm_plan,
+        frames: frames,
+        audio: audio,
+        primary_staging_path: "staging/out.mp4",
+        webm_staging_path: .None,
+    }
+    assert((try validate_mux_request(missing_webm_req)) is .Err(.MissingWebmStagingPath))
+}
+
+test "mux_media_with_service executes primary + webm passes and cleans up derived wav" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubMuxSuccess } {
+        std.sys.Fs.make_dir_all("staging") catch { _ => { assert(false); return } }
+        let .Ok(plan) = try resolve_codec_plan(.Web, caps_all_hw(), true) else { assert(false); return }
+        let frames = build_test_frames(3, 1920, 1080, 60, .Rgba8)
+        let audio = build_test_audio(2400)
+        let req = MuxRequest {
+            plan: plan,
+            frames: frames,
+            audio: audio,
+            primary_staging_path: "staging/demo.mp4",
+            webm_staging_path: .Some("staging/demo.webm"),
+        }
+        let .Ok(res) = try mux_media_with_service(req) else { assert(false); return }
+        assert(res.preset == .Web)
+        assert(res.primary_codec == "h264_videotoolbox")
+        assert(res.primary_path == "staging/demo.mp4")
+        assert(res.primary_bytes == 4096)
+        assert(res.webm_codec == .Some("libvpx-vp9"))
+        assert(res.webm_path == .Some("staging/demo.webm"))
+        assert(res.webm_bytes == .Some(2048))
+        assert(res.frame_count == 3)
+        assert(res.audio_frames == 2400)
+        assert(res.encode_ms == 0)
+
+        // Derived temporary WAV must be cleaned up by defer.
+        let wav_exists = try std.sys.Fs.exists("staging/demo.mp4.audio.wav")
+        assert(wav_exists is .Ok(false))
+    }
+}
+
+test "mux_media_with_service bounds stderr diagnostics on encoder failure and cleans up wav" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubMuxFailureBoundedStderr } {
+        std.sys.Fs.make_dir_all("staging") catch { _ => { assert(false); return } }
+        let .Ok(plan) = try resolve_codec_plan(.Master, caps_all_hw(), false) else { assert(false); return }
+        let frames = build_test_frames(2, 1920, 1080, 60, .Rgba16Le)
+        let audio = build_test_audio(1600)
+        let req = MuxRequest {
+            plan: plan,
+            frames: frames,
+            audio: audio,
+            primary_staging_path: "staging/master.mp4",
+        }
+        let res = try mux_media_with_service(req)
+        match res {
+            .Err(.EncoderFailed { pass, exit_code, stderr }) => {
+                assert(pass == "primary")
+                assert(exit_code == 1)
+                assert(stderr.len() <= MAX_STDERR_BYTES)
+                assert(!stderr.is_empty())
+            },
+            _ => assert(false),
+        }
+        let wav_exists = try std.sys.Fs.exists("staging/master.mp4.audio.wav")
+        assert(wav_exists is .Ok(false))
+    }
+}
+
+test "MuxFrameCollector integrates with rasterise_frames for ordered frame delivery" {
+    provide { std.tasks.PoolTasks } {
+        let config = RasterConfig {
+            total_frames: 4,
+            fps: 60,
+            worker_count: 2,
+            max_in_flight: 2,
+        }
+        let collector = MuxFrameCollector.new()
+        let .Ok(stats) = try rasterise_frames<RawFrame, MuxFrameCollector>(
+            config,
+            |idx, t_ns| {
+                let bytes = Vec.filled(16u64, idx.to_u8())
+                .Ok(RawFrame {
+                    frame_index: idx,
+                    timestamp_ns: t_ns,
+                    width: 2,
+                    height: 2,
+                    pixel_format: .Rgba8,
+                    bytes: bytes,
+                })
+            },
+            mut collector,
+        ) else { assert(false); return }
+        assert(stats.completed_frames == 4)
+        assert(collector.frames.len() == 4)
+        assert(collector.frames[0].frame_index == 0)
+        assert(collector.frames[3].frame_index == 3)
+    }
+}
+
+test "mux_media fails closed under Process.Test without spawning native processes" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("staging") catch { _ => { assert(false); return } }
+        let .Ok(plan) = try resolve_codec_plan(.Web, caps_software_only(), false) else { assert(false); return }
+        let frames = build_test_frames(1, 1920, 1080, 60, .Rgba8)
+        let audio = build_test_audio(800)
+        let req = MuxRequest {
+            plan: plan,
+            frames: frames,
+            audio: audio,
+            primary_staging_path: "staging/test_denied.mp4",
+        }
+        let res = try mux_media(req)
+        assert(res is .Err(.IoFailure { .. }))
+    }
+}
