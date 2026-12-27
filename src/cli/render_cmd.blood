@@ -98,9 +98,117 @@ priv fn derive_bundle_name(sb: blooddotdemo.schema.Storyboard, explicit: Option<
     "demo"
 }
 
+priv struct PreparedRender {
+    pub request: blooddotdemo.encode.BundleRequest,
+    pub storyboard: blooddotdemo.schema.Storyboard,
+    pub timeline: blooddotdemo.timeline.Timeline,
+}
+
+/// Purely renders, AgX-grades, rescales (if preset dimensions differ from
+/// `sb.canvas`), and packs a storyboard frame into a `RawFrame` matching `spec`.
+priv fn render_storyboard_graded_raw_frame(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    spec: blooddotdemo.encode.FrameSpec,
+    frame_index: u64,
+    t_ns: u64,
+) -> std.Result<blooddotdemo.encode.RawFrame, str> {
+    if spec.width == 0 || spec.height == 0 {
+        return .Err("frame dimensions must be positive")
+    }
+    let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
+    let src_w = graded.width
+    let src_h = graded.height
+    if src_w == 0 || src_h == 0 {
+        return .Err("graded canvas dimensions must be positive")
+    }
+    let expected_src_bytes = std.u64.checked_mul(src_w * src_h, 4) catch {
+        std.Overflow => return .Err("graded canvas size overflow"),
+    }
+    if graded.pixels.len() < expected_src_bytes {
+        return .Err("graded framebuffer is smaller than expected")
+    }
+
+    let dst_w = spec.width.to_u64()
+    let dst_h = spec.height.to_u64()
+    if src_w == dst_w && src_h == dst_h && spec.pixel_format == .Rgba8 {
+        return .Ok(blooddotdemo.encode.RawFrame {
+            frame_index: frame_index,
+            timestamp_ns: t_ns,
+            width: spec.width,
+            height: spec.height,
+            pixel_format: .Rgba8,
+            bytes: graded.pixels,
+        })
+    }
+
+    let bpp = blooddotdemo.encode.RawPixelFormat.bytes_per_pixel(spec.pixel_format)
+    let px_count = std.u64.checked_mul(dst_w, dst_h) catch {
+        std.Overflow => return .Err("target frame dimensions overflow"),
+    }
+    let total_bytes = std.u64.checked_mul(px_count, bpp) catch {
+        std.Overflow => return .Err("target frame byte count overflows"),
+    }
+    let bytes = Vec.with_capacity<u8>(total_bytes)
+
+    let sx_lut = Vec.with_capacity<u64>(dst_w)
+    for dx in 0..dst_w {
+        sx_lut.push((dx * src_w) / dst_w)
+    }
+
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h
+        let src_row = sy * src_w
+        for dx in 0..dst_w {
+            let src_idx = (src_row + sx_lut[dx]) * 4
+            let r = graded.pixels[src_idx]
+            let g = graded.pixels[src_idx + 1]
+            let b = graded.pixels[src_idx + 2]
+            let a = graded.pixels[src_idx + 3]
+            match spec.pixel_format {
+                .Rgba8 => {
+                    bytes.push(r)
+                    bytes.push(g)
+                    bytes.push(b)
+                    bytes.push(a)
+                }
+                .Rgb24 => {
+                    bytes.push(r)
+                    bytes.push(g)
+                    bytes.push(b)
+                }
+                .Rgba16Le => {
+                    bytes.push(r)
+                    bytes.push(r)
+                    bytes.push(g)
+                    bytes.push(g)
+                    bytes.push(b)
+                    bytes.push(b)
+                    bytes.push(a)
+                    bytes.push(a)
+                }
+            }
+        }
+    }
+
+    .Ok(blooddotdemo.encode.RawFrame {
+        frame_index: frame_index,
+        timestamp_ns: t_ns,
+        width: spec.width,
+        height: spec.height,
+        pixel_format: spec.pixel_format,
+        bytes: bytes,
+    })
+}
+
 /// Builds a `BundleRequest` from a validated `Storyboard` and `CodecPlan`.
 priv fn build_render_bundle_request(
     sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
     codec_plan: blooddotdemo.encode.CodecPlan,
     output_dir: str,
     bundle_name: str,
@@ -110,7 +218,6 @@ priv fn build_render_bundle_request(
     export_srt_opt: Option<bool>,
     overwrite: bool,
 ) -> blooddotdemo.encode.BundleRequest fails { CliFailure } {
-    let (tl, _) = build_storyboard_timeline(sb)
     let spec = codec_plan.spec.clone()
     let total_ns = tl.total_duration_ns()
     let total_frames = std.num.max(
@@ -204,7 +311,7 @@ priv fn prepare_render_request(
     export_srt: Option<bool>,
     overwrite: bool,
     caps: blooddotdemo.encode.EncoderCapabilities,
-) -> blooddotdemo.encode.BundleRequest needs { std.sys.Fs } fails { CliFailure } {
+) -> PreparedRender needs { std.sys.Fs } fails { CliFailure } {
     let sb = load_storyboard_file(path)?
     let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
         e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
@@ -217,9 +324,11 @@ priv fn prepare_render_request(
             message: "no supported video encoder found (install ffmpeg with VideoToolbox or libx264)",
         },
     }
+    let (tl, _) = build_storyboard_timeline(sb)
     let bundle_name = derive_bundle_name(sb, name)
-    build_render_bundle_request(
+    let req = build_render_bundle_request(
         sb,
+        tl,
         codec_plan,
         root.canonical,
         bundle_name,
@@ -229,6 +338,11 @@ priv fn prepare_render_request(
         export_srt,
         overwrite,
     )?
+    PreparedRender {
+        request: req,
+        storyboard: sb,
+        timeline: tl,
+    }
 }
 
 priv fn render_telemetry_output(tel: blooddotdemo.encode.RenderTelemetry, json: bool) -> Output {
@@ -252,7 +366,7 @@ priv fn run_render_with_service(
     json: bool,
     caps: blooddotdemo.encode.EncoderCapabilities,
 ) -> Output needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    let req = prepare_render_request(
+    let prep = prepare_render_request(
         path,
         output_dir,
         name,
@@ -267,7 +381,15 @@ priv fn run_render_with_service(
         e => return cli_err(e.message, json),
     }
 
-    let tel = blooddotdemo.encode.render_bundle_with_service(req) catch {
+    let sb = prep.storyboard
+    let tl = prep.timeline
+    let frame_spec = prep.request.plan.frame_spec
+    let tel = blooddotdemo.encode.render_bundle_with_service_and_fn(
+        prep.request,
+        |frame_index, t_ns| {
+            render_storyboard_graded_raw_frame(sb, tl, frame_spec, frame_index, t_ns)
+        },
+    ) catch {
         e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
@@ -287,7 +409,7 @@ priv fn run_render(
     json: bool,
 ) -> Output needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let caps = blooddotdemo.encode.probe_encoders()
-    let req = prepare_render_request(
+    let prep = prepare_render_request(
         path,
         output_dir,
         name,
@@ -301,7 +423,15 @@ priv fn run_render(
     ) catch {
         e => return cli_err(e.message, json),
     }
-    let tel = blooddotdemo.encode.render_bundle(req) catch {
+    let sb = prep.storyboard
+    let tl = prep.timeline
+    let frame_spec = prep.request.plan.frame_spec
+    let tel = blooddotdemo.encode.render_bundle_with_fn(
+        prep.request,
+        |frame_index, t_ns| {
+            render_storyboard_graded_raw_frame(sb, tl, frame_spec, frame_index, t_ns)
+        },
+    ) catch {
         e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
