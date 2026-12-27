@@ -116,6 +116,8 @@ test "run_cli handles version, help, and usage error exit codes" {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
         MockCliCaptureHost,
         MockCliStdio,
     } {
@@ -141,6 +143,8 @@ test "doctor text and --json delegate to canonical environment probe" {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
         MockCliCaptureHost,
         MockCliStdio,
     } {
@@ -164,6 +168,8 @@ test "presets text and --json delegate to canonical preset catalogue" {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
         MockCliCaptureHost,
         MockCliStdio,
     } {
@@ -187,6 +193,8 @@ test "validate checks v2, v1, invalid storyboards, and missing files" {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
         MockCliCaptureHost,
         MockCliStdio,
     } {
@@ -230,6 +238,8 @@ test "scaffold writes stdout or non-clobbering file unless --force is passed" {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
         MockCliCaptureHost,
         MockCliStdio,
     } {

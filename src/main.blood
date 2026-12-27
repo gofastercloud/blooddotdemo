@@ -25,7 +25,7 @@ priv fn dispatch_args(args: Vec<str>) -> (u8, str) {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.Unsafe } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks } {
         provide { CaptureHost.Native } {
             let out = blooddotdemo.cli.run_cli(std.os.args())
             if !out.stdout.is_empty() {

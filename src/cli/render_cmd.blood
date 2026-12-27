@@ -1,0 +1,377 @@
+/// CLI handlers for `plan-media` and `render`.
+///
+/// Layer 5 CLI module (`blooddotdemo.cli`). Delegates SHA-256 media manifest
+/// planning to `blooddotdemo.media` and parallel frame rasterisation, muxing,
+/// poster PNG emission, `.vtt`/`.srt` captions, and atomic non-clobbering
+/// bundle publication to `blooddotdemo.encode`, while enforcing `--output-dir`
+/// canonical path confinement.
+namespace blooddotdemo.cli
+
+/// JSON payload emitted by `blood-demo plan-media --json`.
+@derive(Eq, std.Json)
+pub struct PlanMediaCliOutput {
+    pub manifest: blooddotdemo.media.Manifest,
+    pub written_path: Option<str>,
+}
+
+priv fn format_publish_error(e: blooddotdemo.encode.PublishError) -> str {
+    match e {
+        .EmptyOutputDir => "output_dir must not be empty",
+        .InvalidPath { path, reason } => "invalid path \"${path}\": ${reason}",
+        .PathTraversal { path } => "path traversal rejected: \"${path}\"",
+        .AbsoluteEscape { path } => "out-of-root absolute path rejected: \"${path}\"",
+        .SymlinkEscape { path, resolved } => "symlink escape rejected for \"${path}\" -> \"${resolved}\"",
+        .DuplicateTarget { path } => "duplicate target path: \"${path}\"",
+        .TargetCollision { target_path, .. } => {
+            "refusing to overwrite existing output without --overwrite: \"${target_path}\""
+        },
+        .MissingStagedFile { path } => "missing staged file: \"${path}\"",
+        .IoFailure { operation, path, message } => {
+            "I/O failure during ${operation} on \"${path}\": ${message}"
+        },
+    }
+}
+
+priv fn format_pipeline_error(e: blooddotdemo.encode.PipelineError) -> str {
+    match e {
+        .InvalidConfig { reason } => "invalid render configuration: ${reason}",
+        .InvalidCaptionCue { index, reason } => "invalid caption cue ${index}: ${reason}",
+        .FrameRenderFailed { frame_index, message } => "frame f${frame_index} failed: ${message}",
+        .InvalidFrame { reason } => "invalid frame: ${reason}",
+        .Raster(_) => "parallel frame rasterisation failed",
+        .Mux(_) => "media muxing failed",
+        .Publish(pe) => format_publish_error(pe),
+        .IoFailure { operation, path, message } => {
+            "I/O failure during ${operation} on \"${path}\": ${message}"
+        },
+    }
+}
+
+priv fn format_plan_media_text(manifest: blooddotdemo.media.Manifest, written_path: Option<str>) -> str {
+    let hits: u64 = 0
+    for i in 0..manifest.assets.len() {
+        if manifest.assets[i].cached {
+            hits += 1
+        }
+    }
+    let misses = manifest.assets.len() - hits
+    let out = "media manifest (${manifest.schema}): ${manifest.assets.len()} asset(s), cache_hits=${hits}, cache_misses=${misses}\n"
+    out.push("cache_root: ${manifest.cache_root}\n")
+    for i in 0..manifest.assets.len() {
+        let a = manifest.assets[i]
+        let status = if a.cached { "hit" } else { "miss" }
+        out.push("  [${status}] ${a.id} sha256=${a.sha256} -> ${a.target_path}\n")
+    }
+    if written_path is .Some(wp) {
+        out.push("wrote manifest to ${wp}\n")
+    }
+    out
+}
+
+/// Runs `blood-demo plan-media <storyboard.json> [--output-dir <dir>] [--out <path>] [--overwrite] [--json]`.
+priv fn run_plan_media(
+    path: str,
+    output_dir: str,
+    out_path: Option<str>,
+    overwrite: bool,
+    json: bool,
+) -> Output needs { std.sys.Fs } {
+    let sb = load_storyboard_file(path) catch { e => return cli_err(e.message, json) }
+    let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
+        e => return cli_err(blooddotdemo.mcp.ConfinementError.message(e), json),
+    }
+
+    let opts = blooddotdemo.media.ManifestOptions {
+        cache_root: root.canonical.clone(),
+        narration_model: blooddotdemo.media.DEFAULT_NARRATION_MODEL,
+        narration_voice: blooddotdemo.media.DEFAULT_NARRATION_VOICE,
+        narration_speed: blooddotdemo.media.DEFAULT_NARRATION_SPEED,
+        music_model: blooddotdemo.media.DEFAULT_MUSIC_MODEL,
+        music_prompt: .None,
+        music_duration_sec: .None,
+    }
+    let manifest = blooddotdemo.media.plan_storyboard_media(sb, opts) catch {
+        e => return cli_err("media planning failed: ${e.message}", json),
+    }
+
+    let written_path: Option<str> = match out_path {
+        .Some(rel) => {
+            let pretty = std.json.format_pretty(std.json.encode(manifest)) catch {
+                std.json.Bad { .. } => std.json.encode(manifest),
+            }
+            let payload = if pretty.ends_with("\n") { pretty } else { "${pretty}\n" }
+            let target = root.write_text_atomic(rel, payload, overwrite) catch {
+                e => return cli_err(blooddotdemo.mcp.ConfinementError.message(e), json),
+            }
+            .Some(target)
+        },
+        .None => .None,
+    }
+
+    if json {
+        let out = PlanMediaCliOutput {
+            manifest: manifest,
+            written_path: written_path,
+        }
+        return ok_out("${std.json.encode(out)}\n")
+    }
+    ok_out(format_plan_media_text(manifest, written_path))
+}
+
+priv fn resolve_delivery_preset(
+    sb: blooddotdemo.schema.Storyboard,
+    preset_override: Option<str>,
+) -> blooddotdemo.encode.DeliveryPreset {
+    match preset_override {
+        .Some(p) => {
+            if p == "master" { return .Master }
+            if p == "social-9x16" { return .Social9x16 }
+            if p == "prores" { return .ProRes }
+            .Web
+        },
+        .None => blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export),
+    }
+}
+
+priv fn extract_caption_cues(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+) -> Vec<blooddotdemo.encode.CaptionCue> {
+    let cues: Vec<blooddotdemo.encode.CaptionCue> = []
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
+        if sb.scenes[i].narration is .Some(text) {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() && dur_ns > 0 {
+                cues.push(blooddotdemo.encode.CaptionCue {
+                    start_ns: cursor_ns,
+                    end_ns: std.u64.saturating_add(cursor_ns, dur_ns),
+                    text: trimmed,
+                })
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+    }
+    cues
+}
+
+priv fn derive_bundle_name(sb: blooddotdemo.schema.Storyboard, explicit: Option<str>) -> str {
+    if explicit is .Some(n) {
+        return n.clone()
+    }
+    if sb.title is .Some(t) {
+        let clean = t.trim().replace(" ", "-").replace("/", "-").replace("\\", "-")
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            return clean
+        }
+    }
+    "demo"
+}
+
+/// Builds a `BundleRequest` from a validated `Storyboard` and `CodecPlan`.
+priv fn build_render_bundle_request(
+    sb: blooddotdemo.schema.Storyboard,
+    codec_plan: blooddotdemo.encode.CodecPlan,
+    output_dir: str,
+    bundle_name: str,
+    poster_at: Option<str>,
+    emit_poster: bool,
+    export_vtt_opt: Option<bool>,
+    export_srt_opt: Option<bool>,
+    overwrite: bool,
+) -> blooddotdemo.encode.BundleRequest fails { CliFailure } {
+    let (tl, _) = build_storyboard_timeline(sb)
+    let spec = codec_plan.spec.clone()
+    let total_ns = tl.total_duration_ns()
+    let total_frames = std.num.max(
+        1,
+        std.f64.round((total_ns.to_f64() * spec.fps.to_f64()) / 1_000_000_000.0).to_u64(),
+    )
+
+    let poster_time_ns: Option<u64> = match poster_at {
+        .Some(sel_raw) => {
+            let sel = blooddotdemo.verify.parse_time_selector(
+                sel_raw,
+                spec.fps.to_u64(),
+                .Some(total_frames),
+            ) catch {
+                _ => fail CliFailure { message: "invalid --poster-at selector \"${sel_raw}\"" },
+            }
+            .Some(sel.t_ns)
+        },
+        .None => .None,
+    }
+
+    let audio_frames = std.num.max(
+        1,
+        std.f64.round((total_ns.to_f64() * 48_000.0) / 1_000_000_000.0).to_u64(),
+    )
+    let audio = blooddotdemo.StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: audio_frames,
+        left: Vec.filled(audio_frames, 0.0),
+        right: Vec.filled(audio_frames, 0.0),
+    }
+
+    let export_vtt = export_vtt_opt ?? sb.captions.enabled
+    let export_srt = export_srt_opt ?? sb.captions.enabled
+    let captions = extract_caption_cues(sb, tl)
+
+    let plan = blooddotdemo.encode.RenderPlan {
+        codec: codec_plan.clone(),
+        frame_spec: blooddotdemo.encode.FrameSpec {
+            width: spec.width,
+            height: spec.height,
+            fps: spec.fps,
+            pixel_format: .Rgba8,
+            seed: 1,
+        },
+        total_frames: total_frames,
+        worker_count: 4,
+        max_in_flight: 8,
+        audio: audio,
+        peak_lufs: -14.0,
+        captions: captions,
+        export_vtt: export_vtt,
+        export_srt: export_srt,
+    }
+
+    blooddotdemo.encode.BundleRequest {
+        plan: plan,
+        output_dir: output_dir.clone(),
+        bundle_name: bundle_name.clone(),
+        poster_time_ns: poster_time_ns,
+        overwrite: overwrite,
+        emit_poster: emit_poster,
+        stage_tag: "stage",
+        recovery_tag: "clot-recovery",
+    }
+}
+
+priv fn format_render_text(tel: blooddotdemo.encode.RenderTelemetry) -> str {
+    let out = "rendered ${tel.frames} frame(s) @ ${tel.fps} fps in ${tel.wall_ms} ms (${tel.output_bytes} bytes)\n"
+    out.push("video: ${tel.paths.video}\n")
+    if tel.paths.poster is .Some(p) {
+        out.push("poster: ${p}\n")
+    }
+    if tel.paths.vtt is .Some(v) {
+        out.push("vtt: ${v}\n")
+    }
+    if tel.paths.srt is .Some(s) {
+        out.push("srt: ${s}\n")
+    }
+    out
+}
+
+priv fn prepare_render_request(
+    path: str,
+    output_dir: str,
+    name: Option<str>,
+    preset_override: Option<str>,
+    poster_at: Option<str>,
+    emit_poster: bool,
+    export_vtt: Option<bool>,
+    export_srt: Option<bool>,
+    overwrite: bool,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+) -> blooddotdemo.encode.BundleRequest needs { std.sys.Fs } fails { CliFailure } {
+    let sb = load_storyboard_file(path)?
+    let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
+        e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
+    }
+    let preset = resolve_delivery_preset(sb, preset_override)
+    let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, false) catch {
+        _ => fail CliFailure {
+            message: "no supported video encoder found (install ffmpeg with VideoToolbox or libx264)",
+        },
+    }
+    let bundle_name = derive_bundle_name(sb, name)
+    build_render_bundle_request(
+        sb,
+        codec_plan,
+        root.canonical,
+        bundle_name,
+        poster_at,
+        emit_poster,
+        export_vtt,
+        export_srt,
+        overwrite,
+    )?
+}
+
+priv fn render_telemetry_output(tel: blooddotdemo.encode.RenderTelemetry, json: bool) -> Output {
+    if json {
+        return ok_out("${blooddotdemo.encode.telemetry_to_json(tel)}\n")
+    }
+    ok_out(format_render_text(tel))
+}
+
+/// Runs `blood-demo render` using an explicit `MuxProcess` service layer.
+priv fn run_render_with_service(
+    path: str,
+    output_dir: str,
+    name: Option<str>,
+    preset_override: Option<str>,
+    poster_at: Option<str>,
+    emit_poster: bool,
+    export_vtt: Option<bool>,
+    export_srt: Option<bool>,
+    overwrite: bool,
+    json: bool,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+) -> Output needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let req = prepare_render_request(
+        path,
+        output_dir,
+        name,
+        preset_override,
+        poster_at,
+        emit_poster,
+        export_vtt,
+        export_srt,
+        overwrite,
+        caps,
+    ) catch {
+        e => return cli_err(e.message, json),
+    }
+
+    let tel = blooddotdemo.encode.render_bundle_with_service(req) catch {
+        e => return cli_err(format_pipeline_error(e), json),
+    }
+    render_telemetry_output(tel, json)
+}
+
+/// Runs `blood-demo render <storyboard.json> ...` with host encoder probing and `ffmpeg` muxing.
+priv fn run_render(
+    path: str,
+    output_dir: str,
+    name: Option<str>,
+    preset_override: Option<str>,
+    poster_at: Option<str>,
+    emit_poster: bool,
+    export_vtt: Option<bool>,
+    export_srt: Option<bool>,
+    overwrite: bool,
+    json: bool,
+) -> Output needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let caps = blooddotdemo.encode.probe_encoders()
+    let req = prepare_render_request(
+        path,
+        output_dir,
+        name,
+        preset_override,
+        poster_at,
+        emit_poster,
+        export_vtt,
+        export_srt,
+        overwrite,
+        caps,
+    ) catch {
+        e => return cli_err(e.message, json),
+    }
+    let tel = blooddotdemo.encode.render_bundle(req) catch {
+        e => return cli_err(format_pipeline_error(e), json),
+    }
+    render_telemetry_output(tel, json)
+}
