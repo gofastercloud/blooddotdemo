@@ -453,3 +453,86 @@ test "steps_from_timeline maps Timeline scenes into padded NarrationSchedule" {
     assert(sched.steps[1].start_ns == 1_000_000_000)
     assert(sched.steps[1].end_ns == 1_500_000_000)
 }
+
+test "extract_storyboard_narration_schedule trims scene narration, skips empty/zero-dur, and falls back to audio" {
+    let sb = blooddotdemo.schema.Storyboard.default()
+    sb.scenes.push(blooddotdemo.schema.Scene {
+        id: .Some("s0"),
+        kind: .Card {
+            title: "A",
+            subtitle: .None,
+            badge: .None,
+            body: .None,
+        },
+        duration_beats: 1.0,
+        stage: blooddotdemo.schema.StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: blooddotdemo.schema.Transition.default(),
+        pip: .None,
+        narration: .Some("   "),
+    })
+    sb.scenes.push(blooddotdemo.schema.Scene {
+        id: .Some("s1"),
+        kind: .Card {
+            title: "B",
+            subtitle: .None,
+            badge: .None,
+            body: .None,
+        },
+        duration_beats: 2.0,
+        stage: blooddotdemo.schema.StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: blooddotdemo.schema.Transition.default(),
+        pip: .None,
+        narration: .Some("  Hello   "),
+    })
+
+    let tl = blooddotdemo.timeline.Timeline {
+        fps: 60,
+        bpm: 120,
+        scenes: [
+            blooddotdemo.timeline.SceneEntry {
+                id: "s0",
+                duration_ns: 500_000_000,
+                hold_duration_ns: 0,
+                transition_in_kind: .Cut,
+                transition_in_ns: 0,
+            },
+            blooddotdemo.timeline.SceneEntry {
+                id: "s1",
+                duration_ns: 1_000_000_000,
+                hold_duration_ns: 0,
+                transition_in_kind: .Cut,
+                transition_in_ns: 0,
+            },
+        ],
+        beat_markers: [],
+        cues: [],
+    }
+    let sched = extract_storyboard_narration_schedule(sb, tl)
+    assert(sched.cues.len() == 1)
+    assert(sched.cues[0].step_id == "s1")
+    assert(sched.cues[0].start_ns == 500_000_000)
+    assert(sched.cues[0].end_ns == 1_500_000_000)
+    assert(sched.cues[0].text == .Some("Hello"))
+
+    let sb_fb = blooddotdemo.schema.Storyboard.default()
+    sb_fb.audio.narration = .Some(blooddotdemo.schema.NarrationConfig {
+        path: .None,
+        text: .Some("  Fallback cue  "),
+        voice: .None,
+        gain_db: 0.0,
+    })
+    let sched_fb = extract_storyboard_narration_schedule(sb_fb, tl)
+    assert(sched_fb.cues.len() == 1)
+    assert(sched_fb.cues[0].step_id == "narration")
+    assert(sched_fb.cues[0].start_ns == 0)
+    assert(sched_fb.cues[0].end_ns == 1_500_000_000)
+    assert(sched_fb.cues[0].text == .Some("Fallback cue"))
+}

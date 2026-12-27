@@ -751,35 +751,15 @@ pub fn extract_caption_cues(
     sb: blooddotdemo.schema.Storyboard,
     tl: blooddotdemo.timeline.Timeline,
 ) -> Vec<CaptionCue> {
+    let schedule = blooddotdemo.media.extract_storyboard_narration_schedule(sb, tl)
     let cues: Vec<CaptionCue> = []
-    let cursor_ns: u64 = 0
-    for i in 0..sb.scenes.len() {
-        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
-        if sb.scenes[i].narration is .Some(text) {
-            let trimmed = text.trim()
-            if !trimmed.is_empty() && dur_ns > 0 {
-                cues.push(CaptionCue {
-                    start_ns: cursor_ns,
-                    end_ns: std.u64.saturating_add(cursor_ns, dur_ns),
-                    text: trimmed,
-                })
-            }
-        }
-        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
-    }
-    if cues.is_empty() {
-        if sb.audio.narration is .Some(n) {
-            if n.text is .Some(text) {
-                let trimmed = text.trim()
-                let total_ns = tl.total_duration_ns()
-                if !trimmed.is_empty() && total_ns > 0 {
-                    cues.push(CaptionCue {
-                        start_ns: 0,
-                        end_ns: total_ns,
-                        text: trimmed,
-                    })
-                }
-            }
+    for cue in schedule.cues {
+        if cue.text is .Some(text) {
+            cues.push(CaptionCue {
+                start_ns: cue.start_ns,
+                end_ns: cue.end_ns,
+                text: text.clone(),
+            })
         }
     }
     cues

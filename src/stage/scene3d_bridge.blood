@@ -60,15 +60,18 @@ priv fn validate_exposure(exposure: f64) -> f64 fails { StageError } {
     exposure
 }
 
-priv fn validate_linear_buffer(buf: LinearBuffer) -> u64 fails { StageError } {
-    if buf.width == 0 || buf.height == 0 || buf.width > std.u64.MAX / buf.height {
-        fail .InvalidDimensions
+/// Validates non-zero `width x height` dimensions without u64 overflow, raising `StageError.InvalidDimensions`.
+pub fn validate_buffer_dims(width: u64, height: u64) -> u64 fails { StageError } {
+    checked_pixel_count(width, height) catch {
+        _ => fail .InvalidDimensions,
     }
-    let count = buf.width * buf.height
-    if buf.pixels.len() != count {
-        fail .InvalidDimensions
+}
+
+/// Validates `buf` dimensions and pixel-buffer length, raising `StageError.InvalidDimensions`.
+pub fn validate_linear_buffer(buf: LinearBuffer) -> u64 fails { StageError } {
+    validate_linear_buffer_counts(buf) catch {
+        _ => fail .InvalidDimensions,
     }
-    count
 }
 
 priv fn validate_hdr_frame(frame: blooddotdemo.scene3d.trace.HdrFrame) -> u64 fails { StageError } {
@@ -168,23 +171,55 @@ pub fn hdr_frame_to_linear_buffer(
     }
 }
 
-/// Converts a stage `LinearBuffer` into a `blooddotdemo.render.LinearCanvas`
-/// for shared AgX tone-mapping and sRGB output.
+/// Converts a straight-alpha stage `LinearBuffer` into a premultiplied
+/// `blooddotdemo.render.LinearCanvas` for shared AgX tone-mapping and sRGB output.
 //bsq:future-use gofastercloud/blooddotdemo#140
 pub fn linear_buffer_to_canvas(buf: LinearBuffer) -> blooddotdemo.render.LinearCanvas fails { StageError } {
     let count = validate_linear_buffer(buf)?
     let pixels: Vec<blooddotdemo.render.LinearRgba> = Vec.with_capacity(count)
     for i in 0..count {
         let px = buf.pixels[i]
-        let r = if std.f64.is_finite(px.r) && px.r > 0.0 { px.r.to_f32() } else { 0.0 }
-        let g = if std.f64.is_finite(px.g) && px.g > 0.0 { px.g.to_f32() } else { 0.0 }
-        let b = if std.f64.is_finite(px.b) && px.b > 0.0 { px.b.to_f32() } else { 0.0 }
-        let a = if std.f64.is_finite(px.a) { std.f64.clamp(px.a, 0.0, 1.0).to_f32() } else { 0.0 }
-        pixels.push(blooddotdemo.render.LinearRgba { r: r, g: g, b: b, a: a })
+        let a = if std.f64.is_finite(px.a) { std.f64.clamp(px.a, 0.0, 1.0) } else { 0.0 }
+        if a <= 1.0e-6 {
+            pixels.push(blooddotdemo.render.LinearRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+        } else {
+            let r = if std.f64.is_finite(px.r) && px.r > 0.0 { (px.r * a).to_f32() } else { 0.0 }
+            let g = if std.f64.is_finite(px.g) && px.g > 0.0 { (px.g * a).to_f32() } else { 0.0 }
+            let b = if std.f64.is_finite(px.b) && px.b > 0.0 { (px.b * a).to_f32() } else { 0.0 }
+            pixels.push(blooddotdemo.render.LinearRgba { r: r, g: g, b: b, a: a.to_f32() })
+        }
     }
     blooddotdemo.render.LinearCanvas {
         width: buf.width,
         height: buf.height,
+        pixels: pixels,
+    }
+}
+
+/// Converts a premultiplied `blooddotdemo.render.LinearCanvas` into a
+/// straight-alpha stage `LinearBuffer` (inverse of `linear_buffer_to_canvas`).
+pub fn canvas_to_linear_buffer(canvas: blooddotdemo.render.LinearCanvas) -> LinearBuffer fails { StageError } {
+    let count = validate_buffer_dims(canvas.width, canvas.height)?
+    if canvas.pixels.len() != count {
+        fail .InvalidDimensions
+    }
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(count)
+    for i in 0..count {
+        let px = canvas.pixels[i]
+        let a = if std.f32.is_finite(px.a) { std.f32.clamp(px.a, 0.0, 1.0).to_f64() } else { 0.0 }
+        if a <= 1.0e-6 {
+            pixels.push(LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+        } else {
+            let inv_a = 1.0 / a
+            let r = if std.f32.is_finite(px.r) && px.r > 0.0 { px.r.to_f64() * inv_a } else { 0.0 }
+            let g = if std.f32.is_finite(px.g) && px.g > 0.0 { px.g.to_f64() * inv_a } else { 0.0 }
+            let b = if std.f32.is_finite(px.b) && px.b > 0.0 { px.b.to_f64() * inv_a } else { 0.0 }
+            pixels.push(LinearPixel { r: r, g: g, b: b, a: a })
+        }
+    }
+    LinearBuffer {
+        width: canvas.width,
+        height: canvas.height,
         pixels: pixels,
     }
 }

@@ -91,15 +91,6 @@ priv fn validate_scene_header(scene: StageScene) -> () fails { StageError } {
     }
 }
 
-priv fn clone_buffer(buf: LinearBuffer) -> LinearBuffer {
-    let pixels: Vec<LinearPixel> = [px for px in buf.pixels]
-    LinearBuffer {
-        width: buf.width,
-        height: buf.height,
-        pixels: pixels,
-    }
-}
-
 priv fn buffer_peak_luminance(buf: LinearBuffer) -> f64 {
     let peak: f64 = 0.0
     for i in 0..buf.pixels.len() {
@@ -518,7 +509,7 @@ pub fn compose_stage_frame(
     let blurred_slabs: Vec<LinearBuffer> = Vec.with_capacity(scene.slabs.len())
     for i in 0..scene.slabs.len() {
         let slab = scene.slabs[i]
-        let blurred = apply_privacy_blurs(clone_buffer(slab.plate), slab.privacy_rects) catch {
+        let blurred = apply_privacy_blurs(clone_linear_buffer(slab.plate), slab.privacy_rects) catch {
             e => fail .Privacy(e)
         }
         blurred_slabs.push(move blurred)
@@ -527,7 +518,7 @@ pub fn compose_stage_frame(
     let blurred_pips: Vec<LinearBuffer> = Vec.with_capacity(scene.pips.len())
     for i in 0..scene.pips.len() {
         let p = scene.pips[i]
-        let blurred = apply_privacy_blurs(clone_buffer(p.source), p.privacy_rects) catch {
+        let blurred = apply_privacy_blurs(clone_linear_buffer(p.source), p.privacy_rects) catch {
             e => fail .Privacy(e)
         }
         blurred_pips.push(move blurred)

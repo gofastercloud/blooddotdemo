@@ -184,6 +184,31 @@ test "scene3d hero frame evaluates bit-identically in any order and grades via A
     }
 }
 
+test "linear_buffer_to_canvas and canvas_to_linear_buffer round-trip translucent pixels" {
+    let buf = LinearBuffer {
+        width: 2,
+        height: 1,
+        pixels: [
+            LinearPixel { r: 0.8, g: 0.4, b: 0.2, a: 0.5 },
+            LinearPixel { r: 0.9, g: 0.7, b: 0.5, a: 0.0 },
+        ],
+    }
+    let canvas = linear_buffer_to_canvas(buf)?
+    // Premultiplied in LinearCanvas: 0.8 * 0.5 = 0.4, 0.4 * 0.5 = 0.2, 0.2 * 0.5 = 0.1
+    assert(std.f32.abs(canvas.pixels[0].r - 0.4) < 1.0e-5)
+    assert(std.f32.abs(canvas.pixels[0].g - 0.2) < 1.0e-5)
+    assert(std.f32.abs(canvas.pixels[0].b - 0.1) < 1.0e-5)
+    assert(std.f32.abs(canvas.pixels[0].a - 0.5) < 1.0e-5)
+    assert(canvas.pixels[1].r == 0.0 && canvas.pixels[1].g == 0.0 && canvas.pixels[1].b == 0.0 && canvas.pixels[1].a == 0.0)
+
+    let round_tripped = canvas_to_linear_buffer(canvas)?
+    assert(std.f64.abs(round_tripped.pixels[0].r - 0.8) < 1.0e-5)
+    assert(std.f64.abs(round_tripped.pixels[0].g - 0.4) < 1.0e-5)
+    assert(std.f64.abs(round_tripped.pixels[0].b - 0.2) < 1.0e-5)
+    assert(std.f64.abs(round_tripped.pixels[0].a - 0.5) < 1.0e-5)
+    assert(round_tripped.pixels[1].r == 0.0 && round_tripped.pixels[1].g == 0.0 && round_tripped.pixels[1].b == 0.0 && round_tripped.pixels[1].a == 0.0)
+}
+
 test "hdr_frame_to_linear_canvas applies optional denoising and fails closed on bad inputs" {
     provide { std.tasks.PoolTasks } {
         let hero = make_test_hero(8, 8, 1)
@@ -366,4 +391,13 @@ test "examples/hero-3d-launch.json validates cleanly and passes verify_sequence 
         assert(report.error_count == 0)
         assert(report.warning_count == 0)
     }
+}
+
+test "validate_buffer_dims and validate_linear_buffer reject invalid dimensions and length mismatches" {
+    assert(validate_buffer_dims(3, 4)? == 12)
+    assert((try validate_buffer_dims(0, 4)) is .Err(.InvalidDimensions))
+    assert((try validate_buffer_dims(std.u64.MAX, 2)) is .Err(.InvalidDimensions))
+
+    let bad_len = LinearBuffer { width: 2, height: 2, pixels: [] }
+    assert((try validate_linear_buffer(bad_len)) is .Err(.InvalidDimensions))
 }
