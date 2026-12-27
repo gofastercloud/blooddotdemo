@@ -1,0 +1,369 @@
+/// Unit tests for visual inspection helpers (`--at`, `--inspect`, `--pick`,
+/// `--still`, `--beats`, `--sheet`, and atomic non-destructive writes).
+namespace blooddotdemo.verify
+
+priv fn sample_timeline() -> blooddotdemo.timeline.Timeline {
+    blooddotdemo.timeline.Timeline {
+        fps: 60,
+        bpm: 120,
+        scenes: [
+            blooddotdemo.timeline.SceneEntry {
+                id: "intro",
+                duration_ns: 1_000_000_000,
+                hold_duration_ns: 250_000_000,
+                transition_in_kind: .Cut,
+                transition_in_ns: 0,
+            },
+            blooddotdemo.timeline.SceneEntry {
+                id: "main",
+                duration_ns: 1_000_000_000,
+                hold_duration_ns: 0,
+                transition_in_kind: .Dissolve,
+                transition_in_ns: 250_000_000,
+            },
+        ],
+        beat_markers: [
+            blooddotdemo.timeline.BeatMarker { label: "b0", t_ns: 0, beat: 0 },
+            blooddotdemo.timeline.BeatMarker { label: "b1", t_ns: 500_000_000, beat: 1 },
+            blooddotdemo.timeline.BeatMarker { label: "b2", t_ns: 1_000_000_000, beat: 2 },
+        ],
+        cues: [
+            blooddotdemo.timeline.CueSpan { id: "cue-hero", start_ns: 0, end_ns: 1_200_000_000 },
+        ],
+    }
+}
+
+priv fn default_camera() -> blooddotdemo.CameraState {
+    blooddotdemo.CameraState {
+        pan_x: 12.5,
+        pan_y: -4.0,
+        zoom: 1.25,
+        dolly: 0.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        focus_depth: 1.0,
+        vx: 0.0,
+        vy: 0.0,
+        vzoom: 0.0,
+        vdolly: 0.0,
+        angular_vx: 0.0,
+        angular_vy: 0.0,
+        linear_speed: 0.0,
+        angular_speed: 0.0,
+    }
+}
+
+priv fn new_gradient_canvas(frame_index: u64, w: u64, h: u64) -> blooddotdemo.render.LinearCanvas {
+    let pixels: Vec<blooddotdemo.render.LinearRgba> = Vec.with_capacity(w * h)
+    let shift = (frame_index % 60).to_f32() / 120.0
+    for y in 0..h {
+        for x in 0..w {
+            let r = std.f32.clamp((x.to_f32() / w.to_f32()) * 0.5 + shift, 0.0, 1.0)
+            let g = std.f32.clamp(y.to_f32() / h.to_f32(), 0.0, 1.0)
+            let b = 0.25
+            pixels.push(blooddotdemo.render.LinearRgba { r: r, g: g, b: b, a: 1.0 })
+        }
+    }
+    blooddotdemo.render.LinearCanvas { width: w, height: h, pixels: pixels }
+}
+
+priv fn assert_valid_png_header(bytes: Vec<u8>, expected_w: u32, expected_h: u32) {
+    assert(bytes.len() > 33)
+    // PNG magic signature
+    assert(bytes[0] == 137)
+    assert(bytes[1] == 80)
+    assert(bytes[2] == 78)
+    assert(bytes[3] == 71)
+    assert(bytes[4] == 13)
+    assert(bytes[5] == 10)
+    assert(bytes[6] == 26)
+    assert(bytes[7] == 10)
+    // IHDR chunk type at bytes 12..16
+    assert(bytes[12] == 73)
+    assert(bytes[13] == 72)
+    assert(bytes[14] == 68)
+    assert(bytes[15] == 82)
+    // IHDR width & height big-endian
+    let w = (bytes[16].to_u32() << 24)
+        | (bytes[17].to_u32() << 16)
+        | (bytes[18].to_u32() << 8)
+        | bytes[19].to_u32()
+    let h = (bytes[20].to_u32() << 24)
+        | (bytes[21].to_u32() << 16)
+        | (bytes[22].to_u32() << 8)
+        | bytes[23].to_u32()
+    assert(w == expected_w)
+    assert(h == expected_h)
+}
+
+test "time selector parsing supports fN, seconds, milliseconds, and MM:SS.mmm" {
+    let s_frame = parse_time_selector("f30", 60, .Some(120)) catch { _ => { assert(false); return } }
+    assert(s_frame.frame_index == 30)
+    assert(s_frame.t_ns == 500_000_000)
+
+    let s_sec = parse_time_selector("1.5s", 60, .Some(120)) catch { _ => { assert(false); return } }
+    assert(s_sec.frame_index == 90)
+    assert(s_sec.t_ns == 1_500_000_000)
+
+    let s_ms = parse_time_selector("1500ms", 60, .Some(120)) catch { _ => { assert(false); return } }
+    assert(s_ms.frame_index == 90)
+    assert(s_ms.t_ns == 1_500_000_000)
+
+    let s_mmss = parse_time_selector("00:01.500", 60, .Some(120)) catch { _ => { assert(false); return } }
+    assert(s_mmss.frame_index == 90)
+    assert(s_mmss.t_ns == 1_500_000_000)
+}
+
+test "time selector parsing fails closed on negative, malformed, and out-of-range inputs" {
+    let neg_s = try parse_time_selector("-1.0s", 60, .None)
+    assert(neg_s.is_err())
+
+    let neg_f = try parse_time_selector("f-2", 60, .None)
+    assert(neg_f.is_err())
+
+    let bad_sec = try parse_time_selector("01:60.000", 60, .None)
+    assert(bad_sec.is_err())
+
+    let bad_fmt = try parse_time_selector("not-a-time", 60, .None)
+    assert(bad_fmt.is_err())
+
+    let zero_fps = try parse_time_selector("f0", 0, .None)
+    assert(zero_fps.is_err())
+
+    let oor = try parse_time_selector("f120", 60, .Some(120))
+    assert(oor.is_err())
+}
+
+test "inspect_frame and --pick return accurate pixel samples and reject out-of-bounds" {
+    let tl = sample_timeline()
+    let cam = default_camera()
+    let snap = LayoutSnapshot {
+        frame_index: 30,
+        t_ns: 500_000_000,
+        viewport_w: 16,
+        viewport_h: 16,
+        scene_id: "intro",
+        boxes: [
+            LayoutBox {
+                id: "hero",
+                kind: .Text,
+                parent_id: .None,
+                group_id: .None,
+                bounds: BoxBounds { min_x: 2.0, min_y: 2.0, max_x: 12.0, max_y: 6.0 },
+            },
+        ],
+        visual_hash: .None,
+    }
+
+    let coord = parse_pick_coord("4, 8") catch { _ => { assert(false); return } }
+    assert(coord.x == 4 && coord.y == 8)
+
+    let sel = parse_time_selector("f30", 60, .Some(120)) catch { _ => { assert(false); return } }
+    let canvas = new_gradient_canvas(30, 16, 16)
+    let insp = inspect_frame(sel, tl, cam, snap, .Some(canvas), .LinearClamp, .Some(coord)) catch {
+        _ => { assert(false); return }
+    }
+
+    assert(insp.frame_index == 30)
+    assert(insp.t_ns == 500_000_000)
+    assert(insp.metadata.active_scene == "intro")
+    assert(insp.metadata.beat == 1)
+    assert(insp.metadata.active_cues.len() == 1)
+    assert(insp.metadata.matching_markers.len() == 1)
+    assert(insp.camera.zoom == 1.25)
+    assert(insp.layout.boxes.len() == 1)
+
+    let .Some(picked) = insp.pick else {
+        assert(false)
+        return
+    }
+    assert(picked.x == 4 && picked.y == 8)
+    assert(picked.srgb.a == 255)
+    assert(picked.srgb.r > 0 && picked.srgb.g > 0)
+
+    let json = inspection_to_json(insp)
+    assert(json.contains("\"active_scene\":\"intro\""))
+    assert(json.contains("\"pick\":{"))
+
+    // Out-of-bounds pick fails closed
+    let canvas2 = new_gradient_canvas(30, 16, 16)
+    let oob_res = try inspect_frame(
+        sel,
+        tl,
+        cam,
+        snap,
+        .Some(canvas2),
+        .LinearClamp,
+        .Some(PickCoord { x: 16, y: 0 }),
+    )
+    assert(oob_res.is_err())
+
+    let bad_pick = try parse_pick_coord("-1,5")
+    assert(bad_pick.is_err())
+}
+
+test "render_still writes valid deterministic PNG atomically and fails closed on existing file" {
+    provide { std.sys.MemFs } {
+        let res1 = render_still(
+            "/out/still_a.png",
+            "f15",
+            60,
+            .Some(120),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 32, 18)) },
+        ) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(res1.frame_index == 15)
+        assert(res1.t_ns == 250_000_000)
+        assert(res1.width == 32 && res1.height == 18)
+
+        let bytes_a = std.sys.Fs.read("/out/still_a.png") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert_valid_png_header(bytes_a, 32, 18)
+
+        // Pure-function determinism: rendering f15 again at a different path is bit-identical
+        let _ = render_still(
+            "/out/still_b.png",
+            "250ms",
+            60,
+            .Some(120),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 32, 18)) },
+        ) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let bytes_b = std.sys.Fs.read("/out/still_b.png") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(bytes_a == bytes_b)
+
+        // Non-destructive default: writing again to /out/still_a.png without overwrite fails
+        let dup = try render_still(
+            "/out/still_a.png",
+            "f15",
+            60,
+            .Some(120),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 32, 18)) },
+        )
+        assert(dup.is_err())
+
+        // Explicit overwrite: true succeeds
+        let ow = StillOptions { tone_map: .Agx, overwrite: true }
+        let res_ow = try render_still(
+            "/out/still_a.png",
+            "f15",
+            60,
+            .Some(120),
+            ow,
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 32, 18)) },
+        )
+        assert(res_ow.is_ok())
+    }
+}
+
+test "render_beats exports beat strip PNGs and enforces non-destructive writes" {
+    provide { std.sys.MemFs } {
+        let tl = sample_timeline()
+        let res = render_beats(
+            "/beats",
+            tl,
+            .Some(120),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 24, 16)) },
+        ) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(res.stills.len() == 3)
+        for i in 0..res.stills.len() {
+            let png = std.sys.Fs.read(res.stills[i].path) catch {
+                _ => {
+                    assert(false)
+                    return
+                }
+            }
+            assert_valid_png_header(png, 24, 16)
+        }
+
+        // Second call with overwrite: false fails closed
+        let dup = try render_beats(
+            "/beats",
+            tl,
+            .Some(120),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 24, 16)) },
+        )
+        assert(dup.is_err())
+    }
+}
+
+test "render_contact_sheet composes tiled grid PNG with bitmap stamps" {
+    provide { std.sys.MemFs } {
+        let tl = sample_timeline()
+        let cfg = ContactSheetConfig {
+            columns: 2,
+            thumb_width: 120,
+            thumb_height: 40,
+            padding: 8,
+            label_height: 16,
+            max_tiles: 16,
+            tone_map: .Agx,
+            overwrite: false,
+        }
+
+        let sheet_res = render_contact_sheet(
+            "/sheet/grid.png",
+            tl,
+            .Some(120),
+            cfg,
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 64, 36)) },
+        ) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        // 3 tiles in 2 columns -> 2 rows.
+        // width = 8 + 2 * (120 + 8) = 264; height = 8 + 2 * (40 + 16 + 8) = 136
+        assert(sheet_res.tile_count == 3)
+        assert(sheet_res.columns == 2)
+        assert(sheet_res.rows == 2)
+        assert(sheet_res.width == 264)
+        assert(sheet_res.height == 136)
+
+        let png = std.sys.Fs.read("/sheet/grid.png") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert_valid_png_header(png, 264, 136)
+
+        // Non-destructive default
+        let dup = try render_contact_sheet(
+            "/sheet/grid.png",
+            tl,
+            .Some(120),
+            cfg,
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 64, 36)) },
+        )
+        assert(dup.is_err())
+    }
+}
