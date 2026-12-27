@@ -249,3 +249,41 @@ test "open_from_root loads confined plates and rejects traversal and symlink esc
         assert(res is .Some(_))
     }
 }
+
+test "set_field mutates all Scene3d fields and rejects unknown fields with sorted valid_fields" {
+    let store = SessionStore.default()
+    let sb_json = "{\"schema\":\"blood.demo/v2\",\"scenes\":[{\"kind\":{\"type\":\"scene3d\"}}]}"
+    let sid = store.open_inline(sb_json)?
+
+    store.set_field(sid, "scene[0].model_path", "\"assets/chip.glb\"")?
+    store.set_field(sid, "scenes[0].preset", "\"turntable_dark\"")?
+    store.set_field(sid, "scene[0].samples_per_pixel", "64")?
+    store.set_field(sid, "scenes[0].camera_orbit_deg", "-45.5")?
+    store.set_field(sid, "scene[0].exposure", "1.75")?
+
+    let s = store.get(sid)?
+    assert(s.storyboard.scenes[0].kind == .Scene3d {
+        model_path: .Some("assets/chip.glb"),
+        preset: "turntable_dark",
+        samples_per_pixel: 64,
+        camera_orbit_deg: -45.5,
+        exposure: 1.75,
+    })
+
+    store.set_field(sid, "scene[0].model_path", "null")?
+    assert(store.get(sid)?.storyboard.scenes[0].kind is .Scene3d { model_path: .None, .. })
+
+    let bad = try store.set_field(sid, "scene[0].unknown_3d_field", "1")
+    assert(bad is .Err(.InvalidField { .. }))
+    if bad is .Err(.InvalidField { path: _, reason: _, valid_fields }) {
+        assert(valid_fields.contains("model_path"))
+        assert(valid_fields.contains("preset"))
+        assert(valid_fields.contains("samples_per_pixel"))
+        assert(valid_fields.contains("camera_orbit_deg"))
+        assert(valid_fields.contains("exposure"))
+        assert_sorted(valid_fields)
+    }
+
+    // Fail-closed validation rejects unsafe drive-letter model_path via set_field.
+    assert((try store.set_field(sid, "scene[0].model_path", "\"C:\\\\assets\\\\chip.glb\"")) is .Err(.ValidationFailed { .. }))
+}

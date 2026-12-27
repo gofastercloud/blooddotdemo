@@ -56,6 +56,15 @@ priv fn run_stdio_resources_roundtrip() needs { std.sys.Stdio, std.sys.Stdio.Cap
     let schema_doc = rp_parse_json(schema_text)?
     assert(schema_doc.get("$$id")?.as_str() == .Some("blood-demo://schema/v2"))
     assert(schema_doc.get("properties")?.get("schema")?.get("const")?.as_str() == .Some("blood.demo/v2"))
+    let kind_props = schema_doc.get("properties")?.get("scenes")?.get("items")?.get("properties")?.get("kind")?.get("properties")?
+    let kind_enum = kind_props.get("type")?.get("enum")?
+    assert(kind_enum.len() == 7)
+    assert(kind_enum.at(6)?.as_str() == .Some("scene3d"))
+    assert((try kind_props.get("model_path")) is .Ok(_))
+    assert(kind_props.get("preset")?.get("default")?.as_str() == .Some("hero_studio"))
+    assert(kind_props.get("samples_per_pixel")?.get("maximum")?.as_i64() == .Some(256))
+    assert(kind_props.get("camera_orbit_deg")?.get("minimum")?.as_f64() == .Some(-360.0))
+    assert(kind_props.get("exposure")?.get("maximum")?.as_f64() == .Some(8.0))
 
     // Line 3 (id=4): blood-demo://presets reuses canonical_preset_catalogue().
     let presets_item = rp_parse_json(lines[3])?.get("result")?.get("contents")?.at(0)?
@@ -72,6 +81,7 @@ priv fn run_stdio_resources_roundtrip() needs { std.sys.Stdio, std.sys.Stdio.Cap
     let writer_md = writer_item.get("text")?.as_str() ?? ""
     assert(writer_md.contains("beat_grid"))
     assert(writer_md.contains("validate_storyboard"))
+    assert(writer_md.contains("scene3d"))
 
     // Line 5 (id=6): blood-demo://guides/editor returns markdown prose.
     let editor_item = rp_parse_json(lines[5])?.get("result")?.get("contents")?.at(0)?

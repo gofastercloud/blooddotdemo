@@ -92,7 +92,34 @@ priv fn schema_v2_json() -> str {
             "properties": {
               "type": {
                 "type": "string",
-                "enum": ["card", "terminal", "browser", "window", "plate", "code_diff"]
+                "enum": ["card", "terminal", "browser", "window", "plate", "code_diff", "scene3d"]
+              },
+              "model_path": {
+                "type": ["string", "null"],
+                "description": "Relative path to a .glb asset under the project asset root (no leading slash, drive prefix, control chars, or '..' traversal)."
+              },
+              "preset": {
+                "type": "string",
+                "default": "hero_studio",
+                "minLength": 1
+              },
+              "samples_per_pixel": {
+                "type": "integer",
+                "default": 16,
+                "minimum": 1,
+                "maximum": 256
+              },
+              "camera_orbit_deg": {
+                "type": "number",
+                "default": 0.0,
+                "minimum": -360.0,
+                "maximum": 360.0
+              },
+              "exposure": {
+                "type": "number",
+                "default": 1.0,
+                "minimum": 0.05,
+                "maximum": 8.0
               }
             }
           },
@@ -183,6 +210,7 @@ Keep narration concise: aim for roughly 2.0-2.5 words per second so spoken capti
 - Use `terminal` with `typing_cadence` (`smooth`, `brisk`, `human`, `typewriter`) for CLI workflows.
 - Use `code_diff` for before/after refactors with explicit `language` and `filename`.
 - Use `browser`, `window`, or `plate` for live UI captures.
+- Use `scene3d` for 3D product/hardware turntables (`model_path`, `preset`, `samples_per_pixel` 1..256, `camera_orbit_deg` -360..360, `exposure` 0.05..8.0).
 
 ## 4. Authoring Workflow
 1. Call `check_environment` to verify host encoders and capture readiness.

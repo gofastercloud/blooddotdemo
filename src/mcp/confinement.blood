@@ -60,18 +60,8 @@ priv fn trim_trailing_slashes(p: str) -> str {
     out
 }
 
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-}
-
 priv fn is_absolute_path(path: str) -> bool {
-    if path.starts_with("/") || path.starts_with("\\") {
-        return true
-    }
-    if path.len() >= 2 && is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 {
-        return true
-    }
-    false
+    blooddotdemo.schema.is_absolute_or_drive_path(path)
 }
 
 priv fn validate_clean_path(value: str, label: str) -> () fails { ConfinementError } {
@@ -81,40 +71,24 @@ priv fn validate_clean_path(value: str, label: str) -> () fails { ConfinementErr
         }
         fail .InvalidPath { path: value.clone(), reason: "${label} must not be empty" }
     }
-    if value.contains("\0") || value.contains("\n") || value.contains("\r") {
+    if blooddotdemo.schema.has_control_chars(value) {
         fail .InvalidPath { path: value.clone(), reason: "${label} contains control characters" }
     }
 }
 
 priv fn has_parent_traversal(path: str) -> bool {
-    let slash_parts = path.split("/")
-    for part in slash_parts {
-        let sub_parts = part.split("\\")
-        for seg in sub_parts {
-            if seg == ".." {
-                return true
-            }
-        }
-    }
-    false
+    blooddotdemo.schema.has_parent_traversal(path)
 }
 
 priv fn split_segments(path: str) -> Vec<str> fails { ConfinementError } {
-    let out: Vec<str> = []
-    let slash_parts = path.split("/")
-    for part in slash_parts {
-        let sub_parts = part.split("\\")
-        for seg in sub_parts {
-            if seg.is_empty() || seg == "." {
-                continue
-            }
-            if seg == ".." {
-                fail .PathTraversal { path: path.clone() }
-            }
-            out.push(seg.clone())
-        }
+    blooddotdemo.schema.split_relative_segments(path) catch {
+        err => match err.kind {
+            .Empty => [],
+            .ControlChar => fail .InvalidPath { path: path.clone(), reason: "path contains control characters" },
+            .AbsoluteOrDrive => fail .AbsoluteEscape { path: path.clone() },
+            .ParentTraversal => fail .PathTraversal { path: path.clone() },
+        },
     }
-    out
 }
 
 priv fn path_exists_or_symlink(p: str) -> bool needs { std.sys.Fs } {

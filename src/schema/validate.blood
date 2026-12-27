@@ -20,6 +20,11 @@ priv const MIN_GAIN_DB: f64 = -96.0
 priv const MAX_GAIN_DB: f64 = 24.0
 priv const MAX_VIEWPORT_WIDTH: u32 = 7680
 priv const MAX_VIEWPORT_HEIGHT: u32 = 4320
+priv const MAX_SCENE3D_SPP: u32 = 256
+priv const MIN_SCENE3D_ORBIT_DEG: f64 = -360.0
+priv const MAX_SCENE3D_ORBIT_DEG: f64 = 360.0
+priv const MIN_SCENE3D_EXPOSURE: f64 = 0.05
+priv const MAX_SCENE3D_EXPOSURE: f64 = 8.0
 
 /// Structured validation diagnostic with a stable dot-path and machine-readable code.
 @derive(Eq, std.Json)
@@ -253,6 +258,38 @@ priv fn validate_scene_cursor(mut diags: Vec<Diagnostic>, sp: str, cursor: Vec<C
     }
 }
 
+priv fn validate_model_path(mut diags: Vec<Diagnostic>, path: str, model_path: str) {
+    validate_relative_path(model_path) catch {
+        RelativePathError { kind, message } => {
+            let code = match kind {
+                .Empty => "invalid_model_path",
+                .ControlChar | .AbsoluteOrDrive | .ParentTraversal => "unsafe_path",
+            }
+            push_diag(mut diags, path, code, "${path}: ${message}")
+        },
+    }
+}
+
+priv fn validate_scene_3d(
+    mut diags: Vec<Diagnostic>,
+    sp: str,
+    model_path: Option<str>,
+    preset: str,
+    samples_per_pixel: u32,
+    camera_orbit_deg: f64,
+    exposure: f64,
+) {
+    check_u32_range(mut diags, "${sp}.kind.samples_per_pixel", samples_per_pixel, 1, MAX_SCENE3D_SPP)
+    let _ = check_f64_range(mut diags, "${sp}.kind.camera_orbit_deg", camera_orbit_deg, MIN_SCENE3D_ORBIT_DEG, MAX_SCENE3D_ORBIT_DEG)
+    let _ = check_f64_range(mut diags, "${sp}.kind.exposure", exposure, MIN_SCENE3D_EXPOSURE, MAX_SCENE3D_EXPOSURE)
+    if preset.trim().is_empty() {
+        push_diag(mut diags, "${sp}.kind.preset", "empty_preset", "${sp}.kind.preset must not be empty")
+    }
+    if model_path is .Some(p) {
+        validate_model_path(mut diags, "${sp}.kind.model_path", p)
+    }
+}
+
 priv fn validate_scene(mut diags: Vec<Diagnostic>, idx: u64, scene: Scene) -> (bool, f64) {
     let sp = "scenes[${idx}]"
     let dur_ok = check_f64_min(mut diags, "${sp}.duration_beats", scene.duration_beats, 0.0, true)
@@ -279,6 +316,17 @@ priv fn validate_scene(mut diags: Vec<Diagnostic>, idx: u64, scene: Scene) -> (b
             check_u32_range(mut diags, "${sp}.kind.viewport_width", viewport_width, 1, MAX_VIEWPORT_WIDTH)
             check_u32_range(mut diags, "${sp}.kind.viewport_height", viewport_height, 1, MAX_VIEWPORT_HEIGHT)
             let _ = check_f64_min(mut diags, "${sp}.kind.scroll_y", scroll_y, 0.0, false)
+        },
+        .Scene3d { model_path, preset, samples_per_pixel, camera_orbit_deg, exposure } => {
+            validate_scene_3d(
+                mut diags,
+                sp,
+                model_path,
+                preset,
+                samples_per_pixel,
+                camera_orbit_deg,
+                exposure,
+            )
         },
         _ => {},
     }

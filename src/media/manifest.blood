@@ -230,31 +230,14 @@ priv fn validate_no_null_or_empty(p: str, label: str) fails { ManifestError } {
 }
 
 priv fn split_segments_checked(rel: str) -> Vec<str> fails { ManifestError } {
-    if rel.starts_with("/") || rel.starts_with("\\") || std.path.has_win_prefix(rel) {
-        fail make_error(.AbsolutePathEscape, "path must be relative to cache root", .Some(rel.clone()))
+    blooddotdemo.schema.split_relative_segments(rel) catch {
+        err => match err.kind {
+            .Empty => fail make_error(.EmptyPath, "relative path resolves to empty", .Some(rel.clone())),
+            .ControlChar => fail make_error(.NullBytePath, "path contains control characters", .Some(rel.clone())),
+            .AbsoluteOrDrive => fail make_error(.AbsolutePathEscape, "path must be relative to cache root", .Some(rel.clone())),
+            .ParentTraversal => fail make_error(.TraversalEscape, "path traversal (..) is forbidden", .Some(rel.clone())),
+        },
     }
-    let flavour = std.path.host_flavor()
-    if std.path.is_abs_in(flavour, rel) {
-        fail make_error(.AbsolutePathEscape, "path must be relative to cache root", .Some(rel.clone()))
-    }
-
-    let unified = rel.replace("\\", "/")
-    let raw_parts = unified.split("/")
-    let clean: Vec<str> = []
-    for i in 0..raw_parts.len() {
-        let seg = raw_parts[i].clone()
-        if seg.is_empty() || seg == "." {
-            continue
-        }
-        if seg == ".." {
-            fail make_error(.TraversalEscape, "path traversal (..) is forbidden", .Some(rel.clone()))
-        }
-        clean.push(seg)
-    }
-    if clean.is_empty() {
-        fail make_error(.EmptyPath, "relative path resolves to empty", .Some(rel.clone()))
-    }
-    clean
 }
 
 priv fn trim_trailing_slash(p: str) -> str {

@@ -101,6 +101,7 @@ priv fn scene_kind_bytes(kind: blooddotdemo.schema.SceneKind) -> u64 {
         .Window { app, title } => 24 + app.len() + opt_str_bytes(title),
         .Plate { path, alt } => 24 + path.len() + opt_str_bytes(alt),
         .CodeDiff { before, after, language, filename } => 72 + before.len() + after.len() + language.len() + opt_str_bytes(filename),
+        .Scene3d { model_path, preset, samples_per_pixel: _, camera_orbit_deg: _, exposure: _ } => 48 + opt_str_bytes(model_path) + preset.len(),
     }
 }
 
@@ -290,6 +291,7 @@ priv fn sorted_scene_fields(kind: blooddotdemo.schema.SceneKind) -> Vec<str> {
         .Window { .. } => { f.push("app"); f.push("title") },
         .Plate { .. } => { f.push("alt"); f.push("path") },
         .CodeDiff { .. } => { f.push("after"); f.push("before"); f.push("filename"); f.push("language") },
+        .Scene3d { .. } => { f.push("camera_orbit_deg"); f.push("exposure"); f.push("model_path"); f.push("preset"); f.push("samples_per_pixel") },
     }
     f.sort()
     f
@@ -362,6 +364,13 @@ priv fn apply_scene_kind_edit(kind: blooddotdemo.schema.SceneKind, field: str, p
             if field == "after" { return .CodeDiff { before: before.clone(), after: decode_typed<str>(path, value_json)?, language: language.clone(), filename: filename.clone() } }
             if field == "language" { return .CodeDiff { before: before.clone(), after: after.clone(), language: decode_typed<str>(path, value_json)?, filename: filename.clone() } }
             if field == "filename" { return .CodeDiff { before: before.clone(), after: after.clone(), language: language.clone(), filename: decode_typed<Option<str>>(path, value_json)? } }
+        },
+        .Scene3d { model_path, preset, samples_per_pixel, camera_orbit_deg, exposure } => {
+            if field == "model_path" { return .Scene3d { model_path: decode_typed<Option<str>>(path, value_json)?, preset: preset.clone(), samples_per_pixel, camera_orbit_deg, exposure } }
+            if field == "preset" { return .Scene3d { model_path: model_path.clone(), preset: decode_typed<str>(path, value_json)?, samples_per_pixel, camera_orbit_deg, exposure } }
+            if field == "samples_per_pixel" { return .Scene3d { model_path: model_path.clone(), preset: preset.clone(), samples_per_pixel: decode_typed<u32>(path, value_json)?, camera_orbit_deg, exposure } }
+            if field == "camera_orbit_deg" { return .Scene3d { model_path: model_path.clone(), preset: preset.clone(), samples_per_pixel, camera_orbit_deg: decode_typed<f64>(path, value_json)?, exposure } }
+            if field == "exposure" { return .Scene3d { model_path: model_path.clone(), preset: preset.clone(), samples_per_pixel, camera_orbit_deg, exposure: decode_typed<f64>(path, value_json)? } }
         },
     }
     fail .InvalidField { path: path.clone(), reason: "unknown field \"${field}\" for active scene kind", valid_fields: sorted_scene_fields(kind) }
