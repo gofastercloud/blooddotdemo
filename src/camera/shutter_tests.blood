@@ -143,3 +143,18 @@ test "framebuffer constructors and accumulator fail closed on zero or overflowin
     }
     assert((try { accumulate_shutter_taps(taps, [crafted_zero])? }) is .Err(.InvalidDimensions))
 }
+
+test "clone_linear_buffer copies pixels independently and validate_linear_buffer_counts rejects bad buffers" {
+    let src = must_filled(2, 2, linear_pixel_new(0.25, 0.5, 0.75, 1.0))
+    let cloned = clone_linear_buffer(src)
+    assert(cloned.width == 2 && cloned.height == 2 && cloned.pixels.len() == 4)
+    cloned.pixels[0] = linear_pixel_new(1.0, 0.0, 0.0, 1.0)
+    assert(src.pixels[0].r == 0.25)
+    assert(cloned.pixels[0].r == 1.0)
+
+    assert(validate_linear_buffer_counts(src)? == 4)
+    let bad_len = LinearBuffer { width: 2, height: 2, pixels: [linear_pixel_zero()] }
+    assert((try validate_linear_buffer_counts(bad_len)) is .Err(.InvalidDimensions))
+    let bad_overflow = LinearBuffer { width: std.u64.MAX, height: 2, pixels: [] }
+    assert((try validate_linear_buffer_counts(bad_overflow)) is .Err(.InvalidDimensions))
+}

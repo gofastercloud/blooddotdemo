@@ -367,3 +367,12 @@ test "examples/hero-3d-launch.json validates cleanly and passes verify_sequence 
         assert(report.warning_count == 0)
     }
 }
+
+test "validate_buffer_dims and validate_linear_buffer reject invalid dimensions and length mismatches" {
+    assert(validate_buffer_dims(3, 4)? == 12)
+    assert((try validate_buffer_dims(0, 4)) is .Err(.InvalidDimensions))
+    assert((try validate_buffer_dims(std.u64.MAX, 2)) is .Err(.InvalidDimensions))
+
+    let bad_len = LinearBuffer { width: 2, height: 2, pixels: [] }
+    assert((try validate_linear_buffer(bad_len)) is .Err(.InvalidDimensions))
+}

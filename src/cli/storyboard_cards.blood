@@ -18,18 +18,8 @@ pub fn studio_preset_for_theme(theme: blooddotdemo.schema.StudioTheme) -> bloodd
     }
 }
 
-priv fn validate_buffer_dims(width: u64, height: u64) -> u64 fails { blooddotdemo.StageError } {
-    if width == 0 || height == 0 || width > std.u64.MAX / height {
-        fail .InvalidDimensions
-    }
-    width * height
-}
-
 priv fn validate_typography_dims(buf: blooddotdemo.LinearBuffer) -> u64 fails { blooddotdemo.StageError } {
-    let count = validate_buffer_dims(buf.width, buf.height)?
-    if buf.pixels.len() != count {
-        fail .InvalidDimensions
-    }
+    let count = blooddotdemo.validate_linear_buffer(buf)?
     let max_u32 = std.u32.MAX.to_u64()
     if buf.width > max_u32 || buf.height > max_u32 {
         fail .InvalidDimensions
@@ -56,7 +46,7 @@ priv fn sanitise_f64_alpha(v: f64) -> f64 {
 priv fn render_canvas_to_linear_buffer(
     canvas: blooddotdemo.render.LinearCanvas,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
-    let count = validate_buffer_dims(canvas.width, canvas.height)?
+    let count = blooddotdemo.validate_buffer_dims(canvas.width, canvas.height)?
     if canvas.pixels.len() != count {
         fail .InvalidDimensions
     }
@@ -134,7 +124,7 @@ pub fn render_studio_backdrop_buffer(
     height: u64,
     theme: blooddotdemo.schema.StudioTheme,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
-    let _ = validate_buffer_dims(width, height)?
+    let _ = blooddotdemo.validate_buffer_dims(width, height)?
     let preset = studio_preset_for_theme(theme)
     let cfg = blooddotdemo.render.surface_config_default(preset, .SculptedVignette)
     let surface = blooddotdemo.render.build_studio_surface(width, height, cfg)
@@ -157,14 +147,6 @@ priv fn join_card_subtitle(subtitle: Option<str>, body: Option<str>) -> Option<s
         (.Some(s), .None) => if s.is_empty() { .None } else { .Some(s.clone()) },
         (.None, .Some(b)) => if b.is_empty() { .None } else { .Some(b.clone()) },
         (.None, .None) => .None,
-    }
-}
-
-priv fn clone_linear_buffer(buf: blooddotdemo.LinearBuffer) -> blooddotdemo.LinearBuffer {
-    blooddotdemo.LinearBuffer {
-        width: buf.width,
-        height: buf.height,
-        pixels: buf.pixels.clone(),
     }
 }
 
@@ -214,7 +196,7 @@ pub fn render_card_scene_buffer(
         blooddotdemo.typography.core.LinearColor.transparent(),
     )
     let _ = blooddotdemo.typography.kinetic.rasterise_launch_card(mut overlay, font, spec, .None, local_ns)
-    let out = clone_linear_buffer(buf)
+    let out = blooddotdemo.clone_linear_buffer(buf)
     composite_typography_over(mut out, overlay)?
     out
 }
@@ -251,7 +233,7 @@ pub fn render_codediff_scene_buffer(
         blooddotdemo.typography.core.LinearColor.transparent(),
     )
     let _ = blooddotdemo.typography.codediff.rasterise_diff_panel(mut overlay, font, doc, spec, .None, local_ns)
-    let out = clone_linear_buffer(buf)
+    let out = blooddotdemo.clone_linear_buffer(buf)
     composite_typography_over(mut out, overlay)?
     out
 }
@@ -262,57 +244,7 @@ pub fn build_storyboard_caption_cues(
     sb: blooddotdemo.schema.Storyboard,
     tl: blooddotdemo.timeline.Timeline,
 ) -> Vec<blooddotdemo.captions.CaptionCue> fails { blooddotdemo.captions.CaptionError } {
-    let cues: Vec<blooddotdemo.media.ScheduledNarrationCue> = []
-    let cursor_ns: u64 = 0
-    for i in 0..sb.scenes.len() {
-        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
-        let step_id = if i < tl.scenes.len() { tl.scenes[i].id.clone() } else { "scene_${i}" }
-        if sb.scenes[i].narration is .Some(text) {
-            let trimmed = text.trim()
-            if !trimmed.is_empty() && dur_ns > 0 {
-                let end_ns = std.u64.saturating_add(cursor_ns, dur_ns)
-                cues.push(blooddotdemo.media.ScheduledNarrationCue {
-                    cue_id: "cue_${i}",
-                    step_id: step_id,
-                    clip_path: "",
-                    start_ns: cursor_ns,
-                    end_ns: end_ns,
-                    duration_ns: dur_ns,
-                    text: .Some(trimmed),
-                })
-            }
-        }
-        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
-    }
-
-    if cues.is_empty() {
-        if sb.audio.narration is .Some(n) {
-            if n.text is .Some(text) {
-                let trimmed = text.trim()
-                let total_ns = tl.total_duration_ns()
-                if !trimmed.is_empty() && total_ns > 0 {
-                    cues.push(blooddotdemo.media.ScheduledNarrationCue {
-                        cue_id: "cue_0",
-                        step_id: "narration",
-                        clip_path: "",
-                        start_ns: 0,
-                        end_ns: total_ns,
-                        duration_ns: total_ns,
-                        text: .Some(trimmed),
-                    })
-                }
-            }
-        }
-    }
-
-    let schedule = blooddotdemo.media.NarrationSchedule {
-        bpm: tl.bpm,
-        beat_subdivision: 4,
-        total_duration_ns: tl.total_duration_ns(),
-        steps: [],
-        cues: cues,
-        ducking_windows: [],
-    }
+    let schedule = blooddotdemo.media.extract_storyboard_narration_schedule(sb, tl)
     blooddotdemo.captions.build_caption_cues(schedule, blooddotdemo.captions.SidecarOptions.default())?
 }
 
@@ -325,20 +257,20 @@ pub fn apply_storyboard_captions_buffer(
     tl: blooddotdemo.timeline.Timeline,
     t_ns: u64,
 ) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
-    let _ = validate_buffer_dims(buf.width, buf.height)?
+    let _ = blooddotdemo.validate_buffer_dims(buf.width, buf.height)?
     if !sb.captions.enabled || !sb.captions.burn_in {
-        return clone_linear_buffer(buf)
+        return blooddotdemo.clone_linear_buffer(buf)
     }
     let cues = build_storyboard_caption_cues(sb, tl) catch {
-        blooddotdemo.captions.CaptionError { .. } => return clone_linear_buffer(buf),
+        blooddotdemo.captions.CaptionError { .. } => return blooddotdemo.clone_linear_buffer(buf),
     }
     if cues.is_empty() {
-        return clone_linear_buffer(buf)
+        return blooddotdemo.clone_linear_buffer(buf)
     }
     let style = blooddotdemo.captions.CaptionBurnStyle.from_config(sb.captions)
     let canvas = blooddotdemo.linear_buffer_to_canvas(buf)?
     let .Some(_) = blooddotdemo.captions.burn_captions_at(mut canvas, cues.view_of(), t_ns, style) else {
-        return clone_linear_buffer(buf)
+        return blooddotdemo.clone_linear_buffer(buf)
     }
     render_canvas_to_linear_buffer(canvas)?
 }

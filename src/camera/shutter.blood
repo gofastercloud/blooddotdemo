@@ -72,12 +72,30 @@ priv fn linear_pixel_zero() -> LinearPixel {
     LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 }
 
+/// Clones a `LinearBuffer` by copying its pixel storage.
+pub fn clone_linear_buffer(buf: LinearBuffer) -> LinearBuffer {
+    LinearBuffer {
+        width: buf.width,
+        height: buf.height,
+        pixels: buf.pixels.clone(),
+    }
+}
+
 /// Validates non-zero framebuffer dimensions and returns `width * height` without u64 overflow.
-priv fn checked_pixel_count(width: u64, height: u64) -> u64 fails { ShutterError } {
+pub fn checked_pixel_count(width: u64, height: u64) -> u64 fails { ShutterError } {
     if width == 0 || height == 0 || width > std.u64.MAX / height {
         fail .InvalidDimensions
     }
     width * height
+}
+
+/// Validates `buf` dimensions and pixel-buffer length, returning `width * height`.
+pub fn validate_linear_buffer_counts(buf: LinearBuffer) -> u64 fails { ShutterError } {
+    let count = checked_pixel_count(buf.width, buf.height)?
+    if buf.pixels.len() != count {
+        fail .InvalidDimensions
+    }
+    count
 }
 
 /// Allocates a linear-light framebuffer filled with `fill`.

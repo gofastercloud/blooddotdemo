@@ -60,15 +60,18 @@ priv fn validate_exposure(exposure: f64) -> f64 fails { StageError } {
     exposure
 }
 
-priv fn validate_linear_buffer(buf: LinearBuffer) -> u64 fails { StageError } {
-    if buf.width == 0 || buf.height == 0 || buf.width > std.u64.MAX / buf.height {
-        fail .InvalidDimensions
+/// Validates non-zero `width x height` dimensions without u64 overflow, raising `StageError.InvalidDimensions`.
+pub fn validate_buffer_dims(width: u64, height: u64) -> u64 fails { StageError } {
+    checked_pixel_count(width, height) catch {
+        _ => fail .InvalidDimensions,
     }
-    let count = buf.width * buf.height
-    if buf.pixels.len() != count {
-        fail .InvalidDimensions
+}
+
+/// Validates `buf` dimensions and pixel-buffer length, raising `StageError.InvalidDimensions`.
+pub fn validate_linear_buffer(buf: LinearBuffer) -> u64 fails { StageError } {
+    validate_linear_buffer_counts(buf) catch {
+        _ => fail .InvalidDimensions,
     }
-    count
 }
 
 priv fn validate_hdr_frame(frame: blooddotdemo.scene3d.trace.HdrFrame) -> u64 fails { StageError } {

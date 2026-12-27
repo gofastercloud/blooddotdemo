@@ -424,3 +424,65 @@ pub fn steps_from_timeline(
     }
     steps
 }
+
+/// Extracts a deterministic `NarrationSchedule` from a `Storyboard` and compiled `Timeline`.
+///
+/// Walks scenes in order using `saturating_add`, keeping trimmed non-empty narration cues
+/// with positive duration, and falls back to `sb.audio.narration.text` over `0..total_duration_ns`
+/// when no scene-level narration cues are present.
+pub fn extract_storyboard_narration_schedule(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+) -> NarrationSchedule {
+    let cues: Vec<ScheduledNarrationCue> = []
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
+        let step_id = if i < tl.scenes.len() { tl.scenes[i].id.clone() } else { "scene_${i}" }
+        if sb.scenes[i].narration is .Some(text) {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() && dur_ns > 0 {
+                let end_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+                cues.push(ScheduledNarrationCue {
+                    cue_id: "cue_${i}",
+                    step_id: step_id,
+                    clip_path: "",
+                    start_ns: cursor_ns,
+                    end_ns: end_ns,
+                    duration_ns: dur_ns,
+                    text: .Some(trimmed),
+                })
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+    }
+
+    if cues.is_empty() {
+        if sb.audio.narration is .Some(n) {
+            if n.text is .Some(text) {
+                let trimmed = text.trim()
+                let total_ns = tl.total_duration_ns()
+                if !trimmed.is_empty() && total_ns > 0 {
+                    cues.push(ScheduledNarrationCue {
+                        cue_id: "cue_0",
+                        step_id: "narration",
+                        clip_path: "",
+                        start_ns: 0,
+                        end_ns: total_ns,
+                        duration_ns: total_ns,
+                        text: .Some(trimmed),
+                    })
+                }
+            }
+        }
+    }
+
+    NarrationSchedule {
+        bpm: tl.bpm,
+        beat_subdivision: 4,
+        total_duration_ns: tl.total_duration_ns(),
+        steps: [],
+        cues: cues,
+        ducking_windows: [],
+    }
+}
