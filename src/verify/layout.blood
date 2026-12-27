@@ -1,0 +1,369 @@
+/// Zero-render layout, pacing, and transition verifier (`src/verify/`).
+///
+/// Evaluates `LayoutSnapshot` sequences and `Timeline` schedules as pure
+/// functions with no pixel rasterisation, wall-clock reads, or unseeded RNG.
+namespace blooddotdemo.verify
+
+priv fn is_foreground_label(kind: BoxKind) -> bool {
+    match kind {
+        .Text => true,
+        .Callout => true,
+        .Badge => true,
+        .Container => false,
+        .Slab => false,
+        .Other => false,
+    }
+}
+
+priv fn bounds_are_valid(b: BoxBounds) -> bool {
+    std.f64.is_finite(b.min_x)
+        && std.f64.is_finite(b.min_y)
+        && std.f64.is_finite(b.max_x)
+        && std.f64.is_finite(b.max_y)
+        && b.min_x <= b.max_x
+        && b.min_y <= b.max_y
+}
+
+priv fn normalise_margin_ratio(ratio: f64) -> f64 {
+    if !std.f64.is_finite(ratio) {
+        return DEFAULT_SAFE_TITLE_MARGIN_RATIO
+    }
+    if ratio <= 0.0 {
+        return 0.0
+    }
+    if ratio > 0.49 {
+        return 0.49
+    }
+    ratio
+}
+
+priv fn zero_bounds() -> BoxBounds {
+    BoxBounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+    }
+}
+
+priv fn are_excluded_siblings(a: LayoutBox, b: LayoutBox) -> bool {
+    if a.parent_id is .Some(pa) {
+        if pa == b.id {
+            return true
+        }
+    }
+    if b.parent_id is .Some(pb) {
+        if pb == a.id {
+            return true
+        }
+    }
+    if a.group_id is .Some(ga) {
+        if b.group_id is .Some(gb) {
+            if ga == gb {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_overlap(a: BoxBounds, b: BoxBounds) -> Option<(BoxBounds, f64)> {
+    if !bounds_are_valid(a) || !bounds_are_valid(b) {
+        return .None
+    }
+    let ix_min = std.num.max(a.min_x, b.min_x)
+    let iy_min = std.num.max(a.min_y, b.min_y)
+    let ix_max = std.num.min(a.max_x, b.max_x)
+    let iy_max = std.num.min(a.max_y, b.max_y)
+    if ix_max <= ix_min || iy_max <= iy_min {
+        return .None
+    }
+    let area = (ix_max - ix_min) * (iy_max - iy_min)
+    if area <= 0.0 {
+        return .None
+    }
+    .Some((
+        BoxBounds {
+            min_x: ix_min,
+            min_y: iy_min,
+            max_x: ix_max,
+            max_y: iy_max,
+        },
+        area,
+    ))
+}
+
+priv fn boxes_visually_equal(a: LayoutBox, b: LayoutBox) -> bool {
+    a.id == b.id
+        && a.kind == b.kind
+        && a.parent_id == b.parent_id
+        && a.group_id == b.group_id
+        && a.bounds == b.bounds
+}
+
+priv fn snapshots_visually_equal(a: LayoutSnapshot, b: LayoutSnapshot) -> bool {
+    if a.viewport_w != b.viewport_w || a.viewport_h != b.viewport_h || a.scene_id != b.scene_id {
+        return false
+    }
+    if a.visual_hash is .Some(ha) {
+        if b.visual_hash is .Some(hb) {
+            return ha == hb
+        }
+    }
+    if a.boxes.len() != b.boxes.len() {
+        return false
+    }
+    for i in 0..a.boxes.len() {
+        if !boxes_visually_equal(a.boxes[i], b.boxes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_frame_clipping(
+    mut report: VerifyReport,
+    snap: LayoutSnapshot,
+    margin_ratio: f64,
+    cap: u64,
+) {
+    let vw = snap.viewport_w.to_f64()
+    let vh = snap.viewport_h.to_f64()
+    let margin_x = vw * margin_ratio
+    let margin_y = vh * margin_ratio
+
+    for i in 0..snap.boxes.len() {
+        let box_item = snap.boxes[i]
+        if is_foreground_label(box_item.kind) {
+            let b = box_item.bounds
+            if !bounds_are_valid(b) {
+                report.record(
+                    Defect {
+                        frame_index: snap.frame_index,
+                        t_ns: snap.t_ns,
+                        severity: .Error,
+                        kind: .CanvasOverflow,
+                        element_id: box_item.id.clone(),
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: b,
+                        message: "element '${box_item.id}' has non-finite or inverted bounds",
+                    },
+                    cap,
+                )
+            } else if snap.viewport_w == 0 || snap.viewport_h == 0 || b.min_x < 0.0 || b.min_y < 0.0 || b.max_x > vw || b.max_y > vh {
+                report.record(
+                    Defect {
+                        frame_index: snap.frame_index,
+                        t_ns: snap.t_ns,
+                        severity: .Error,
+                        kind: .CanvasOverflow,
+                        element_id: box_item.id.clone(),
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: b,
+                        message: "element '${box_item.id}' overflows canvas bounds (${snap.viewport_w}x${snap.viewport_h})",
+                    },
+                    cap,
+                )
+            } else if margin_ratio > 0.0 && (b.min_x < margin_x || b.min_y < margin_y || b.max_x > (vw - margin_x) || b.max_y > (vh - margin_y)) {
+                report.record(
+                    Defect {
+                        frame_index: snap.frame_index,
+                        t_ns: snap.t_ns,
+                        severity: .Warning,
+                        kind: .SafeTitleClip,
+                        element_id: box_item.id.clone(),
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: b,
+                        message: "element '${box_item.id}' clips safe-title margin (${margin_ratio})",
+                    },
+                    cap,
+                )
+            }
+        }
+    }
+}
+
+priv fn check_frame_overlaps(mut report: VerifyReport, snap: LayoutSnapshot, cap: u64) {
+    let n = snap.boxes.len()
+    for i in 0..n {
+        let a = snap.boxes[i]
+        if is_foreground_label(a.kind) {
+            for j in (i + 1)..n {
+                let b = snap.boxes[j]
+                if is_foreground_label(b.kind) && !are_excluded_siblings(a, b) {
+                    if compute_overlap(a.bounds, b.bounds) is .Some((overlap_box, area)) {
+                        report.record(
+                            Defect {
+                                frame_index: snap.frame_index,
+                                t_ns: snap.t_ns,
+                                severity: .Error,
+                                kind: .ElementOverlap,
+                                element_id: a.id.clone(),
+                                other_element_id: .Some(b.id.clone()),
+                                overlap_area: .Some(area),
+                                bounds: overlap_box,
+                                message: "elements '${a.id}' and '${b.id}' overlap by ${area} px^2",
+                            },
+                            cap,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_dead_air(
+    mut report: VerifyReport,
+    snapshots: Vec<LayoutSnapshot>,
+    threshold_ns: u64,
+    cap: u64,
+) {
+    if snapshots.len() < 2 || threshold_ns == 0 {
+        return ()
+    }
+    let run_start_idx: u64 = 0
+    for i in 1..snapshots.len() {
+        if !snapshots_visually_equal(snapshots[run_start_idx], snapshots[i]) {
+            let end_idx = i - 1
+            let span_ns = snapshots[end_idx].t_ns.saturating_sub(snapshots[run_start_idx].t_ns)
+            if span_ns > threshold_ns {
+                let start_snap = snapshots[run_start_idx]
+                report.record(
+                    Defect {
+                        frame_index: start_snap.frame_index,
+                        t_ns: start_snap.t_ns,
+                        severity: .Warning,
+                        kind: .DeadAir,
+                        element_id: start_snap.scene_id.clone(),
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: zero_bounds(),
+                        message: "frozen visual span of ${span_ns} ns exceeds dead-air threshold ${threshold_ns} ns",
+                    },
+                    cap,
+                )
+            }
+            run_start_idx = i
+        }
+    }
+    let last_idx = snapshots.len() - 1
+    let tail_span_ns = snapshots[last_idx].t_ns.saturating_sub(snapshots[run_start_idx].t_ns)
+    if tail_span_ns > threshold_ns {
+        let start_snap = snapshots[run_start_idx]
+        report.record(
+            Defect {
+                frame_index: start_snap.frame_index,
+                t_ns: start_snap.t_ns,
+                severity: .Warning,
+                kind: .DeadAir,
+                element_id: start_snap.scene_id.clone(),
+                other_element_id: .None,
+                overlap_area: .None,
+                bounds: zero_bounds(),
+                message: "frozen visual span of ${tail_span_ns} ns exceeds dead-air threshold ${threshold_ns} ns",
+            },
+            cap,
+        )
+    }
+}
+
+priv fn check_timeline_transitions(
+    mut report: VerifyReport,
+    tl: blooddotdemo.timeline.Timeline,
+    cap: u64,
+) {
+    let cursor_ns: u64 = 0
+    for i in 0..tl.scenes.len() {
+        let scene = tl.scenes[i]
+        let has_trans = scene.transition_in_kind != .Cut && scene.transition_in_ns > 0
+        if has_trans && scene.transition_in_ns > scene.duration_ns {
+            report.record(
+                Defect {
+                    frame_index: i,
+                    t_ns: cursor_ns,
+                    severity: .Error,
+                    kind: .TransitionExceedsScene,
+                    element_id: scene.id.clone(),
+                    other_element_id: .None,
+                    overlap_area: .None,
+                    bounds: zero_bounds(),
+                    message: "scene '${scene.id}' transition (${scene.transition_in_ns} ns) exceeds scene duration (${scene.duration_ns} ns)",
+                },
+                cap,
+            )
+            if i + 1 < tl.scenes.len() {
+                let next_scene = tl.scenes[i + 1]
+                if next_scene.transition_in_kind != .Cut && next_scene.transition_in_ns > 0 {
+                    report.record(
+                        Defect {
+                            frame_index: i,
+                            t_ns: cursor_ns,
+                            severity: .Error,
+                            kind: .TransitionOverlap,
+                            element_id: scene.id.clone(),
+                            other_element_id: .Some(next_scene.id.clone()),
+                            overlap_area: .None,
+                            bounds: zero_bounds(),
+                            message: "transition in scene '${scene.id}' overlaps transition in '${next_scene.id}'",
+                        },
+                        cap,
+                    )
+                }
+            }
+        } else if has_trans && scene.hold_duration_ns > 0 {
+            let combined = std.u64.saturating_add(scene.transition_in_ns, scene.hold_duration_ns)
+            if combined > scene.duration_ns {
+                report.record(
+                    Defect {
+                        frame_index: i,
+                        t_ns: cursor_ns,
+                        severity: .Error,
+                        kind: .TransitionOverlap,
+                        element_id: scene.id.clone(),
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: zero_bounds(),
+                        message: "scene '${scene.id}' transition (${scene.transition_in_ns} ns) overlaps hold window (${scene.hold_duration_ns} ns)",
+                    },
+                    cap,
+                )
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, scene.duration_ns)
+    }
+}
+
+/// Verifies a sequence of `LayoutSnapshot` frames for canvas-bounds overflow,
+/// safe-title-margin clipping, sibling AABB text/badge overlaps, and dead-air
+/// pacing spans.
+pub fn verify_layout(snapshots: Vec<LayoutSnapshot>, config: VerifyConfig) -> VerifyReport {
+    let report = VerifyReport.new(snapshots.len())
+    let cap = effective_max_defects(config)
+    let margin_ratio = normalise_margin_ratio(config.safe_title_margin_ratio)
+
+    for i in 0..snapshots.len() {
+        check_frame_clipping(mut report, snapshots[i], margin_ratio, cap)
+        check_frame_overlaps(mut report, snapshots[i], cap)
+    }
+    check_dead_air(mut report, snapshots, config.dead_air_threshold_ns, cap)
+    report
+}
+
+/// Verifies `snapshots` together with an optional `Timeline` for layout,
+/// pacing, and transition overlap/duration defects.
+pub fn verify_sequence(
+    snapshots: Vec<LayoutSnapshot>,
+    timeline: Option<blooddotdemo.timeline.Timeline>,
+    config: VerifyConfig,
+) -> VerifyReport {
+    let report = verify_layout(snapshots, config)
+    let cap = effective_max_defects(config)
+    if timeline is .Some(tl) {
+        check_timeline_transitions(mut report, tl, cap)
+    }
+    report
+}

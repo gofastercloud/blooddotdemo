@@ -1,0 +1,177 @@
+/// Zero-render verification report schema and `std.Json` codecs (`src/verify/`).
+///
+/// Defines deterministic, bounded report types for layout, pacing, and
+/// transition verification without pixel rasterisation or wall-clock state.
+namespace blooddotdemo.verify
+
+/// Hard upper bound on defects stored in a single `VerifyReport`.
+pub const MAX_REPORT_DEFECTS: u64 = 64
+
+/// Default safe-title margin ratio (5% inset on each edge).
+pub const DEFAULT_SAFE_TITLE_MARGIN_RATIO: f64 = 0.05
+
+/// Default dead-air / frozen-scene threshold in nanoseconds (4 seconds).
+pub const DEFAULT_DEAD_AIR_THRESHOLD_NS: u64 = 4_000_000_000
+
+/// Severity level of a verification defect.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DefectSeverity {
+    Error,
+    Warning,
+}
+
+/// Machine-readable category of a verification defect.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DefectKind {
+    CanvasOverflow,
+    SafeTitleClip,
+    ElementOverlap,
+    DeadAir,
+    TransitionOverlap,
+    TransitionExceedsScene,
+}
+
+/// Role of a `LayoutBox` within a frame snapshot.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BoxKind {
+    Text,
+    Callout,
+    Badge,
+    Container,
+    Slab,
+    Other,
+}
+
+/// Axis-aligned bounding box in screen-space pixels.
+@derive(Copy, Eq, std.Json)
+pub struct BoxBounds {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+/// Single layout element recorded in a frame's `LayoutSnapshot`.
+@derive(Eq, std.Json)
+pub struct LayoutBox {
+    pub id: str,
+    pub kind: BoxKind,
+    pub parent_id: Option<str> = .None,
+    pub group_id: Option<str> = .None,
+    pub bounds: BoxBounds,
+}
+
+/// Zero-render layout snapshot for a single frame at `t_ns`.
+@derive(Eq, std.Json)
+pub struct LayoutSnapshot {
+    pub frame_index: u64,
+    pub t_ns: u64,
+    pub viewport_w: u64,
+    pub viewport_h: u64,
+    pub scene_id: str = "",
+    pub boxes: Vec<LayoutBox> = [],
+    pub visual_hash: Option<u64> = .None,
+}
+
+/// Single layout, pacing, or transition defect detected by the verifier.
+@derive(Eq, std.Json)
+pub struct Defect {
+    pub frame_index: u64,
+    pub t_ns: u64,
+    pub severity: DefectSeverity,
+    pub kind: DefectKind,
+    pub element_id: str,
+    @std.Json(omit_empty)
+    pub other_element_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub overlap_area: Option<f64> = .None,
+    pub bounds: BoxBounds,
+    pub message: str,
+}
+
+/// Configuration for layout, pacing, and transition verification.
+@derive(Copy, Eq, std.Json)
+pub struct VerifyConfig {
+    pub safe_title_margin_ratio: f64 = 0.05,
+    pub dead_air_threshold_ns: u64 = 4_000_000_000,
+    pub max_defects: u64 = 64,
+}
+
+impl std.Default for VerifyConfig {
+    pub fn default() -> VerifyConfig {
+        VerifyConfig {
+            safe_title_margin_ratio: DEFAULT_SAFE_TITLE_MARGIN_RATIO,
+            dead_air_threshold_ns: DEFAULT_DEAD_AIR_THRESHOLD_NS,
+            max_defects: MAX_REPORT_DEFECTS,
+        }
+    }
+}
+
+/// Bounded verification report emitted by `blooddotdemo.verify`.
+@derive(Eq, std.Json)
+pub struct VerifyReport {
+    pub status: str,
+    pub total_frames: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub truncated: bool,
+    pub defects: Vec<Defect>,
+}
+
+/// Returns the effective defect cap, clamped to `[1, MAX_REPORT_DEFECTS]`.
+pub fn effective_max_defects(config: VerifyConfig) -> u64 {
+    if config.max_defects == 0 || config.max_defects > MAX_REPORT_DEFECTS {
+        MAX_REPORT_DEFECTS
+    } else {
+        config.max_defects
+    }
+}
+
+/// Constructs an empty `CLEAN` `VerifyReport` for `total_frames`.
+pub fn VerifyReport.new(total_frames: u64) -> VerifyReport {
+    VerifyReport {
+        status: "CLEAN",
+        total_frames: total_frames,
+        error_count: 0,
+        warning_count: 0,
+        truncated: false,
+        defects: [],
+    }
+}
+
+/// Records a `Defect` into `report`, enforcing `max_defects` (`<= 64`) and
+/// updating `error_count`, `warning_count`, `truncated`, and `status`.
+pub fn VerifyReport.record(mut report: VerifyReport, move defect: Defect, max_defects: u64) {
+    let cap = if max_defects == 0 || max_defects > MAX_REPORT_DEFECTS {
+        MAX_REPORT_DEFECTS
+    } else {
+        max_defects
+    }
+    match defect.severity {
+        .Error => {
+            report.error_count += 1
+            report.status = "FAILED"
+        },
+        .Warning => {
+            report.warning_count += 1
+        },
+    }
+    if report.defects.len() < cap {
+        report.defects.push(defect)
+    } else {
+        report.truncated = true
+    }
+}
+
+/// Serialises a `VerifyReport` to deterministic JSON.
+pub fn report_to_json(report: VerifyReport) -> str {
+    std.json.encode(report)
+}
+
+/// Deserialises a `VerifyReport` from JSON.
+pub fn report_from_json(raw: str) -> VerifyReport fails { std.json.Bad } {
+    std.json.decode<VerifyReport>(raw)?
+}
