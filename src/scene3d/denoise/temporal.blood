@@ -1,0 +1,333 @@
+/// Retina-inspired temporal neighbour blending with 3x3 neighbourhood colour-box
+/// clamping (variance clipping) and lamp-edge firefly clamping.
+///
+/// Previous-frame history buffers are passed explicitly as immutable inputs so
+/// frame evaluation stays a pure deterministic function with zero hidden state.
+namespace blooddotdemo.scene3d.denoise
+
+/// Configuration for Retina-inspired temporal neighbour blending.
+@derive(Copy)
+pub struct TemporalConfig {
+    pub blend_alpha: f64,
+    pub variance_gamma: f64,
+    pub firefly_threshold: f64,
+    pub clamp_fireflies: bool,
+    pub exact: bool,
+}
+
+/// Combined pre/post-denoise Retina pipeline configuration.
+pub struct RetinaConfig {
+    pub pre_temporal: TemporalConfig,
+    pub spatial: AtrousConfig,
+    pub post_temporal: TemporalConfig,
+    pub enable_pre_temporal: bool,
+    pub enable_post_temporal: bool,
+    pub exact: bool,
+}
+
+/// Pure output of `retina_denoise`, carrying explicit history buffers for the next frame.
+pub struct RetinaResult {
+    pub frame: blooddotdemo.scene3d.trace.HdrFrame,
+    pub pre_history: blooddotdemo.scene3d.trace.HdrFrame,
+}
+
+/// Returns default temporal blending parameters (EMA alpha `0.2`, variance gamma `1.5`).
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn temporal_config_default() -> TemporalConfig {
+    TemporalConfig {
+        blend_alpha: 0.20,
+        variance_gamma: 1.50,
+        firefly_threshold: 4.0,
+        clamp_fireflies: true,
+        exact: false,
+    }
+}
+
+/// Returns default Retina-inspired pre-temporal, À-Trous spatial, and post-temporal config.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn retina_config_default() -> RetinaConfig {
+    let pre = temporal_config_default()
+    let post = TemporalConfig {
+        blend_alpha: 0.35,
+        variance_gamma: 1.25,
+        firefly_threshold: 4.0,
+        clamp_fireflies: false,
+        exact: false,
+    }
+    RetinaConfig {
+        pre_temporal: pre,
+        spatial: atrous_config_default(),
+        post_temporal: post,
+        enable_pre_temporal: true,
+        enable_post_temporal: true,
+        exact: false,
+    }
+}
+
+priv fn clamp_firefly_pixels(
+    pixels: Vec<blooddotdemo.scene3d.trace.HdrPixel>,
+    width: u64,
+    height: u64,
+    threshold: f64,
+) -> Vec<blooddotdemo.scene3d.trace.HdrPixel> {
+    let total = width * height
+    let out: Vec<blooddotdemo.scene3d.trace.HdrPixel> = Vec.with_capacity<blooddotdemo.scene3d.trace.HdrPixel>(total)
+    let w_i = width.to_i64()
+    let h_i = height.to_i64()
+    let thresh = if std.f64.is_finite(threshold) && threshold > 0.0 { threshold } else { 4.0 }
+
+    for y in 0..height {
+        let y_i = y.to_i64()
+        for x in 0..width {
+            let x_i = x.to_i64()
+            let idx = y * width + x
+            let cp = pixels[idx]
+            let pr = sanitise_nonneg_f64(cp.r.to_f64())
+            let pg = sanitise_nonneg_f64(cp.g.to_f64())
+            let pb = sanitise_nonneg_f64(cp.b.to_f64())
+            let lum_p = luminance_f64(pr, pg, pb)
+
+            let nb_sum: f64 = 0.0
+            let nb_max: f64 = 0.0
+            let nb_count: f64 = 0.0
+            let dy: i64 = -1
+            while dy <= 1 {
+                let ny_i = y_i + dy
+                if ny_i >= 0 && ny_i < h_i {
+                    let ny = ny_i.to_u64()
+                    let dx: i64 = -1
+                    while dx <= 1 {
+                        let nx_i = x_i + dx
+                        if !(dx == 0 && dy == 0) && nx_i >= 0 && nx_i < w_i {
+                            let q = pixels[ny * width + nx_i.to_u64()]
+                            let ql = luminance_f64(
+                                sanitise_nonneg_f64(q.r.to_f64()),
+                                sanitise_nonneg_f64(q.g.to_f64()),
+                                sanitise_nonneg_f64(q.b.to_f64()),
+                            )
+                            nb_sum += ql
+                            if ql > nb_max { nb_max = ql }
+                            nb_count += 1.0
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+
+            let scale: f64 = 1.0
+            if nb_count > 0.0 && lum_p > 1.0e-6 {
+                let nb_mean = nb_sum / nb_count
+                let lum_cap = std.num.max(nb_max, nb_mean * thresh) + 0.05
+                if lum_p > lum_cap {
+                    scale = lum_cap / lum_p
+                }
+            }
+            out.push(blooddotdemo.scene3d.trace.HdrPixel {
+                r: (pr * scale).to_f32(),
+                g: (pg * scale).to_f32(),
+                b: (pb * scale).to_f32(),
+                a: sanitise_alpha_f32(cp.a),
+            })
+        }
+    }
+    out
+}
+
+priv fn sanitise_pixels(
+    pixels: Vec<blooddotdemo.scene3d.trace.HdrPixel>,
+) -> Vec<blooddotdemo.scene3d.trace.HdrPixel> {
+    let out: Vec<blooddotdemo.scene3d.trace.HdrPixel> = Vec.with_capacity<blooddotdemo.scene3d.trace.HdrPixel>(pixels.len())
+    for i in 0..pixels.len() {
+        let p = pixels[i]
+        out.push(blooddotdemo.scene3d.trace.HdrPixel {
+            r: sanitise_nonneg_f64(p.r.to_f64()).to_f32(),
+            g: sanitise_nonneg_f64(p.g.to_f64()).to_f32(),
+            b: sanitise_nonneg_f64(p.b.to_f64()).to_f32(),
+            a: sanitise_alpha_f32(p.a),
+        })
+    }
+    out
+}
+
+/// Blends `current` with an explicit immutable `previous` frame using 3x3
+/// neighbourhood colour-box variance clipping and optional firefly clamping.
+///
+/// When `config.exact` is `true`, returns `current` unmodified.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn temporal_blend(
+    current: blooddotdemo.scene3d.trace.HdrFrame,
+    previous: Option<blooddotdemo.scene3d.trace.HdrFrame>,
+    config: TemporalConfig,
+) -> blooddotdemo.scene3d.trace.HdrFrame {
+    if config.exact { return current.clone() }
+    let w = current.width
+    let h = current.height
+    let total = w * h
+    if w == 0 || h == 0 || current.pixels.len() != total {
+        return current.clone()
+    }
+
+    let clamped_cur = if config.clamp_fireflies {
+        clamp_firefly_pixels(current.pixels, w, h, config.firefly_threshold)
+    } else {
+        sanitise_pixels(current.pixels)
+    }
+
+    let .Some(prev) = previous else {
+        return blooddotdemo.scene3d.trace.HdrFrame {
+            width: w,
+            height: h,
+            pixels: clamped_cur,
+            aovs: current.aovs.clone(),
+        }
+    }
+    if prev.width != w || prev.height != h || prev.pixels.len() != total {
+        return blooddotdemo.scene3d.trace.HdrFrame {
+            width: w,
+            height: h,
+            pixels: clamped_cur,
+            aovs: current.aovs.clone(),
+        }
+    }
+
+    let alpha = if std.f64.is_finite(config.blend_alpha) {
+        std.f64.clamp(config.blend_alpha, 0.0, 1.0)
+    } else {
+        0.20
+    }
+    let gamma = if std.f64.is_finite(config.variance_gamma) && config.variance_gamma >= 0.0 {
+        config.variance_gamma
+    } else {
+        1.50
+    }
+
+    let out_pixels: Vec<blooddotdemo.scene3d.trace.HdrPixel> = Vec.with_capacity<blooddotdemo.scene3d.trace.HdrPixel>(total)
+    let w_i = w.to_i64()
+    let h_i = h.to_i64()
+
+    for y in 0..h {
+        let y_i = y.to_i64()
+        for x in 0..w {
+            let x_i = x.to_i64()
+            let idx = y * w + x
+
+            let m1_r: f64 = 0.0
+            let m1_g: f64 = 0.0
+            let m1_b: f64 = 0.0
+            let m2_r: f64 = 0.0
+            let m2_g: f64 = 0.0
+            let m2_b: f64 = 0.0
+            let cnt: f64 = 0.0
+
+            let dy: i64 = -1
+            while dy <= 1 {
+                let ny_i = y_i + dy
+                if ny_i >= 0 && ny_i < h_i {
+                    let ny = ny_i.to_u64()
+                    let dx: i64 = -1
+                    while dx <= 1 {
+                        let nx_i = x_i + dx
+                        if nx_i >= 0 && nx_i < w_i {
+                            let q = clamped_cur[ny * w + nx_i.to_u64()]
+                            let qr = sanitise_nonneg_f64(q.r.to_f64())
+                            let qg = sanitise_nonneg_f64(q.g.to_f64())
+                            let qb = sanitise_nonneg_f64(q.b.to_f64())
+                            m1_r += qr
+                            m1_g += qg
+                            m1_b += qb
+                            m2_r += qr * qr
+                            m2_g += qg * qg
+                            m2_b += qb * qb
+                            cnt += 1.0
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+
+            let inv_c = if cnt > 0.0 { 1.0 / cnt } else { 1.0 }
+            let mean_r = m1_r * inv_c
+            let mean_g = m1_g * inv_c
+            let mean_b = m1_b * inv_c
+            let std_r = std.f64.sqrt(sanitise_nonneg_f64(m2_r * inv_c - mean_r * mean_r))
+            let std_g = std.f64.sqrt(sanitise_nonneg_f64(m2_g * inv_c - mean_g * mean_g))
+            let std_b = std.f64.sqrt(sanitise_nonneg_f64(m2_b * inv_c - mean_b * mean_b))
+
+            let box_min_r = sanitise_nonneg_f64(mean_r - gamma * std_r)
+            let box_min_g = sanitise_nonneg_f64(mean_g - gamma * std_g)
+            let box_min_b = sanitise_nonneg_f64(mean_b - gamma * std_b)
+            let box_max_r = mean_r + gamma * std_r
+            let box_max_g = mean_g + gamma * std_g
+            let box_max_b = mean_b + gamma * std_b
+
+            let cp = clamped_cur[idx]
+            let cr = sanitise_nonneg_f64(cp.r.to_f64())
+            let cg = sanitise_nonneg_f64(cp.g.to_f64())
+            let cb = sanitise_nonneg_f64(cp.b.to_f64())
+
+            let pp = prev.pixels[idx]
+            let pr = std.f64.clamp(sanitise_nonneg_f64(pp.r.to_f64()), box_min_r, box_max_r)
+            let pg = std.f64.clamp(sanitise_nonneg_f64(pp.g.to_f64()), box_min_g, box_max_g)
+            let pb = std.f64.clamp(sanitise_nonneg_f64(pp.b.to_f64()), box_min_b, box_max_b)
+
+            let out_r = sanitise_nonneg_f64(pr * (1.0 - alpha) + cr * alpha)
+            let out_g = sanitise_nonneg_f64(pg * (1.0 - alpha) + cg * alpha)
+            let out_b = sanitise_nonneg_f64(pb * (1.0 - alpha) + cb * alpha)
+            let ca = sanitise_alpha_f32(cp.a).to_f64()
+            let pa = sanitise_alpha_f32(pp.a).to_f64()
+            let out_a = std.f64.clamp(pa * (1.0 - alpha) + ca * alpha, 0.0, 1.0)
+
+            out_pixels.push(blooddotdemo.scene3d.trace.HdrPixel {
+                r: out_r.to_f32(),
+                g: out_g.to_f32(),
+                b: out_b.to_f32(),
+                a: out_a.to_f32(),
+            })
+        }
+    }
+
+    blooddotdemo.scene3d.trace.HdrFrame {
+        width: w,
+        height: h,
+        pixels: out_pixels,
+        aovs: current.aovs.clone(),
+    }
+}
+
+/// Runs the full Retina-inspired pre-temporal -> À-Trous spatial -> post-temporal pipeline.
+///
+/// When `config.exact` is `true`, bypasses all filtering and returns `current`
+/// unmodified for ground-truth verification and golden comparisons.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn retina_denoise(
+    current: blooddotdemo.scene3d.trace.HdrFrame,
+    pre_history: Option<blooddotdemo.scene3d.trace.HdrFrame>,
+    post_history: Option<blooddotdemo.scene3d.trace.HdrFrame>,
+    config: RetinaConfig,
+) -> RetinaResult {
+    if config.exact {
+        return RetinaResult {
+            frame: current.clone(),
+            pre_history: current.clone(),
+        }
+    }
+
+    let pre_out = if config.enable_pre_temporal {
+        temporal_blend(current, pre_history, config.pre_temporal)
+    } else {
+        current.clone()
+    }
+    let spatial_out = atrous_denoise(pre_out, config.spatial)
+    let post_out = if config.enable_post_temporal {
+        temporal_blend(spatial_out, post_history, config.post_temporal)
+    } else {
+        spatial_out
+    }
+
+    RetinaResult {
+        frame: post_out,
+        pre_history: pre_out,
+    }
+}
