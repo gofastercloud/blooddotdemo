@@ -1,0 +1,406 @@
+/// Canonical preset catalogue for `blood.demo` MCP tools and resources.
+///
+/// Single source of truth covering studio surfaces, camera motion curves,
+/// device mockups, audio foley kits, typing cadences, caption styles, and
+/// delivery presets (`master`, `web`, `social-9x16`, `prores`).
+namespace blooddotdemo.mcp
+
+/// Studio backdrop surface preset metadata.
+@derive(Eq, std.Json)
+pub struct StudioSurfacePreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub finishes: Vec<str>,
+}
+
+/// Camera interpolation curve preset metadata.
+@derive(Eq, std.Json)
+pub struct CameraCurvePreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub default_stiffness: f64,
+    pub default_damping: f64,
+    pub default_mass: f64,
+}
+
+/// 2.5D hardware or window mockup frame preset metadata.
+@derive(Eq, std.Json)
+pub struct DeviceMockupPreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub chrome: str,
+}
+
+/// Procedural audio foley kit preset metadata.
+@derive(Eq, std.Json)
+pub struct FoleyKitPreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub keystrokes: bool,
+    pub ui_accents: bool,
+    pub camera_whoosh: bool,
+}
+
+/// Terminal typing cadence preset metadata.
+@derive(Eq, std.Json)
+pub struct TypingCadencePreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub base_interval_ms: u64,
+    pub jitter_ms: u64,
+}
+
+/// Caption styling preset metadata.
+@derive(Eq, std.Json)
+pub struct CaptionStylePreset {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub default_position: str,
+}
+
+/// Delivery export preset metadata derived from `blooddotdemo.encode`.
+@derive(Eq, std.Json)
+pub struct DeliveryPresetInfo {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bit_depth: u8,
+    pub pixel_format: str,
+    pub container_ext: str,
+    pub faststart: bool,
+    pub max_bytes: u64,
+    pub audio_codec: str,
+    pub audio_bitrate_kbps: u32,
+    pub video_bitrate_kbps: u32,
+    pub crf: u8,
+}
+
+/// Complete canonical preset catalogue shared across MCP tools and resources.
+@derive(Eq, std.Json)
+pub struct PresetCatalogue {
+    pub schema_version: str,
+    pub studio_surfaces: Vec<StudioSurfacePreset>,
+    pub camera_curves: Vec<CameraCurvePreset>,
+    pub device_mockups: Vec<DeviceMockupPreset>,
+    pub foley_kits: Vec<FoleyKitPreset>,
+    pub typing_cadences: Vec<TypingCadencePreset>,
+    pub caption_styles: Vec<CaptionStylePreset>,
+    pub delivery_presets: Vec<DeliveryPresetInfo>,
+}
+
+priv fn studio_surface_finishes() -> Vec<str> {
+    ["sculpted_vignette", "glass", "brushed_metal"]
+}
+
+/// Returns the canonical list of studio surface presets.
+pub fn studio_surface_presets() -> Vec<StudioSurfacePreset> {
+    let finishes = studio_surface_finishes()
+    [
+        StudioSurfacePreset {
+            id: "midnight",
+            name: "Midnight",
+            description: "Deep slate-indigo studio backdrop with cool rim lighting",
+            finishes: finishes.clone(),
+        },
+        StudioSurfacePreset {
+            id: "catppuccin",
+            name: "Catppuccin",
+            description: "Mocha-inspired dark pastel surface balanced for code and UI",
+            finishes: finishes.clone(),
+        },
+        StudioSurfacePreset {
+            id: "sunset",
+            name: "Sunset",
+            description: "Warm amber-to-plum gradient tuned for launch teasers",
+            finishes: finishes.clone(),
+        },
+        StudioSurfacePreset {
+            id: "aurora",
+            name: "Aurora",
+            description: "Teal and violet northern-lights mesh in linear light",
+            finishes: finishes.clone(),
+        },
+        StudioSurfacePreset {
+            id: "blood",
+            name: "Blood",
+            description: "Signature crimson-obsidian studio surface for Blood demos",
+            finishes: finishes.clone(),
+        },
+        StudioSurfacePreset {
+            id: "minimal",
+            name: "Minimal",
+            description: "Neutral charcoal studio surface with restrained contrast",
+            finishes: finishes,
+        },
+    ]
+}
+
+/// Returns the canonical list of camera motion curve presets.
+pub fn camera_curve_presets() -> Vec<CameraCurvePreset> {
+    [
+        CameraCurvePreset {
+            id: "spring",
+            name: "Spring",
+            description: "Analytical second-order damped harmonic oscillator for natural settles",
+            default_stiffness: 180.0,
+            default_damping: 20.0,
+            default_mass: 1.0,
+        },
+        CameraCurvePreset {
+            id: "ballistic",
+            name: "Ballistic",
+            description: "High-stiffness whip-pan spring for punchy beat-synced transitions",
+            default_stiffness: 320.0,
+            default_damping: 24.0,
+            default_mass: 1.0,
+        },
+        CameraCurvePreset {
+            id: "ease_in_out",
+            name: "Ease In-Out",
+            description: "Smooth cubic Hermite interpolation (3u^2 - 2u^3) between keyframes",
+            default_stiffness: 0.0,
+            default_damping: 0.0,
+            default_mass: 1.0,
+        },
+        CameraCurvePreset {
+            id: "linear",
+            name: "Linear",
+            description: "Constant-rate linear pan and zoom interpolation",
+            default_stiffness: 0.0,
+            default_damping: 0.0,
+            default_mass: 1.0,
+        },
+        CameraCurvePreset {
+            id: "step",
+            name: "Step",
+            description: "Instantaneous cut holding the previous pose until the keyframe timestamp",
+            default_stiffness: 0.0,
+            default_damping: 0.0,
+            default_mass: 1.0,
+        },
+    ]
+}
+
+/// Returns the canonical list of 2.5D device and window mockup presets.
+pub fn device_mockup_presets() -> Vec<DeviceMockupPreset> {
+    [
+        DeviceMockupPreset {
+            id: "floating_slab",
+            name: "Floating Slab",
+            description: "Elevated rounded linear-light slab with soft ambient drop shadow",
+            chrome: "bezel",
+        },
+        DeviceMockupPreset {
+            id: "macbook_pro",
+            name: "MacBook Pro",
+            description: "2.5D laptop hardware frame with anodised aluminium bezel",
+            chrome: "hardware",
+        },
+        DeviceMockupPreset {
+            id: "studio_display",
+            name: "Studio Display",
+            description: "Desktop 16:9 pro monitor frame for high-density walkthroughs",
+            chrome: "hardware",
+        },
+        DeviceMockupPreset {
+            id: "iphone",
+            name: "iPhone",
+            description: "Portrait mobile hardware bezel suited to 9:16 social reels",
+            chrome: "hardware",
+        },
+        DeviceMockupPreset {
+            id: "browser_window",
+            name: "Browser Window",
+            description: "macOS traffic-light browser chrome with subtle titlebar",
+            chrome: "window",
+        },
+        DeviceMockupPreset {
+            id: "terminal_window",
+            name: "Terminal Window",
+            description: "Crisp developer terminal chrome with monospace titlebar",
+            chrome: "window",
+        },
+        DeviceMockupPreset {
+            id: "none",
+            name: "None",
+            description: "Full-bleed frameless source plate without bezel or shadow",
+            chrome: "none",
+        },
+    ]
+}
+
+/// Returns the canonical list of procedural audio foley kit presets.
+pub fn foley_kit_presets() -> Vec<FoleyKitPreset> {
+    [
+        FoleyKitPreset {
+            id: "studio-crisp",
+            name: "Studio Crisp",
+            description: "Balanced mechanical keystrokes, clean UI ticks, and velocity-mapped whooshes",
+            keystrokes: true,
+            ui_accents: true,
+            camera_whoosh: true,
+        },
+        FoleyKitPreset {
+            id: "mechanical-tactile",
+            name: "Mechanical Tactile",
+            description: "Pronounced tactile switch clicks and resonant beat-synced impacts",
+            keystrokes: true,
+            ui_accents: true,
+            camera_whoosh: true,
+        },
+        FoleyKitPreset {
+            id: "minimal-soft",
+            name: "Minimal Soft",
+            description: "Restrained low-profile ticks and gentle ambient transitions",
+            keystrokes: true,
+            ui_accents: true,
+            camera_whoosh: false,
+        },
+        FoleyKitPreset {
+            id: "silent",
+            name: "Silent",
+            description: "Disables procedural foley synthesis while preserving narration and music",
+            keystrokes: false,
+            ui_accents: false,
+            camera_whoosh: false,
+        },
+    ]
+}
+
+/// Returns the canonical list of terminal typing cadence presets.
+pub fn typing_cadence_presets() -> Vec<TypingCadencePreset> {
+    [
+        TypingCadencePreset {
+            id: "smooth",
+            name: "Smooth",
+            description: "Even, rhythmic keystroke pacing with minimal jitter for clean demos",
+            base_interval_ms: 42,
+            jitter_ms: 4,
+        },
+        TypingCadencePreset {
+            id: "brisk",
+            name: "Brisk",
+            description: "Fast, energetic developer typing pace for concise CLI showcases",
+            base_interval_ms: 24,
+            jitter_ms: 5,
+        },
+        TypingCadencePreset {
+            id: "human",
+            name: "Human",
+            description: "Natural variable cadence with word-boundary pauses and occasional hesitations",
+            base_interval_ms: 58,
+            jitter_ms: 22,
+        },
+        TypingCadencePreset {
+            id: "typewriter",
+            name: "Typewriter",
+            description: "Deliberate staccato cadence with pronounced carriage-return pauses",
+            base_interval_ms: 85,
+            jitter_ms: 10,
+        },
+    ]
+}
+
+/// Returns the canonical list of burned-in and sidecar caption style presets.
+pub fn caption_style_presets() -> Vec<CaptionStylePreset> {
+    [
+        CaptionStylePreset {
+            id: "clean",
+            name: "Clean",
+            description: "High-legibility white text over a dark semi-transparent rounded pill",
+            default_position: "bottom",
+        },
+        CaptionStylePreset {
+            id: "high_contrast",
+            name: "High Contrast",
+            description: "Maximum-contrast opaque dark backdrop tuned for WCAG AAA legibility",
+            default_position: "bottom",
+        },
+        CaptionStylePreset {
+            id: "minimal",
+            name: "Minimal",
+            description: "Lightweight translucent caption pill with subtle backdrop separation",
+            default_position: "bottom",
+        },
+    ]
+}
+
+priv fn delivery_info_from_spec(
+    id: str,
+    name: str,
+    description: str,
+    preset: blooddotdemo.encode.DeliveryPreset,
+) -> DeliveryPresetInfo {
+    let s = blooddotdemo.encode.preset_spec(preset)
+    DeliveryPresetInfo {
+        id: id.clone(),
+        name: name.clone(),
+        description: description.clone(),
+        width: s.width,
+        height: s.height,
+        fps: s.fps,
+        bit_depth: s.bit_depth,
+        pixel_format: s.pixel_format,
+        container_ext: s.container_ext,
+        faststart: s.faststart,
+        max_bytes: s.max_bytes,
+        audio_codec: s.audio_codec,
+        audio_bitrate_kbps: s.audio_bitrate_kbps,
+        video_bitrate_kbps: s.video_bitrate_kbps,
+        crf: s.crf,
+    }
+}
+
+/// Returns the canonical list of delivery export presets (`master`, `web`,
+/// `social-9x16`, `prores`) backed by `blooddotdemo.encode.preset_spec`.
+pub fn delivery_preset_infos() -> Vec<DeliveryPresetInfo> {
+    [
+        delivery_info_from_spec(
+            "master",
+            "Master",
+            "10-bit 1080p60 archival MP4 master with high-bitrate HEVC/H.264 encoding",
+            .Master,
+        ),
+        delivery_info_from_spec(
+            "web",
+            "Web",
+            "Fast-start 1080p60 MP4 optimised under the 5 MB web delivery budget",
+            .Web,
+        ),
+        delivery_info_from_spec(
+            "social-9x16",
+            "Social 9x16",
+            "Vertical 1080x1920 60fps MP4 framed for Reels, Shorts, and mobile feeds",
+            .Social9x16,
+        ),
+        delivery_info_from_spec(
+            "prores",
+            "ProRes",
+            "10-bit 4:2:2 QuickTime ProRes mezzanine master for NLE finishing",
+            .ProRes,
+        ),
+    ]
+}
+
+/// Returns the complete canonical `PresetCatalogue`.
+pub fn canonical_preset_catalogue() -> PresetCatalogue {
+    PresetCatalogue {
+        schema_version: "blood.demo/v2",
+        studio_surfaces: studio_surface_presets(),
+        camera_curves: camera_curve_presets(),
+        device_mockups: device_mockup_presets(),
+        foley_kits: foley_kit_presets(),
+        typing_cadences: typing_cadence_presets(),
+        caption_styles: caption_style_presets(),
+        delivery_presets: delivery_preset_infos(),
+    }
+}
