@@ -1,0 +1,204 @@
+/// Core 48 kHz stereo PCM buffer types, nanosecond-to-sample conversion, and amplitude helpers.
+///
+/// All audio processing in `blood.demo` operates at a fixed 48,000 Hz stereo sample rate
+/// using deterministic pure-function evaluation with bounded allocations.
+namespace blooddotdemo
+
+/// Fixed engine audio sample rate in Hertz (48 kHz).
+pub const AUDIO_SAMPLE_RATE_HZ: u64 = 48_000
+
+/// Maximum permitted frame count per `StereoBuffer` (10 minutes at 48 kHz = 28,800,000 frames).
+pub const MAX_AUDIO_FRAMES: u64 = 28_800_000
+
+/// Maximum permitted duration in nanoseconds corresponding to `MAX_AUDIO_FRAMES`.
+pub const MAX_AUDIO_DURATION_NS: u64 = 600_000_000_000
+
+/// Fixed 48 kHz sample rate marker for `blood.demo` audio buffers.
+@derive(Copy, Eq)
+pub enum SampleRate {
+    Hz48000,
+}
+
+/// Returns the sample rate in Hertz (`48_000`).
+priv fn sample_rate_hz(rate: SampleRate) -> u64 {
+    match rate {
+        .Hz48000 => AUDIO_SAMPLE_RATE_HZ,
+    }
+}
+
+/// Errors raised by fail-closed audio buffer construction and RIFF/WAVE codec operations.
+@derive(Copy, Eq)
+pub enum AudioError {
+    DurationExceedsCap,
+    ChannelCountMismatch,
+    InvalidFrameIndex,
+    NonFiniteSample,
+    TruncatedHeader,
+    InvalidRiffHeader,
+    UnsupportedFormat,
+    UnsupportedSampleRate,
+    UnsupportedChannels,
+    UnsupportedBitDepth,
+    InvalidChunkSize,
+    MissingFmtChunk,
+    MissingDataChunk,
+    TruncatedData,
+}
+
+/// 48 kHz stereo floating-point PCM buffer (`f64` planar channels, `f32` interchange).
+pub struct StereoBuffer {
+    pub sample_rate: SampleRate,
+    pub frames: u64,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+/// Validates that `frames` does not exceed `MAX_AUDIO_FRAMES`.
+priv fn check_frame_cap(frames: u64) -> u64 fails { AudioError } {
+    if frames > MAX_AUDIO_FRAMES {
+        fail .DurationExceedsCap
+    }
+    frames
+}
+
+/// Deterministic nanosecond-to-sample conversion at 48,000 Hz with half-up rounding.
+///
+/// Uses exact reduced fraction `48_000 / 1_000_000_000 = 3 / 62_500` split by quotient
+/// and remainder so it is exact and overflow-free across the entire `u64` range.
+priv fn ns_to_sample(t_ns: u64) -> u64 {
+    let q = t_ns / 62_500
+    let r = t_ns % 62_500
+    q * 3 + (r * 3 + 31_250) / 62_500
+}
+
+/// Deterministic sample-to-nanosecond conversion at 48,000 Hz with nearest rounding.
+priv fn sample_to_ns(sample: u64) -> u64 {
+    let q = sample / 3
+    let r = sample % 3
+    q * 62_500 + (r * 62_500 + 1) / 3
+}
+
+/// Allocates a 48 kHz stereo buffer filled with digital silence (`0.0`).
+priv fn stereo_buffer_silence(frames: u64) -> StereoBuffer fails { AudioError } {
+    let count = check_frame_cap(frames)?
+    let left = Vec.filled(count, 0.0)
+    let right = Vec.filled(count, 0.0)
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: count,
+        left: left,
+        right: right,
+    }
+}
+
+/// Allocates a 48 kHz stereo silence buffer sized for `duration_ns` nanoseconds.
+priv fn stereo_buffer_from_duration_ns(duration_ns: u64) -> StereoBuffer fails { AudioError } {
+    if duration_ns > MAX_AUDIO_DURATION_NS {
+        fail .DurationExceedsCap
+    }
+    let frames = ns_to_sample(duration_ns)
+    stereo_buffer_silence(frames)?
+}
+
+/// Constructs a `StereoBuffer` from planar `left` and `right` `f64` channel vectors.
+priv fn stereo_buffer_from_channels(
+    move left: Vec<f64>,
+    move right: Vec<f64>,
+) -> StereoBuffer fails { AudioError } {
+    if left.len() != right.len() {
+        fail .ChannelCountMismatch
+    }
+    let frames = check_frame_cap(left.len())?
+    for i in 0..frames {
+        if !std.f64.is_finite(left[i]) || !std.f64.is_finite(right[i]) {
+            fail .NonFiniteSample
+        }
+    }
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: left,
+        right: right,
+    }
+}
+
+/// Constructs a `StereoBuffer` from interleaved `f32` stereo samples (`[L0, R0, L1, R1, ...]`).
+priv fn stereo_buffer_from_interleaved_f32(samples: [f32]) -> StereoBuffer fails { AudioError } {
+    if samples.len() % 2 != 0 {
+        fail .ChannelCountMismatch
+    }
+    let frames = check_frame_cap(samples.len() / 2)?
+    let left = Vec.with_capacity(frames)
+    let right = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let l = samples[i * 2]
+        let r = samples[i * 2 + 1]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            fail .NonFiniteSample
+        }
+        left.push(l.to_f64())
+        right.push(r.to_f64())
+    }
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: left,
+        right: right,
+    }
+}
+
+/// Exports the buffer as interleaved `f32` stereo samples (`[L0, R0, L1, R1, ...]`).
+priv fn stereo_buffer_to_interleaved_f32(buf: StereoBuffer) -> Vec<f32> {
+    let out = Vec.with_capacity(buf.frames * 2)
+    for i in 0..buf.frames {
+        out.push(buf.left[i].to_f32())
+        out.push(buf.right[i].to_f32())
+    }
+    out
+}
+
+/// Returns the buffer duration in nanoseconds at 48,000 Hz.
+priv fn stereo_buffer_duration_ns(buf: StereoBuffer) -> u64 {
+    sample_to_ns(buf.frames)
+}
+
+/// Returns the peak absolute sample amplitude across both channels (`0.0` for empty buffers).
+priv fn stereo_buffer_peak_amplitude(buf: StereoBuffer) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..buf.frames {
+        let l_abs = std.f64.abs(buf.left[i])
+        let r_abs = std.f64.abs(buf.right[i])
+        if l_abs > peak {
+            peak = l_abs
+        }
+        if r_abs > peak {
+            peak = r_abs
+        }
+    }
+    peak
+}
+
+/// Returns the root-mean-square (RMS) amplitude across all stereo samples (`0.0` for empty buffers).
+priv fn stereo_buffer_rms_amplitude(buf: StereoBuffer) -> f64 {
+    if buf.frames == 0 {
+        return 0.0
+    }
+    let sum_sq: f64 = 0.0
+    for i in 0..buf.frames {
+        let l = buf.left[i]
+        let r = buf.right[i]
+        sum_sq += l * l + r * r
+    }
+    let sample_count = (buf.frames * 2).to_f64()
+    std.f64.sqrt(sum_sq / sample_count)
+}
+
+/// Returns `true` iff every sample in both channels is exact digital silence (`0.0` / `-0.0`).
+priv fn stereo_buffer_is_digital_silence(buf: StereoBuffer) -> bool {
+    for i in 0..buf.frames {
+        if std.f64.abs(buf.left[i]) != 0.0 || std.f64.abs(buf.right[i]) != 0.0 {
+            return false
+        }
+    }
+    true
+}
