@@ -1,0 +1,200 @@
+/// Deterministic stdio round-trip and validation tests for MCP resources
+/// (`src/mcp/resources.blood`) and Writer/Editor prompts (`src/mcp/prompts.blood`).
+namespace blooddotdemo.mcp
+
+priv fn rp_default_server() -> McpServer {
+    McpServer.new(
+        ServerInfo {
+            name: "blood-demo-test",
+            version: "0.1.0",
+            instructions: "Test server",
+        },
+        .None,
+    )
+}
+
+priv fn rp_parse_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn run_stdio_resources_roundtrip() needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let srv = rp_default_server()
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://schema/v2\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://presets\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://guides/writer\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://guides/editor\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://does/not/exist\"}}\n")
+
+    std.sys.Stdio.Capture.feed_text(transcript.to_str()?)
+    srv.run_stdio()?
+
+    let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+    assert(lines.len() == 7)
+
+    // Line 1 (id=2): resources/list contains all four canonical resources.
+    let list_res = rp_parse_json(lines[1])?.get("result")?.get("resources")?
+    assert(list_res.len() == 4)
+    assert(list_res.at(0)?.get("uri")?.as_str() == .Some(RESOURCE_URI_SCHEMA_V2))
+    assert(list_res.at(0)?.get("mimeType")?.as_str() == .Some("application/json"))
+    assert(list_res.at(1)?.get("uri")?.as_str() == .Some(RESOURCE_URI_PRESETS))
+    assert(list_res.at(1)?.get("mimeType")?.as_str() == .Some("application/json"))
+    assert(list_res.at(2)?.get("uri")?.as_str() == .Some(RESOURCE_URI_GUIDE_WRITER))
+    assert(list_res.at(2)?.get("mimeType")?.as_str() == .Some("text/markdown"))
+    assert(list_res.at(3)?.get("uri")?.as_str() == .Some(RESOURCE_URI_GUIDE_EDITOR))
+    assert(list_res.at(3)?.get("mimeType")?.as_str() == .Some("text/markdown"))
+
+    // Line 2 (id=3): blood-demo://schema/v2 returns valid JSON schema.
+    let schema_item = rp_parse_json(lines[2])?.get("result")?.get("contents")?.at(0)?
+    assert(schema_item.get("uri")?.as_str() == .Some(RESOURCE_URI_SCHEMA_V2))
+    assert(schema_item.get("mimeType")?.as_str() == .Some("application/json"))
+    let schema_text = schema_item.get("text")?.as_str() ?? ""
+    let schema_doc = rp_parse_json(schema_text)?
+    assert(schema_doc.get("$$id")?.as_str() == .Some("blood-demo://schema/v2"))
+    assert(schema_doc.get("properties")?.get("schema")?.get("const")?.as_str() == .Some("blood.demo/v2"))
+
+    // Line 3 (id=4): blood-demo://presets reuses canonical_preset_catalogue().
+    let presets_item = rp_parse_json(lines[3])?.get("result")?.get("contents")?.at(0)?
+    assert(presets_item.get("uri")?.as_str() == .Some(RESOURCE_URI_PRESETS))
+    assert(presets_item.get("mimeType")?.as_str() == .Some("application/json"))
+    let presets_text = presets_item.get("text")?.as_str() ?? ""
+    let decoded_cat = std.json.decode<PresetCatalogue>(presets_text)?
+    assert(decoded_cat == canonical_preset_catalogue())
+
+    // Line 4 (id=5): blood-demo://guides/writer returns markdown prose.
+    let writer_item = rp_parse_json(lines[4])?.get("result")?.get("contents")?.at(0)?
+    assert(writer_item.get("uri")?.as_str() == .Some(RESOURCE_URI_GUIDE_WRITER))
+    assert(writer_item.get("mimeType")?.as_str() == .Some("text/markdown"))
+    let writer_md = writer_item.get("text")?.as_str() ?? ""
+    assert(writer_md.contains("beat_grid"))
+    assert(writer_md.contains("validate_storyboard"))
+
+    // Line 5 (id=6): blood-demo://guides/editor returns markdown prose.
+    let editor_item = rp_parse_json(lines[5])?.get("result")?.get("contents")?.at(0)?
+    assert(editor_item.get("uri")?.as_str() == .Some(RESOURCE_URI_GUIDE_EDITOR))
+    assert(editor_item.get("mimeType")?.as_str() == .Some("text/markdown"))
+    let editor_md = editor_item.get("text")?.as_str() ?? ""
+    assert(editor_md.contains("WCAG 2.3.1"))
+    assert(editor_md.contains("Normalise"))
+
+    // Line 6 (id=7): unknown URI fails closed with JSONRPC_INVALID_PARAMS (-32602).
+    let unknown_err = rp_parse_json(lines[6])?.get("error")?
+    assert(unknown_err.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+}
+
+test "stdio round-trip covers resources/list, resources/read for all 4 URIs, and unknown URI error" {
+    provide { std.sys.Host } {
+        let res: Option<()> = provide { std.sys.Stdio.Capture } {
+            try run_stdio_resources_roundtrip()
+        }
+        assert(res is .Some(_))
+    }
+}
+
+priv fn run_stdio_prompts_roundtrip() needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let srv = rp_default_server()
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/list\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer\",\"arguments\":{\"topic\":\"CLI replay\",\"audience\":\"systems engineers\",\"duration_seconds\":20,\"theme\":\"aurora\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer\",\"arguments\":{\"topic\":\"Quick tour\",\"duration_seconds\":\"15\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"editor\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"editor\",\"arguments\":{\"storyboard_path\":\"demos/launch.json\",\"target_preset\":\"social-9x16\",\"strict_wcag\":false}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(transcript.to_str()?)
+    srv.run_stdio()?
+
+    let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+    assert(lines.len() == 6)
+
+    // Line 0 (id=1): server/discover advertises resources and prompts manifests.
+    let disc = rp_parse_json(lines[0])?.get("result")?
+    assert(disc.get("resources")?.len() == 4)
+    assert(disc.get("prompts")?.len() == 2)
+
+    // Line 1 (id=2): prompts/list includes writer and editor with argument metadata.
+    let plist = rp_parse_json(lines[1])?.get("result")?.get("prompts")?
+    assert(plist.len() == 2)
+    assert(plist.at(0)?.get("name")?.as_str() == .Some(PROMPT_NAME_WRITER))
+    assert(plist.at(0)?.get("arguments")?.at(0)?.get("name")?.as_str() == .Some("topic"))
+    assert(plist.at(0)?.get("arguments")?.at(0)?.get("required")?.as_bool() == .Some(true))
+    assert(plist.at(1)?.get("name")?.as_str() == .Some(PROMPT_NAME_EDITOR))
+
+    // Line 2 (id=3): writer prompt with explicit typed args.
+    let w_res = rp_parse_json(lines[2])?.get("result")?
+    assert(w_res.get("description")?.as_str() == .Some("Writer storyboarding workflow for CLI replay"))
+    let w_msgs = w_res.get("messages")?
+    assert(w_msgs.len() == 2)
+    assert(w_msgs.at(0)?.get("role")?.as_str() == .Some("user"))
+    let w_user = w_msgs.at(0)?.get("content")?.get("text")?.as_str() ?? ""
+    assert(w_user.contains("CLI replay"))
+    assert(w_user.contains("systems engineers"))
+    assert(w_user.contains("20s (40 beats"))
+    assert(w_user.contains("aurora"))
+    assert(w_user.contains(RESOURCE_URI_GUIDE_WRITER))
+    assert(w_msgs.at(1)?.get("role")?.as_str() == .Some("assistant"))
+
+    // Line 3 (id=4): writer prompt accepts stringified integer duration_seconds.
+    let w2_user = rp_parse_json(lines[3])?.get("result")?.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() ?? ""
+    assert(w2_user.contains("15s (30 beats"))
+
+    // Line 4 (id=5): editor prompt with default arguments.
+    let e_res = rp_parse_json(lines[4])?.get("result")?
+    assert(e_res.get("description")?.as_str() == .Some("Editor pacing and visual QA workflow for storyboard.json"))
+    let e_user = e_res.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() ?? ""
+    assert(e_user.contains("storyboard.json"))
+    assert(e_user.contains("web"))
+    assert(e_user.contains("strict WCAG 2.3.1"))
+    assert(e_user.contains(RESOURCE_URI_GUIDE_EDITOR))
+
+    // Line 5 (id=6): editor prompt with explicit overrides.
+    let e2_user = rp_parse_json(lines[5])?.get("result")?.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() ?? ""
+    assert(e2_user.contains("demos/launch.json"))
+    assert(e2_user.contains("social-9x16"))
+    assert(e2_user.contains("standard visual legibility checks"))
+}
+
+test "stdio round-trip covers prompts/list and prompts/get for writer and editor" {
+    provide { std.sys.Host } {
+        let res: Option<()> = provide { std.sys.Stdio.Capture } {
+            try run_stdio_prompts_roundtrip()
+        }
+        assert(res is .Some(_))
+    }
+}
+
+test "prompts/get and resource handlers fail closed on invalid arguments or mismatched URI" {
+    provide { std.sys.Host } {
+        let srv = rp_default_server()
+
+        // Missing required topic.
+        let r1 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer\",\"arguments\":{}}}") ?? ""
+        assert(rp_parse_json(r1)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Unknown theme preset.
+        let r2 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer\",\"arguments\":{\"topic\":\"demo\",\"theme\":\"neon_invalid\"}}}") ?? ""
+        assert(rp_parse_json(r2)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Out-of-range duration_seconds.
+        let r3 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer\",\"arguments\":{\"topic\":\"demo\",\"duration_seconds\":2}}}") ?? ""
+        assert(rp_parse_json(r3)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Unknown target_preset on editor.
+        let r4 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"editor\",\"arguments\":{\"target_preset\":\"avi_unknown\"}}}") ?? ""
+        assert(rp_parse_json(r4)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Invalid strict_wcag boolean.
+        let r5 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"editor\",\"arguments\":{\"strict_wcag\":\"maybe\"}}}") ?? ""
+        assert(rp_parse_json(r5)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Unknown prompt name.
+        let r6 = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"producer\"}}") ?? ""
+        assert(rp_parse_json(r6)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        // Direct resource handler rejects mismatched URI.
+        assert(read_presets("blood-demo://wrong") is .Err(_))
+    }
+}

@@ -123,6 +123,8 @@ pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpSe
     }
     register_env_tools(mut srv)
     register_storyboard_tools(mut srv)
+    register_resources(mut srv)
+    register_prompts(mut srv)
     srv
 }
 
@@ -133,7 +135,14 @@ pub fn McpServer.register_tool(
     spec: ToolSpec,
     handler: fn(ToolCallContext) -> std.Result<ToolCallResult, RpcError>,
 ) {
-    srv.tools.push(RegisteredTool { spec: spec.clone(), handler: handler })
+    let reg = RegisteredTool { spec: spec.clone(), handler: handler }
+    for i in 0..srv.tools.len() {
+        if srv.tools[i].spec.name == spec.name {
+            srv.tools[i] = reg
+            return
+        }
+    }
+    srv.tools.push(reg)
 }
 
 /// Registers a resource specification and reader on `srv`.
@@ -143,7 +152,14 @@ pub fn McpServer.register_resource(
     spec: ResourceSpec,
     handler: fn(str) -> std.Result<ResourceContent, RpcError>,
 ) {
-    srv.resources.push(RegisteredResource { spec: spec.clone(), handler: handler })
+    let reg = RegisteredResource { spec: spec.clone(), handler: handler }
+    for i in 0..srv.resources.len() {
+        if srv.resources[i].spec.uri == spec.uri {
+            srv.resources[i] = reg
+            return
+        }
+    }
+    srv.resources.push(reg)
 }
 
 /// Registers a prompt specification and generator on `srv`.
@@ -153,7 +169,14 @@ pub fn McpServer.register_prompt(
     spec: PromptSpec,
     handler: fn(str) -> std.Result<PromptResult, RpcError>,
 ) {
-    srv.prompts.push(RegisteredPrompt { spec: spec.clone(), handler: handler })
+    let reg = RegisteredPrompt { spec: spec.clone(), handler: handler }
+    for i in 0..srv.prompts.len() {
+        if srv.prompts[i].spec.name == spec.name {
+            srv.prompts[i] = reg
+            return
+        }
+    }
+    srv.prompts.push(reg)
 }
 
 priv fn handle_initialize(mut srv: McpServer, params_opt: Option<std.json.Cursor>) -> str {
