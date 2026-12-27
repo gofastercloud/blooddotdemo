@@ -1,0 +1,126 @@
+/// Unit tests for separable Gaussian blur: energy conservation, sub-region
+/// isolation, edge-clamped boundaries, and bit-identical determinism.
+namespace blooddotdemo.render
+
+fn sum_canvas(c: LinearCanvas) -> (f32, f32, f32, f32) {
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let sa: f32 = 0.0
+    for px in c.pixels {
+        sr += px.r
+        sg += px.g
+        sb += px.b
+        sa += px.a
+    }
+    (sr, sg, sb, sa)
+}
+
+fn canvas_bits_equal(a: LinearCanvas, b: LinearCanvas) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if std.f32.to_bits(pa.r) != std.f32.to_bits(pb.r) ||
+           std.f32.to_bits(pa.g) != std.f32.to_bits(pb.g) ||
+           std.f32.to_bits(pa.b) != std.f32.to_bits(pb.b) ||
+           std.f32.to_bits(pa.a) != std.f32.to_bits(pb.a) {
+            return false
+        }
+    }
+    true
+}
+
+test "blur_canvas conserves energy on uniform and impulse canvases" {
+    let uniform = canvas_new(12, 10)
+    let fill = rgba_new(0.4, 0.7, 0.2, 0.8)
+    canvas_clear(mut uniform, fill)
+    let blurred_uniform = blur_canvas(uniform, 2.0)
+    for px in blurred_uniform.pixels {
+        assert(std.f32.abs(px.r - fill.r) < 1e-5)
+        assert(std.f32.abs(px.g - fill.g) < 1e-5)
+        assert(std.f32.abs(px.b - fill.b) < 1e-5)
+        assert(std.f32.abs(px.a - fill.a) < 1e-5)
+    }
+
+    let impulse = canvas_new(21, 21)
+    canvas_set_linear(mut impulse, 10, 10, rgba_new(1.0, 0.5, 0.25, 1.0))
+    let (r0, g0, b0, a0) = sum_canvas(impulse)
+    let blurred = blur_canvas(impulse, 1.5)
+    let (r1, g1, b1, a1) = sum_canvas(blurred)
+    assert(std.f32.abs(r0 - r1) < 1e-4)
+    assert(std.f32.abs(g0 - g1) < 1e-4)
+    assert(std.f32.abs(b0 - b1) < 1e-4)
+    assert(std.f32.abs(a0 - a1) < 1e-4)
+    assert(canvas_get_linear(blurred, 10, 10).r < 1.0)
+    assert(canvas_get_linear(blurred, 11, 10).r > 0.0)
+}
+
+test "blur_region isolates sub-rectangle from surrounding pixels" {
+    let canvas = canvas_new(16, 16)
+    let outside = rgba_new(0.9, 0.1, 0.1, 1.0)
+    let inside_a = rgba_new(0.0, 0.8, 0.2, 1.0)
+    let inside_b = rgba_new(0.0, 0.0, 0.0, 1.0)
+
+    canvas_clear(mut canvas, outside)
+    canvas_fill_rect(mut canvas, 4, 4, 8, 8, inside_b)
+    canvas_set_linear(mut canvas, 7, 7, inside_a)
+
+    let before = LinearCanvas {
+        width: canvas.width,
+        height: canvas.height,
+        pixels: canvas.pixels.clone(),
+    }
+
+    blur_region(mut canvas, 4, 4, 8, 8, 1.5)
+
+    for y in 0..16 {
+        for x in 0..16 {
+            if x < 4 || x >= 12 || y < 4 || y >= 12 {
+                let p_after = canvas_get_linear(canvas, x.to_i64(), y.to_i64())
+                let p_before = canvas_get_linear(before, x.to_i64(), y.to_i64())
+                assert(std.f32.to_bits(p_after.r) == std.f32.to_bits(p_before.r))
+                assert(std.f32.to_bits(p_after.g) == std.f32.to_bits(p_before.g))
+                assert(std.f32.to_bits(p_after.b) == std.f32.to_bits(p_before.b))
+                assert(std.f32.to_bits(p_after.a) == std.f32.to_bits(p_before.a))
+            } else {
+                assert(canvas_get_linear(canvas, x.to_i64(), y.to_i64()).r == 0.0)
+            }
+        }
+    }
+}
+
+test "blur handles non-positive sigma and produces bit-identical deterministic output" {
+    let src = canvas_new(18, 14)
+    fill_rounded_rect(mut src, 3.0, 2.0, 12.0, 10.0, 3.0, rgba_new(0.6, 0.4, 0.9, 1.0))
+
+    let noop = blur_canvas(src, 0.0)
+    assert(canvas_bits_equal(src, noop))
+
+    let run1 = blur_canvas(src, 2.2)
+    let run2 = blur_canvas(src, 2.2)
+    assert(canvas_bits_equal(run1, run2))
+}
+
+test "blur handles sub-threshold positive sigma without NaN and clips extreme region bounds" {
+    // Sigma = 1e-25 is positive, but 2.0 * sigma * sigma underflows f32 to 0.0
+    let kernel = build_gaussian_kernel(1e-25, 2)
+    assert(kernel.len() == 5)
+    for w in kernel {
+        assert(std.f32.is_finite(w))
+    }
+    assert(kernel[0] == 0.0 && kernel[1] == 0.0 && kernel[2] == 1.0 && kernel[3] == 0.0 && kernel[4] == 0.0)
+
+    let src = canvas_new(8, 8)
+    canvas_clear(mut src, rgba_new(0.3, 0.6, 0.9, 1.0))
+    let subnormal_blurred = blur_canvas(src, 1e-25)
+    assert(canvas_bits_equal(src, subnormal_blurred))
+
+    // Extreme i64 region bounds must clip safely without overflow
+    let region_test = canvas_new(8, 8)
+    canvas_clear(mut region_test, rgba_new(0.5, 0.5, 0.5, 1.0))
+    blur_region(mut region_test, 2, 2, std.i64.MAX, std.i64.MAX, 1.5)
+    assert(std.f32.abs(canvas_get_linear(region_test, 4, 4).r - 0.5) < 1e-5)
+}

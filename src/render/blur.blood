@@ -1,0 +1,141 @@
+/// Separable Gaussian blur for linear-light framebuffers.
+///
+/// Supports both full-canvas passes and isolated sub-rectangle regions (used
+/// for drop shadows and pre-camera privacy blur masks) with edge-clamped
+/// boundary sampling.
+namespace blooddotdemo.render
+
+priv const MAX_BLUR_RADIUS: i64 = 128
+
+priv fn identity_kernel(radius: i64) -> Vec<f32> {
+    let r = std.num.max(radius, 0)
+    let len = (r * 2 + 1).to_u64()
+    let weights = Vec.filled<f32>(len, 0.0)
+    weights[r.to_u64()] = 1.0
+    weights
+}
+
+/// Builds a normalised 1D Gaussian kernel of length `2 * radius + 1`.
+priv fn build_gaussian_kernel(sigma: f32, radius: i64) -> Vec<f32> {
+    let r = std.num.max(radius, 0)
+    if !std.f32.is_finite(sigma) || sigma <= 0.0 {
+        return identity_kernel(r)
+    }
+    let two_sigma_sq = 2.0 * sigma * sigma
+    if !std.f32.is_finite(two_sigma_sq) || two_sigma_sq <= 0.0 {
+        return identity_kernel(r)
+    }
+
+    let len = (r * 2 + 1).to_u64()
+    let weights = Vec.with_capacity<f32>(len)
+    let sum: f32 = 0.0
+
+    for i in 0..len {
+        let d = (i.to_i64() - r).to_f32()
+        let w = std.f32.exp(-(d * d) / two_sigma_sq)
+        weights.push(w)
+        sum += w
+    }
+
+    if sum > 0.0 && std.f32.is_finite(sum) {
+        for w in mut weights {
+            w = w / sum
+        }
+        return weights
+    }
+    identity_kernel(r)
+}
+
+/// Applies a separable Gaussian blur with standard deviation `sigma` to the
+/// clipped sub-rectangle `[x, x + w) x [y, y + h)` in place.
+///
+/// Sampling is edge-clamped to the clipped sub-rectangle so pixels outside the
+/// region never bleed in and remain bit-for-bit untouched.
+priv fn blur_region(
+    mut canvas: LinearCanvas,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    sigma: f32,
+) {
+    if !std.f32.is_finite(sigma) || sigma <= 0.0 ||
+       w <= 0 || h <= 0 || canvas.width == 0 || canvas.height == 0 {
+        return
+    }
+    let two_sigma_sq = 2.0 * sigma * sigma
+    if !std.f32.is_finite(two_sigma_sq) || two_sigma_sq <= 0.0 {
+        return
+    }
+    let (x0, y0, x1, y1) = clip_rect(canvas, x, y, w, h)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+
+    let rw = (x1 - x0).to_u64()
+    let rh = (y1 - y0).to_u64()
+    let radius = std.num.clamp(std.f32.ceil(sigma * 3.0).to_i64(), 1, MAX_BLUR_RADIUS)
+    let kernel = build_gaussian_kernel(sigma, radius)
+    let klen = kernel.len()
+
+    // Horizontal pass: canvas -> temp buffer (region-local).
+    let temp = Vec.filled<LinearRgba>(rw * rh, rgba_transparent())
+    let max_lx = rw.to_i64() - 1
+    let max_ly = rh.to_i64() - 1
+
+    for ly in 0..rh.to_i64() {
+        let src_row = (y0 + ly).to_u64() * canvas.width
+        let tmp_row = ly.to_u64() * rw
+        for lx in 0..rw.to_i64() {
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            let acc_a: f32 = 0.0
+            for ki in 0..klen {
+                let offset = ki.to_i64() - radius
+                let sx = x0 + std.num.clamp(lx + offset, 0, max_lx)
+                let px = canvas.pixels[src_row + sx.to_u64()]
+                let wt = kernel[ki]
+                acc_r += px.r * wt
+                acc_g += px.g * wt
+                acc_b += px.b * wt
+                acc_a += px.a * wt
+            }
+            temp[tmp_row + lx.to_u64()] = rgba_new(acc_r, acc_g, acc_b, acc_a)
+        }
+    }
+
+    // Vertical pass: temp buffer -> canvas region.
+    for ly in 0..rh.to_i64() {
+        let dst_row = (y0 + ly).to_u64() * canvas.width
+        for lx in 0..rw.to_i64() {
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            let acc_a: f32 = 0.0
+            for ki in 0..klen {
+                let offset = ki.to_i64() - radius
+                let sy = std.num.clamp(ly + offset, 0, max_ly)
+                let px = temp[sy.to_u64() * rw + lx.to_u64()]
+                let wt = kernel[ki]
+                acc_r += px.r * wt
+                acc_g += px.g * wt
+                acc_b += px.b * wt
+                acc_a += px.a * wt
+            }
+            canvas.pixels[dst_row + (x0 + lx).to_u64()] = rgba_new(acc_r, acc_g, acc_b, acc_a)
+        }
+    }
+}
+
+/// Returns a new canvas containing `src` blurred across its entire extent with
+/// edge-clamped boundary sampling.
+priv fn blur_canvas(src: LinearCanvas, sigma: f32) -> LinearCanvas {
+    let dst = LinearCanvas {
+        width: src.width,
+        height: src.height,
+        pixels: src.pixels.clone(),
+    }
+    blur_region(mut dst, 0, 0, src.width.to_i64(), src.height.to_i64(), sigma)
+    dst
+}

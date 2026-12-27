@@ -1,0 +1,140 @@
+/// Analytical signed-distance-field (SDF) evaluation and subpixel-antialiased
+/// rounded-rectangle mask rendering.
+namespace blooddotdemo.render
+
+/// Evaluates the signed distance from `(px, py)` to an axis-aligned rounded
+/// rectangle centred at `(cx, cy)` with half-extents `(half_w, half_h)` and
+/// corner `radius`.
+///
+/// Negative values are inside the shape, `0.0` lies on the boundary, and
+/// positive values are outside. Non-finite inputs return `+1.0`.
+priv fn rounded_rect_sdf(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) ||
+       !std.f32.is_finite(cx) || !std.f32.is_finite(cy) ||
+       !std.f32.is_finite(half_w) || !std.f32.is_finite(half_h) ||
+       !std.f32.is_finite(radius) {
+        return 1.0
+    }
+    let hw = std.f32.max(half_w, 0.0)
+    let hh = std.f32.max(half_h, 0.0)
+    let r = std.f32.clamp(radius, 0.0, std.f32.min(hw, hh))
+
+    let qx = std.f32.abs(px - cx) - (hw - r)
+    let qy = std.f32.abs(py - cy) - (hh - r)
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    let outside = std.f32.sqrt(ox * ox + oy * oy)
+    let inside = std.f32.min(std.f32.max(qx, qy), 0.0)
+    outside + inside - r
+}
+
+/// Converts a signed distance into crisp antialiased coverage in `[0.0, 1.0]`
+/// across an edge transition of `aa_width` pixels (clamped to `>= 0.0001`).
+priv fn sdf_coverage(distance: f32, aa_width: f32) -> f32 {
+    if !std.f32.is_finite(distance) {
+        return 0.0
+    }
+    let aa = if std.f32.is_finite(aa_width) {
+        std.f32.max(aa_width, 0.0001)
+    } else {
+        1.0
+    }
+    std.f32.clamp(0.5 - distance / aa, 0.0, 1.0)
+}
+
+/// Evaluates antialiased coverage in `[0.0, 1.0]` at sample point `(px, py)`
+/// for a rounded rectangle `[x, x + w) x [y, y + h)` with corner `radius`.
+priv fn rounded_rect_coverage(
+    px: f32,
+    py: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+) -> f32 {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w <= 0.0 || h <= 0.0 {
+        return 0.0
+    }
+    let half_w = w * 0.5
+    let half_h = h * 0.5
+    let cx = x + half_w
+    let cy = y + half_h
+    let dist = rounded_rect_sdf(px, py, cx, cy, half_w, half_h, radius)
+    sdf_coverage(dist, 1.0)
+}
+
+/// Composites a rounded rectangle `[x, x + w) x [y, y + h)` with corner
+/// `radius` and premultiplied `colour` onto `canvas` using Porter-Duff `mode`.
+priv fn composite_rounded_rect(
+    mut canvas: LinearCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    colour: LinearRgba,
+    mode: BlendMode,
+) {
+    if canvas.width == 0 || canvas.height == 0 ||
+       !std.f32.is_finite(x) || !std.f32.is_finite(y) ||
+       !std.f32.is_finite(w) || !std.f32.is_finite(h) ||
+       w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let cw = canvas.width.to_i64()
+    let ch = canvas.height.to_i64()
+    let cw_f = cw.to_f32()
+    let ch_f = ch.to_f32()
+    let x0 = std.num.clamp(std.f32.clamp(std.f32.floor(x - 1.0), 0.0, cw_f).to_i64(), 0, cw)
+    let y0 = std.num.clamp(std.f32.clamp(std.f32.floor(y - 1.0), 0.0, ch_f).to_i64(), 0, ch)
+    let x1 = std.num.clamp(std.f32.clamp(std.f32.ceil(x + w + 1.0), 0.0, cw_f).to_i64(), 0, cw)
+    let y1 = std.num.clamp(std.f32.clamp(std.f32.ceil(y + h + 1.0), 0.0, ch_f).to_i64(), 0, ch)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+
+    let half_w = w * 0.5
+    let half_h = h * 0.5
+    let cx = x + half_w
+    let cy = y + half_h
+    let base_colour = rgba_sanitise(colour)
+
+    for py in y0..y1 {
+        let sy = py.to_f32() + 0.5
+        let row_base = py.to_u64() * canvas.width
+        for px in x0..x1 {
+            let sx = px.to_f32() + 0.5
+            let dist = rounded_rect_sdf(sx, sy, cx, cy, half_w, half_h, radius)
+            let cov = sdf_coverage(dist, 1.0)
+            if cov > 0.0 {
+                let idx = row_base + px.to_u64()
+                let dst = canvas.pixels[idx]
+                let blended = blend_pixel(base_colour, dst, mode)
+                canvas.pixels[idx] = rgba_lerp(dst, blended, cov)
+            }
+        }
+    }
+}
+
+/// Fills an antialiased rounded rectangle `[x, x + w) x [y, y + h)` with
+/// premultiplied `colour` using `BlendMode.Over`.
+priv fn fill_rounded_rect(
+    mut canvas: LinearCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    colour: LinearRgba,
+) {
+    composite_rounded_rect(mut canvas, x, y, w, h, radius, colour, .Over)
+}
