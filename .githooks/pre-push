@@ -1,5 +1,10 @@
 #!/usr/bin/env sh
 set -eu
-# BorderSquirrel universal polyglot pre-push gate (bsq doctor --fix-hooks)
-bsq_bin="$(command -v bsq 2>/dev/null || command -v bsq-core 2>/dev/null || true)"
-exec "${bsq_bin:-bsq}" review pre-push --root "$(git rev-parse --show-toplevel)"
+ROOT="$(git rev-parse --show-toplevel)"
+BASE_REF="main"
+if git -C "$ROOT" rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+  BASE_REF="origin/main"
+fi
+JUGULAR_BIN="${JUGULAR_BIN:-$HOME/.local/bin/jugular}"
+"$JUGULAR_BIN" gate pre-push --profile fast --base "$BASE_REF"
+exec blood test

@@ -20,3 +20,4 @@ out/
 # Local media caches
 .narration-cache/
 .media-cache/
+.jugular/
