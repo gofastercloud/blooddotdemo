@@ -1,0 +1,152 @@
+/// Confined, atomic, non-destructive `.vtt` and `.srt` sidecar writer.
+namespace blooddotdemo.captions
+
+priv fn validate_no_null_or_empty(s: str, label: str) fails { CaptionError } {
+    if s.contains("\0") { fail caption_error(.InvalidPath, "${label} contains null byte", .None) }
+    if s.trim().is_empty() { fail caption_error(.InvalidPath, "${label} must not be empty", .None) }
+}
+
+priv fn split_confined_segments(rel: str) -> Vec<str> fails { CaptionError } {
+    if rel.starts_with("/") || rel.starts_with("\\") {
+        fail caption_error(.AbsolutePathEscape, "relative sidecar name must not be absolute", .Some(rel.clone()))
+    }
+    let parts = rel.replace("\\", "/").split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { fail caption_error(.TraversalEscape, "path traversal (..) is forbidden", .Some(rel.clone())) }
+        clean.push(seg)
+    }
+    if clean.is_empty() { fail caption_error(.InvalidPath, "sidecar name resolves to empty", .Some(rel.clone())) }
+    clean
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") { return p[0..(p.len() - 1)].clone() }
+    p.clone()
+}
+
+priv fn is_strictly_under_root(candidate: str, canon_root: str) -> bool {
+    let clean_cand = trim_trailing_slash(candidate)
+    let clean_root = trim_trailing_slash(canon_root)
+    if clean_root == "/" { return clean_cand.starts_with("/") && clean_cand.len() > 1 }
+    clean_cand.starts_with("${clean_root}/")
+}
+
+priv fn path_exists_or_symlink(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(p) { .Ok(true) => return true, _ => () }
+    match try std.sys.Fs.lstat(p) { .Ok(_) => true, .Err(_) => false }
+}
+
+priv fn canonicalise_output_dir(root: str) -> str needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(root, "output_dir")?
+    let flavour = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavour, root)
+    if path_exists_or_symlink(norm) {
+        let resolved = std.sys.Fs.resolve(norm) catch {
+            e => fail caption_error(.IoFailure, "failed to resolve output_dir: ${e}", .Some(root.clone())),
+        }
+        return trim_trailing_slash(resolved)
+    }
+    let tail: Vec<str> = []
+    let cursor = norm.clone()
+    loop {
+        if path_exists_or_symlink(cursor) {
+            let base = std.sys.Fs.resolve(cursor) catch {
+                e => fail caption_error(.IoFailure, "failed to resolve output_dir ancestor: ${e}", .Some(root.clone())),
+            }
+            let out = trim_trailing_slash(base)
+            let idx = tail.len()
+            while idx > 0 {
+                idx -= 1
+                out = std.path.join_in(flavour, out, tail[idx])
+            }
+            return trim_trailing_slash(out)
+        }
+        let name = std.path.file_name_in(flavour, cursor) catch { std.NotFound => break }
+        let parent = std.path.parent_in(flavour, cursor) catch { std.NotFound => break }
+        if parent == cursor { break }
+        tail.push(name)
+        cursor = parent
+    }
+    trim_trailing_slash(norm)
+}
+
+priv fn resolve_confined_sidecar_path(output_dir: str, rel_file: str) -> str needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(output_dir, "output_dir")?
+    validate_no_null_or_empty(rel_file, "sidecar_name")?
+    let segments = split_confined_segments(rel_file)?
+    let canon_root = canonicalise_output_dir(output_dir)?
+    let flavour = std.path.host_flavor()
+
+    let cur = canon_root.clone()
+    for i in 0..segments.len() {
+        let next = std.path.join_in(flavour, cur, segments[i])
+        if path_exists_or_symlink(next) {
+            let resolved = std.sys.Fs.resolve(next) catch {
+                _ => fail caption_error(.SymlinkEscape, "unresolvable symlink or path inside output_dir", .Some(rel_file.clone())),
+            }
+            if !is_strictly_under_root(resolved, canon_root) {
+                fail caption_error(.SymlinkEscape, "resolved sidecar path escapes output_dir", .Some(rel_file.clone()))
+            }
+            cur = trim_trailing_slash(resolved)
+        } else {
+            cur = next
+        }
+    }
+    if !is_strictly_under_root(cur, canon_root) {
+        fail caption_error(.SymlinkEscape, "confined sidecar path escaped output_dir", .Some(rel_file.clone()))
+    }
+    cur
+}
+
+priv fn write_resolved_sidecar(target: str, content: str) needs { std.sys.Fs } fails { CaptionError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), target) catch {
+        std.NotFound => fail caption_error(.InvalidPath, "sidecar target has no parent directory", .Some(target.clone())),
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail caption_error(.IoFailure, "failed to create sidecar parent directory: ${e}", .Some(parent.clone())),
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(target, bytes.view_of()) catch {
+        e => fail caption_error(.IoFailure, "failed to atomically write sidecar: ${e}", .Some(target.clone())),
+    }
+}
+
+priv fn preflight_sidecar_target(
+    output_dir: str,
+    rel_file: str,
+    overwrite: bool,
+) -> str needs { std.sys.Fs } fails { CaptionError } {
+    let target = resolve_confined_sidecar_path(output_dir, rel_file)?
+    if !overwrite && path_exists_or_symlink(target) {
+        fail caption_error(.AlreadyExists, "sidecar file already exists (overwrite=false)", .Some(target.clone()))
+    }
+    target
+}
+
+/// Writes confined, atomic, non-destructive `<base_name>.vtt` and `<base_name>.srt`
+/// sidecar files inside `output_dir`.
+pub fn write_sidecars(
+    output_dir: str,
+    base_name: str,
+    cues: [CaptionCue],
+    options: SidecarWriteOptions,
+) -> SidecarWriteResult needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(base_name, "base_name")?
+    if !options.write_vtt && !options.write_srt {
+        fail caption_error(.InvalidConfig, "at least one of write_vtt or write_srt must be true", .None)
+    }
+    let vtt_target: Option<str> = if options.write_vtt {
+        .Some(preflight_sidecar_target(output_dir, "${base_name}.vtt", options.overwrite)?)
+    } else { .None }
+    let srt_target: Option<str> = if options.write_srt {
+        .Some(preflight_sidecar_target(output_dir, "${base_name}.srt", options.overwrite)?)
+    } else { .None }
+
+    if vtt_target is .Some(p) { write_resolved_sidecar(p, format_vtt(cues))? }
+    if srt_target is .Some(p) { write_resolved_sidecar(p, format_srt(cues))? }
+
+    SidecarWriteResult { vtt_path: vtt_target, srt_path: srt_target, cue_count: cues.len() }
+}

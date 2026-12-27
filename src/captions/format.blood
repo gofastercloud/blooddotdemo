@@ -1,0 +1,87 @@
+/// Deterministic WebVTT and SubRip SRT formatting and timestamp serialisation.
+namespace blooddotdemo.captions
+
+/// Joins a `CaptionCue`'s wrapped lines with `\n` for burned-in or plain display.
+pub fn format_cue_text(cue: CaptionCue) -> str {
+    let out = ""
+    for i in 0..cue.layout.lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(cue.layout.lines[i].text)
+    }
+    out
+}
+
+priv fn push_padded_2(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+priv fn push_padded_3(mut out: str, v: u64) {
+    if v < 100 { out.push("0") }
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+/// Formats nanosecond timestamp as `HH:MM:SS.mmm` (WebVTT) or `HH:MM:SS,mmm` (SRT).
+pub fn format_timestamp(t_ns: u64, decimal_sep: u8) -> str {
+    let total_ms = t_ns / 1_000_000
+    let ms = total_ms % 1000
+    let total_sec = total_ms / 1000
+    let sec = total_sec % 60
+    let total_min = total_sec / 60
+    let min = total_min % 60
+    let hours = total_min / 60
+
+    let out = ""
+    if hours >= 100 { std.text.push_u64(mut out, hours) } else { push_padded_2(mut out, hours) }
+    out.push(":")
+    push_padded_2(mut out, min)
+    out.push(":")
+    push_padded_2(mut out, sec)
+    out.push(if decimal_sep == 46u8 { "." } else { "," })
+    push_padded_3(mut out, ms)
+    out
+}
+
+priv fn sanitise_line(line: str, is_vtt: bool) -> str {
+    let cleaned = line.replace("\r", " ").replace("\n", " ")
+    if is_vtt {
+        cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    } else {
+        cleaned.replace("-->", "-- >")
+    }
+}
+
+priv fn format_cues_with(cues: [CaptionCue], header: str, decimal_sep: u8, include_index: bool, is_vtt: bool) -> str {
+    let out = header.clone()
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        if include_index {
+            std.text.push_u64(mut out, i + 1)
+            out.push("\n")
+        }
+        out.push(format_timestamp(cue.start_ns, decimal_sep))
+        out.push(" --> ")
+        out.push(format_timestamp(cue.end_ns, decimal_sep))
+        out.push("\n")
+        for l in 0..cue.layout.lines.len() {
+            let safe = sanitise_line(cue.layout.lines[l].text, is_vtt)
+            if !safe.is_empty() {
+                out.push(safe)
+                out.push("\n")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats `cues` as a standards-compliant WebVTT (`WEBVTT`) sidecar document.
+pub fn format_vtt(cues: [CaptionCue]) -> str {
+    format_cues_with(cues, "WEBVTT\n\n", 46u8, false, true)
+}
+
+/// Formats `cues` as a standards-compliant SubRip (`1..N`) SRT sidecar document.
+pub fn format_srt(cues: [CaptionCue]) -> str {
+    format_cues_with(cues, "", 44u8, true, false)
+}
