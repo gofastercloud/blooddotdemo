@@ -1,0 +1,573 @@
+/// Timeline-driven kinetic code-diff renderer and zero-render layout evaluator.
+///
+/// Evaluates smooth row-height transitions, fade/slide progress for added and
+/// removed lines, and focal highlight sweeps purely from `t_ns` with zero
+/// wall-clock reads or cross-frame mutable state.
+namespace blooddotdemo.typography.codediff
+
+/// Colour palette for a code-diff panel in linear-light RGBA space.
+pub struct DiffTheme {
+    pub bg_color: blooddotdemo.typography.core.LinearColor,
+    pub border_color: blooddotdemo.typography.core.LinearColor,
+    pub gutter_bg_color: blooddotdemo.typography.core.LinearColor,
+    pub gutter_divider_color: blooddotdemo.typography.core.LinearColor,
+    pub line_num_color: blooddotdemo.typography.core.LinearColor,
+    pub marker_added_color: blooddotdemo.typography.core.LinearColor,
+    pub marker_removed_color: blooddotdemo.typography.core.LinearColor,
+    pub marker_modified_color: blooddotdemo.typography.core.LinearColor,
+    pub row_added_bg: blooddotdemo.typography.core.LinearColor,
+    pub row_removed_bg: blooddotdemo.typography.core.LinearColor,
+    pub row_modified_bg: blooddotdemo.typography.core.LinearColor,
+    pub inline_added_bg: blooddotdemo.typography.core.LinearColor,
+    pub sweep_highlight_color: blooddotdemo.typography.core.LinearColor,
+    pub syntax_plain: blooddotdemo.typography.core.LinearColor,
+    pub syntax_keyword: blooddotdemo.typography.core.LinearColor,
+    pub syntax_string: blooddotdemo.typography.core.LinearColor,
+    pub syntax_comment: blooddotdemo.typography.core.LinearColor,
+    pub syntax_number: blooddotdemo.typography.core.LinearColor,
+    pub syntax_operator: blooddotdemo.typography.core.LinearColor,
+    pub syntax_punctuation: blooddotdemo.typography.core.LinearColor,
+}
+
+/// Default studio-dark syntax and diff gutter palette.
+pub fn DiffTheme.studio_dark() -> DiffTheme {
+    DiffTheme {
+        bg_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(18u8, 20u8, 26u8, 244u8),
+        border_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(56u8, 62u8, 78u8, 200u8),
+        gutter_bg_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(24u8, 27u8, 35u8, 248u8),
+        gutter_divider_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(48u8, 54u8, 68u8, 220u8),
+        line_num_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(116u8, 126u8, 148u8, 255u8),
+        marker_added_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(86u8, 211u8, 100u8, 255u8),
+        marker_removed_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(248u8, 81u8, 73u8, 255u8),
+        marker_modified_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(227u8, 179u8, 65u8, 255u8),
+        row_added_bg: blooddotdemo.typography.core.LinearColor.from_srgb_u8(46u8, 160u8, 67u8, 48u8),
+        row_removed_bg: blooddotdemo.typography.core.LinearColor.from_srgb_u8(248u8, 81u8, 73u8, 48u8),
+        row_modified_bg: blooddotdemo.typography.core.LinearColor.from_srgb_u8(187u8, 128u8, 9u8, 38u8),
+        inline_added_bg: blooddotdemo.typography.core.LinearColor.from_srgb_u8(46u8, 160u8, 67u8, 96u8),
+        sweep_highlight_color: blooddotdemo.typography.core.LinearColor.from_srgb_u8(120u8, 170u8, 255u8, 52u8),
+        syntax_plain: blooddotdemo.typography.core.LinearColor.from_srgb_u8(230u8, 237u8, 243u8, 255u8),
+        syntax_keyword: blooddotdemo.typography.core.LinearColor.from_srgb_u8(255u8, 123u8, 114u8, 255u8),
+        syntax_string: blooddotdemo.typography.core.LinearColor.from_srgb_u8(165u8, 214u8, 255u8, 255u8),
+        syntax_comment: blooddotdemo.typography.core.LinearColor.from_srgb_u8(139u8, 148u8, 158u8, 255u8),
+        syntax_number: blooddotdemo.typography.core.LinearColor.from_srgb_u8(121u8, 192u8, 255u8, 255u8),
+        syntax_operator: blooddotdemo.typography.core.LinearColor.from_srgb_u8(210u8, 168u8, 255u8, 255u8),
+        syntax_punctuation: blooddotdemo.typography.core.LinearColor.from_srgb_u8(180u8, 190u8, 204u8, 255u8),
+    }
+}
+
+/// Configuration for a kinetic code-diff panel.
+pub struct DiffPanelSpec {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub padding: f32,
+    pub corner_radius: f32,
+    pub font_size: f32,
+    pub line_height_mult: f32,
+    pub gutter_gap: f32,
+    pub start_ns: i64,
+    pub transition_ns: i64,
+    pub stagger_ns: i64,
+    pub sweep_start_ns: i64,
+    pub sweep_duration_ns: i64,
+    pub focus_line: Option<u64>,
+    pub theme: DiffTheme,
+}
+
+/// Constructs a `DiffPanelSpec` with sensible studio defaults.
+pub fn DiffPanelSpec.default(x: f32, y: f32, width: f32) -> DiffPanelSpec {
+    DiffPanelSpec {
+        x: x,
+        y: y,
+        width: width,
+        padding: 16.0,
+        corner_radius: 12.0,
+        font_size: 14.0,
+        line_height_mult: 1.45,
+        gutter_gap: 10.0,
+        start_ns: 0,
+        transition_ns: 450_000_000,
+        stagger_ns: 35_000_000,
+        sweep_start_ns: 150_000_000,
+        sweep_duration_ns: 650_000_000,
+        focus_line: .None,
+        theme: DiffTheme.studio_dark(),
+    }
+}
+
+/// Zero-render layout bounds and animation state for a single diff row.
+pub struct DiffLineLayout {
+    pub line_index: u64,
+    pub kind: DiffKind,
+    pub row_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub old_gutter_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub new_gutter_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub marker_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub code_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub height_factor: f32,
+    pub opacity: f32,
+    pub slide_x: f32,
+    pub sweep_intensity: f32,
+}
+
+/// Complete zero-render layout of a code-diff panel at `t_ns`.
+pub struct DiffLayout {
+    pub bounds: blooddotdemo.typography.core.BoundsRect,
+    pub gutter_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub code_area_bounds: blooddotdemo.typography.core.BoundsRect,
+    pub lines: Vec<DiffLineLayout>,
+    pub transition_progress: f32,
+    pub sweep_y: f32,
+    pub clipped: bool,
+}
+
+priv fn finite_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn scale_alpha(
+    c: blooddotdemo.typography.core.LinearColor,
+    alpha_mult: f32,
+) -> blooddotdemo.typography.core.LinearColor {
+    let a = std.f32.clamp(c.a * alpha_mult, 0.0, 1.0)
+    blooddotdemo.typography.core.LinearColor.rgba(c.r, c.g, c.b, a)
+}
+
+priv fn digit_count_u32(n: u32) -> u32 {
+    let v = if n == 0u32 { 1u32 } else { n }
+    let digits: u32 = 0u32
+    let cur = v
+    while cur > 0u32 {
+        digits += 1u32
+        cur /= 10u32
+    }
+    digits
+}
+
+priv fn format_u32(n: u32) -> str {
+    let buf = ""
+    std.text.push_u64(mut buf, n.to_u64())
+    buf
+}
+
+priv fn measure_text_advance(
+    font: blooddotdemo.typography.core.Font,
+    text: str,
+    font_size: f32,
+) -> f32 {
+    let width: f32 = 0.0
+    let prev: Option<u32> = .None
+    for cp in text.chars() {
+        width += font.advance_with_tracking(prev, cp, font_size, 0.0)
+        prev = .Some(cp)
+    }
+    width
+}
+
+priv fn eval_line_progress(spec: DiffPanelSpec, line_idx: u64, t_ns: i64) -> f64 {
+    let dur = if spec.transition_ns < 1 { 1 } else { spec.transition_ns }
+    let stagger = if spec.stagger_ns < 0 { 0 } else { spec.stagger_ns }
+    let line_start = spec.start_ns + (line_idx.to_i64() * stagger)
+    let dt = t_ns - line_start
+    let u = std.f64.clamp(dt.to_f64() / dur.to_f64(), 0.0, 1.0)
+    blooddotdemo.typography.kinetic.eval_ease_in_out_cubic(u)
+}
+
+priv fn eval_sweep_progress(spec: DiffPanelSpec, t_ns: i64) -> f64 {
+    let dur = if spec.sweep_duration_ns < 1 { 1 } else { spec.sweep_duration_ns }
+    let dt = t_ns - spec.sweep_start_ns
+    let u = std.f64.clamp(dt.to_f64() / dur.to_f64(), 0.0, 1.0)
+    blooddotdemo.typography.kinetic.eval_ease_out_cubic(u)
+}
+
+/// Evaluates the zero-render `DiffLayout` for `doc` and `spec` at `t_ns`.
+pub fn layout_diff_panel(
+    font: blooddotdemo.typography.core.Font,
+    doc: DiffDocument,
+    spec: DiffPanelSpec,
+    t_ns: i64,
+) -> DiffLayout {
+    let pad = std.f32.max(finite_f32(spec.padding, 16.0), 0.0)
+    let font_size = std.f32.max(finite_f32(spec.font_size, 14.0), 6.0)
+    let line_mult = std.f32.max(finite_f32(spec.line_height_mult, 1.45), 1.0)
+    let gap = std.f32.max(finite_f32(spec.gutter_gap, 10.0), 2.0)
+    let panel_x = finite_f32(spec.x, 0.0)
+    let panel_y = finite_f32(spec.y, 0.0)
+    let panel_w = std.f32.max(finite_f32(spec.width, 480.0), (pad * 2.0) + 80.0)
+
+    let fm = font.metrics()
+    let base_row_h = std.f32.max(fm.scaled_line_height(font_size) * line_mult, font_size * line_mult)
+    let char_w = font.advance_with_tracking(.None, 48u32, font_size, 0.0)
+    let old_digits = std.num.max(digit_count_u32(doc.max_old_line), 2u32).to_f32()
+    let new_digits = std.num.max(digit_count_u32(doc.max_new_line), 2u32).to_f32()
+
+    let old_col_w = old_digits * char_w
+    let new_col_w = new_digits * char_w
+    let marker_col_w = char_w + 4.0
+    let gutter_total_w = old_col_w + (gap * 0.6) + new_col_w + (gap * 0.6) + marker_col_w + gap
+
+    let inner_x = panel_x + pad
+    let code_x = inner_x + gutter_total_w
+    let code_avail_w = std.f32.max((panel_x + panel_w - pad) - code_x, 1.0)
+
+    let cur_y = panel_y + pad
+    let line_layouts: Vec<DiffLineLayout> = []
+    let clipped = false
+    let n_lines = doc.lines.len()
+
+    let progress_sum: f64 = 0.0
+    for i in 0..n_lines {
+        let p = eval_line_progress(spec, i, t_ns)
+        progress_sum += p
+        let kind = doc.lines[i].kind
+        let height_factor: f32 = match kind {
+            .Added => p.to_f32(),
+            .Removed => (1.0 - p).to_f32(),
+            .Unchanged => 1.0,
+            .Modified => 1.0,
+        }
+        let opacity: f32 = match kind {
+            .Added => p.to_f32(),
+            .Removed => (1.0 - p).to_f32(),
+            .Unchanged => 1.0,
+            .Modified => 1.0,
+        }
+        let slide_x: f32 = match kind {
+            .Added => (1.0 - p.to_f32()) * 18.0,
+            .Removed => -(p.to_f32()) * 18.0,
+            .Unchanged => 0.0,
+            .Modified => 0.0,
+        }
+        let row_h = base_row_h * height_factor
+        let row_bounds = blooddotdemo.typography.core.BoundsRect.new(
+            inner_x, cur_y, panel_w - (pad * 2.0), row_h,
+        )
+        let old_bounds = blooddotdemo.typography.core.BoundsRect.new(
+            inner_x, cur_y, old_col_w, row_h,
+        )
+        let new_bounds = blooddotdemo.typography.core.BoundsRect.new(
+            inner_x + old_col_w + (gap * 0.6), cur_y, new_col_w, row_h,
+        )
+        let mk_bounds = blooddotdemo.typography.core.BoundsRect.new(
+            inner_x + old_col_w + (gap * 0.6) + new_col_w + (gap * 0.6), cur_y, marker_col_w, row_h,
+        )
+        let text_w = measure_text_advance(font, doc.lines[i].text, font_size)
+        if text_w > code_avail_w {
+            clipped = true
+        }
+        let cd_bounds = blooddotdemo.typography.core.BoundsRect.new(
+            code_x + slide_x, cur_y, std.f32.min(text_w, code_avail_w), row_h,
+        )
+        line_layouts.push(DiffLineLayout {
+            line_index: i,
+            kind: kind,
+            row_bounds: row_bounds,
+            old_gutter_bounds: old_bounds,
+            new_gutter_bounds: new_bounds,
+            marker_bounds: mk_bounds,
+            code_bounds: cd_bounds,
+            height_factor: height_factor,
+            opacity: opacity,
+            slide_x: slide_x,
+            sweep_intensity: 0.0,
+        })
+        cur_y += row_h
+    }
+
+    let content_h = cur_y - (panel_y + pad)
+    let panel_h = std.f32.max(content_h + (pad * 2.0), (pad * 2.0) + base_row_h)
+    let panel_bounds = blooddotdemo.typography.core.BoundsRect.new(panel_x, panel_y, panel_w, panel_h)
+    let gutter_bounds = blooddotdemo.typography.core.BoundsRect.new(
+        inner_x, panel_y + pad, gutter_total_w - (gap * 0.35), content_h,
+    )
+    let code_area_bounds = blooddotdemo.typography.core.BoundsRect.new(
+        code_x, panel_y + pad, code_avail_w, content_h,
+    )
+
+    let sweep_u = eval_sweep_progress(spec, t_ns)
+    let sweep_y = (panel_y + pad) + (content_h * sweep_u.to_f32())
+    if spec.focus_line is .Some(target_idx) {
+        if target_idx < line_layouts.len() {
+            let tb = line_layouts[target_idx].row_bounds
+            let target_y = tb.y + (tb.height * 0.5)
+            sweep_y = (panel_y + pad) + ((target_y - (panel_y + pad)) * sweep_u.to_f32())
+        }
+    }
+
+    let sweep_radius = base_row_h * 1.8
+    let active_sweep = t_ns >= spec.sweep_start_ns
+    for i in 0..line_layouts.len() {
+        let rb = line_layouts[i].row_bounds
+        if active_sweep && rb.height > 0.5 {
+            let cy = rb.y + (rb.height * 0.5)
+            let dist = std.f32.abs(cy - sweep_y)
+            let intensity = std.f32.max(0.0, 1.0 - (dist / sweep_radius))
+            if spec.focus_line is .None && sweep_u >= 1.0 {
+                intensity = 0.0
+            }
+            let ll = line_layouts[i]
+            line_layouts[i] = DiffLineLayout {
+                line_index: ll.line_index,
+                kind: ll.kind,
+                row_bounds: ll.row_bounds,
+                old_gutter_bounds: ll.old_gutter_bounds,
+                new_gutter_bounds: ll.new_gutter_bounds,
+                marker_bounds: ll.marker_bounds,
+                code_bounds: ll.code_bounds,
+                height_factor: ll.height_factor,
+                opacity: ll.opacity,
+                slide_x: ll.slide_x,
+                sweep_intensity: intensity,
+            }
+        }
+    }
+
+    let avg_progress: f32 = if n_lines > 0 {
+        (progress_sum / n_lines.to_f64()).to_f32()
+    } else {
+        1.0
+    }
+
+    DiffLayout {
+        bounds: panel_bounds,
+        gutter_bounds: gutter_bounds,
+        code_area_bounds: code_area_bounds,
+        lines: line_layouts,
+        transition_progress: avg_progress,
+        sweep_y: sweep_y,
+        clipped: clipped,
+    }
+}
+
+priv fn intersect_clip(
+    rect: blooddotdemo.typography.core.BoundsRect,
+    clip_rect: Option<blooddotdemo.typography.core.BoundsRect>,
+) -> blooddotdemo.typography.core.BoundsRect {
+    match clip_rect {
+        .Some(c) => {
+            let x0 = std.f32.max(rect.x, c.x)
+            let y0 = std.f32.max(rect.y, c.y)
+            let x1 = std.f32.min(rect.right(), c.right())
+            let y1 = std.f32.min(rect.bottom(), c.bottom())
+            if x1 <= x0 || y1 <= y0 {
+                blooddotdemo.typography.core.BoundsRect.empty()
+            } else {
+                blooddotdemo.typography.core.BoundsRect.new(x0, y0, x1 - x0, y1 - y0)
+            }
+        }
+        .None => rect,
+    }
+}
+
+priv fn fill_solid_rect(
+    mut canvas: blooddotdemo.typography.core.LinearCanvas,
+    rect: blooddotdemo.typography.core.BoundsRect,
+    color: blooddotdemo.typography.core.LinearColor,
+    clip_rect: Option<blooddotdemo.typography.core.BoundsRect>,
+) {
+    if color.a <= 0.0 || rect.is_empty() {
+        return
+    }
+    let clipped = intersect_clip(rect, clip_rect)
+    if clipped.is_empty() {
+        return
+    }
+    let min_x = std.f32.max(std.f32.floor(clipped.x), 0.0).to_i64()
+    let min_y = std.f32.max(std.f32.floor(clipped.y), 0.0).to_i64()
+    let max_x = std.f32.min(std.f32.ceil(clipped.right()), canvas.width.to_f32()).to_i64()
+    let max_y = std.f32.min(std.f32.ceil(clipped.bottom()), canvas.height.to_f32()).to_i64()
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            canvas.blend_pixel(px.to_u32(), py.to_u32(), color)
+        }
+    }
+}
+
+priv fn fill_rounded_panel(
+    mut canvas: blooddotdemo.typography.core.LinearCanvas,
+    bounds: blooddotdemo.typography.core.BoundsRect,
+    corner_radius: f32,
+    bg: blooddotdemo.typography.core.LinearColor,
+    border: blooddotdemo.typography.core.LinearColor,
+    clip_rect: Option<blooddotdemo.typography.core.BoundsRect>,
+) {
+    let clipped = intersect_clip(bounds, clip_rect)
+    if clipped.is_empty() {
+        return
+    }
+    let r = std.f32.min(std.f32.max(corner_radius, 0.0), std.f32.min(bounds.width, bounds.height) * 0.5)
+    let half_w = bounds.width * 0.5
+    let half_h = bounds.height * 0.5
+    let cx = bounds.x + half_w
+    let cy = bounds.y + half_h
+    let min_x = std.f32.max(std.f32.floor(clipped.x - 1.0), 0.0).to_i64()
+    let min_y = std.f32.max(std.f32.floor(clipped.y - 1.0), 0.0).to_i64()
+    let max_x = std.f32.min(std.f32.ceil(clipped.right() + 1.0), canvas.width.to_f32()).to_i64()
+    let max_y = std.f32.min(std.f32.ceil(clipped.bottom() + 1.0), canvas.height.to_f32()).to_i64()
+
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let sx = (px.to_f32() + 0.5) - cx
+            let sy = (py.to_f32() + 0.5) - cy
+            let qx = std.f32.abs(sx) - (half_w - r)
+            let qy = std.f32.abs(sy) - (half_h - r)
+            let ox = std.f32.max(qx, 0.0)
+            let oy = std.f32.max(qy, 0.0)
+            let d = std.f32.sqrt((ox * ox) + (oy * oy)) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+            let fill_cov = std.f32.clamp(0.5 - d, 0.0, 1.0)
+            if fill_cov > 0.0 {
+                canvas.blend_pixel(px.to_u32(), py.to_u32(), scale_alpha(bg, fill_cov))
+            }
+            if border.a > 0.0 {
+                let border_cov = std.f32.clamp(1.0 - std.f32.abs(d + 0.5), 0.0, 1.0)
+                if border_cov > 0.0 {
+                    canvas.blend_pixel(px.to_u32(), py.to_u32(), scale_alpha(border, border_cov))
+                }
+            }
+        }
+    }
+}
+
+priv fn syntax_color(theme: DiffTheme, kind: SyntaxKind) -> blooddotdemo.typography.core.LinearColor {
+    match kind {
+        .Plain => theme.syntax_plain,
+        .Keyword => theme.syntax_keyword,
+        .StringLit => theme.syntax_string,
+        .Comment => theme.syntax_comment,
+        .Number => theme.syntax_number,
+        .Operator => theme.syntax_operator,
+        .Punctuation => theme.syntax_punctuation,
+    }
+}
+
+priv fn render_text_span(
+    mut canvas: blooddotdemo.typography.core.LinearCanvas,
+    font: blooddotdemo.typography.core.Font,
+    text: str,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    color: blooddotdemo.typography.core.LinearColor,
+    clip_rect: Option<blooddotdemo.typography.core.BoundsRect>,
+) -> f32 {
+    if text.is_empty() || color.a <= 0.0 {
+        return 0.0
+    }
+    let style = blooddotdemo.typography.core.TextStyle.default(font_size)
+    let tl = blooddotdemo.typography.core.layout_text(font, text, x, y, style)
+    let opts = blooddotdemo.typography.core.RasterOptions {
+        color: color,
+        clip_rect: clip_rect,
+        subpixel: false,
+        softness: 0.75,
+    }
+    let _ = blooddotdemo.typography.core.rasterise_layout(mut canvas, font, tl, opts)
+    measure_text_advance(font, text, font_size)
+}
+
+/// Composites a code-diff panel onto `canvas` at `t_ns` and returns its `DiffLayout`.
+pub fn rasterise_diff_panel(
+    mut canvas: blooddotdemo.typography.core.LinearCanvas,
+    font: blooddotdemo.typography.core.Font,
+    doc: DiffDocument,
+    spec: DiffPanelSpec,
+    clip_rect: Option<blooddotdemo.typography.core.BoundsRect>,
+    t_ns: i64,
+) -> DiffLayout {
+    let dl = layout_diff_panel(font, doc, spec, t_ns)
+    fill_rounded_panel(mut canvas, dl.bounds, spec.corner_radius, spec.theme.bg_color, spec.theme.border_color, clip_rect)
+
+    let gutter_clip: Option<blooddotdemo.typography.core.BoundsRect> = .Some(intersect_clip(dl.gutter_bounds, clip_rect))
+    fill_solid_rect(mut canvas, dl.gutter_bounds, spec.theme.gutter_bg_color, clip_rect)
+    let div_rect = blooddotdemo.typography.core.BoundsRect.new(
+        dl.gutter_bounds.right(), dl.gutter_bounds.y, 1.0, dl.gutter_bounds.height,
+    )
+    fill_solid_rect(mut canvas, div_rect, spec.theme.gutter_divider_color, clip_rect)
+
+    let font_size = std.f32.max(finite_f32(spec.font_size, 14.0), 6.0)
+    let fm = font.metrics()
+    let text_h = fm.scaled_line_height(font_size)
+    let code_clip: Option<blooddotdemo.typography.core.BoundsRect> = .Some(intersect_clip(dl.code_area_bounds, clip_rect))
+
+    for i in 0..dl.lines.len() {
+        let ll = dl.lines[i]
+        let line = doc.lines[i]
+        if ll.row_bounds.height < 0.5 || ll.opacity <= 0.01 {
+            continue
+        }
+
+        let row_bg: Option<blooddotdemo.typography.core.LinearColor> = match ll.kind {
+            .Added => .Some(spec.theme.row_added_bg),
+            .Removed => .Some(spec.theme.row_removed_bg),
+            .Modified => .Some(spec.theme.row_modified_bg),
+            .Unchanged => .None,
+        }
+        if row_bg is .Some(bg) {
+            fill_solid_rect(mut canvas, ll.row_bounds, scale_alpha(bg, ll.opacity), clip_rect)
+        }
+        if ll.sweep_intensity > 0.01 {
+            let sweep_col = scale_alpha(spec.theme.sweep_highlight_color, ll.sweep_intensity * ll.opacity)
+            fill_solid_rect(mut canvas, ll.row_bounds, sweep_col, clip_rect)
+        }
+
+        let text_y = ll.row_bounds.y + std.f32.max((ll.row_bounds.height - text_h) * 0.5, 0.0)
+        let row_gutter_clip: Option<blooddotdemo.typography.core.BoundsRect> = .Some(intersect_clip(ll.row_bounds, gutter_clip))
+        let row_code_clip: Option<blooddotdemo.typography.core.BoundsRect> = .Some(intersect_clip(ll.row_bounds, code_clip))
+        let num_col = scale_alpha(spec.theme.line_num_color, ll.opacity)
+
+        if line.old_line is .Some(ol) {
+            let s = format_u32(ol)
+            let w = measure_text_advance(font, s, font_size)
+            let nx = ll.old_gutter_bounds.right() - w
+            let _ = render_text_span(mut canvas, font, s, nx, text_y, font_size, num_col, row_gutter_clip)
+        }
+        if line.new_line is .Some(nl) {
+            let s = format_u32(nl)
+            let w = measure_text_advance(font, s, font_size)
+            let nx = ll.new_gutter_bounds.right() - w
+            let _ = render_text_span(mut canvas, font, s, nx, text_y, font_size, num_col, row_gutter_clip)
+        }
+
+        let marker: Option<(str, blooddotdemo.typography.core.LinearColor)> = match ll.kind {
+            .Added => .Some(("+", spec.theme.marker_added_color)),
+            .Removed => .Some(("-", spec.theme.marker_removed_color)),
+            .Modified => .Some(("~", spec.theme.marker_modified_color)),
+            .Unchanged => .None,
+        }
+        if marker is .Some((mk_str, mk_col)) {
+            let _ = render_text_span(
+                mut canvas, font, mk_str, ll.marker_bounds.x + 2.0, text_y, font_size,
+                scale_alpha(mk_col, ll.opacity), row_gutter_clip,
+            )
+        }
+
+        if ll.kind == .Modified {
+            let in_spans = doc.line_inline_spans(line)
+            let cur_x = dl.code_area_bounds.x + ll.slide_x
+            for s_idx in 0..in_spans.len() {
+                let sp = in_spans[s_idx]
+                let sub = line.text[sp.start_byte..sp.end_byte].clone()
+                let adv = measure_text_advance(font, sub, font_size)
+                if sp.kind == .Added && adv > 0.0 {
+                    let pill = blooddotdemo.typography.core.BoundsRect.new(
+                        cur_x, ll.row_bounds.y + 1.0, adv, std.f32.max(ll.row_bounds.height - 2.0, 1.0),
+                    )
+                    fill_solid_rect(mut canvas, pill, scale_alpha(spec.theme.inline_added_bg, ll.opacity), row_code_clip)
+                }
+                cur_x += adv
+            }
+        }
+
+        let syn_spans = doc.line_syntax_spans(line)
+        let cur_x = dl.code_area_bounds.x + ll.slide_x
+        for s_idx in 0..syn_spans.len() {
+            let sp = syn_spans[s_idx]
+            let sub = line.text[sp.start_byte..sp.end_byte].clone()
+            let col = scale_alpha(syntax_color(spec.theme, sp.kind), ll.opacity)
+            let adv = render_text_span(mut canvas, font, sub, cur_x, text_y, font_size, col, row_code_clip)
+            cur_x += adv
+        }
+    }
+
+    dl
+}
