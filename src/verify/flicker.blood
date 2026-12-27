@@ -1,0 +1,354 @@
+/// Temporal video flicker detector across adjacent linear-light frames (`src/verify/`).
+///
+/// Computes per-pixel linear luminance (`0.2126*r + 0.7152*g + 0.0722*b`) and
+/// opponent chroma (`r - Y`, `b - Y`), measuring adjacent pairwise frame energy
+/// and 3-frame sign-reversing oscillation aggregated over a tile grid.
+namespace blooddotdemo.verify
+
+/// Localised spatial tile exhibiting temporal flicker oscillation.
+@derive(Copy, Eq, std.Json)
+pub struct FlickerHotspot {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub score: f64,
+}
+
+/// Configuration for temporal video flicker detection.
+@derive(Copy, Eq, std.Json)
+pub struct FlickerConfig {
+    pub tile_size: u64 = 16,
+    pub top_n: u64 = 8,
+    pub chroma_weight: f64 = 0.5,
+    pub noise_floor: f64 = 1e-4,
+}
+
+impl std.Default for FlickerConfig {
+    pub fn default() -> FlickerConfig {
+        FlickerConfig {
+            tile_size: 16,
+            top_n: 8,
+            chroma_weight: 0.5,
+            noise_floor: 1e-4,
+        }
+    }
+}
+
+/// Temporal flicker analysis report across a frame sequence.
+@derive(Eq, std.Json)
+pub struct FlickerReport {
+    pub frame_count: u64,
+    pub window: u64,
+    pub flicker_score: f64,
+    pub mean_frame_energy: f64,
+    pub max_window_flicker: f64,
+    pub hotspots: Vec<FlickerHotspot>,
+}
+
+/// Errors raised by fail-closed temporal flicker detection.
+@derive(Copy, Eq)
+pub enum FlickerError {
+    EmptyFrames,
+    ZeroDimensions,
+    DimensionMismatch,
+    InvalidBuffer,
+    InvalidConfig,
+}
+
+@derive(Copy)
+priv struct PixelLumaChroma {
+    y: f64,
+    cr: f64,
+    cb: f64,
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn extract_luma_chroma(
+    canvas: blooddotdemo.render.LinearCanvas,
+    total_pixels: u64,
+    mut out: Vec<PixelLumaChroma>,
+) {
+    out.clear()
+    for i in 0..total_pixels {
+        let px = canvas.pixels[i]
+        let r = sanitise_channel_f64(px.r)
+        let g = sanitise_channel_f64(px.g)
+        let b = sanitise_channel_f64(px.b)
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        out.push(PixelLumaChroma {
+            y: y,
+            cr: r - y,
+            cb: b - y,
+        })
+    }
+}
+
+priv fn pairwise_energy(
+    prev: Vec<PixelLumaChroma>,
+    curr: Vec<PixelLumaChroma>,
+    total_pixels: u64,
+    chroma_weight: f64,
+) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..total_pixels {
+        let p = prev[i]
+        let c = curr[i]
+        let dy = abs_f64(c.y - p.y)
+        let dcr = abs_f64(c.cr - p.cr)
+        let dcb = abs_f64(c.cb - p.cb)
+        sum += dy + chroma_weight * 0.5 * (dcr + dcb)
+    }
+    sum / total_pixels.to_f64()
+}
+
+priv fn osc_component(d1: f64, d2: f64, noise_floor: f64) -> f64 {
+    if d1 * d2 >= 0.0 {
+        return 0.0
+    }
+    let mag = std.num.min(abs_f64(d1), abs_f64(d2))
+    if mag <= noise_floor {
+        0.0
+    } else {
+        mag - noise_floor
+    }
+}
+
+priv fn compare_hotspots(a: FlickerHotspot, b: FlickerHotspot) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.y < b.y {
+        return .Less
+    }
+    if a.y > b.y {
+        return .Greater
+    }
+    if a.x < b.x {
+        return .Less
+    }
+    if a.x > b.x {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn validate_frames_and_config(
+    frames: Vec<blooddotdemo.render.LinearCanvas>,
+    window: u64,
+    config: FlickerConfig,
+) -> (u64, u64, u64) fails { FlickerError } {
+    if frames.is_empty() {
+        fail .EmptyFrames
+    }
+    if window == 0 || config.tile_size == 0 ||
+       !std.f64.is_finite(config.chroma_weight) || config.chroma_weight < 0.0 ||
+       !std.f64.is_finite(config.noise_floor) || config.noise_floor < 0.0 {
+        fail .InvalidConfig
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    if width == 0 || height == 0 {
+        fail .ZeroDimensions
+    }
+    let total_pixels = std.u64.checked_mul(width, height) catch {
+        std.Overflow { .. } => fail .InvalidBuffer,
+    }
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.width == 0 || f.height == 0 {
+            fail .ZeroDimensions
+        }
+        if f.width != width || f.height != height {
+            fail .DimensionMismatch
+        }
+        if f.pixels.len() < total_pixels {
+            fail .InvalidBuffer
+        }
+    }
+    (width, height, total_pixels)
+}
+
+/// Measures temporal flicker across `frames` using default `FlickerConfig`.
+pub fn measure_flicker(
+    frames: Vec<blooddotdemo.render.LinearCanvas>,
+    window: u64,
+) -> FlickerReport fails { FlickerError } {
+    measure_flicker_with_config(frames, window, FlickerConfig.default())?
+}
+
+/// Measures temporal flicker across `frames` over sliding windows of `window`
+/// triples using `config`.
+///
+/// Fails closed on empty frame sequences, zero dimensions, dimension
+/// mismatches, invalid buffers, or invalid configuration. Sequences of `1` or
+/// `2` valid frames return a deterministic zero-oscillation report.
+pub fn measure_flicker_with_config(
+    frames: Vec<blooddotdemo.render.LinearCanvas>,
+    window: u64,
+    config: FlickerConfig,
+) -> FlickerReport fails { FlickerError } {
+    let (width, height, total_pixels) = validate_frames_and_config(frames, window, config)?
+    let frame_count = frames.len()
+
+    if frame_count == 1 {
+        return FlickerReport {
+            frame_count: 1,
+            window: window,
+            flicker_score: 0.0,
+            mean_frame_energy: 0.0,
+            max_window_flicker: 0.0,
+            hotspots: [],
+        }
+    }
+
+    let buf_prev: Vec<PixelLumaChroma> = Vec.with_capacity(total_pixels)
+    let buf_curr: Vec<PixelLumaChroma> = Vec.with_capacity(total_pixels)
+    extract_luma_chroma(frames[0], total_pixels, mut buf_prev)
+    extract_luma_chroma(frames[1], total_pixels, mut buf_curr)
+
+    let pair_energy_sum = pairwise_energy(buf_prev, buf_curr, total_pixels, config.chroma_weight)
+
+    if frame_count == 2 {
+        return FlickerReport {
+            frame_count: 2,
+            window: window,
+            flicker_score: 0.0,
+            mean_frame_energy: pair_energy_sum,
+            max_window_flicker: 0.0,
+            hotspots: [],
+        }
+    }
+
+    let tile_size = config.tile_size
+    let tiles_x = (width + tile_size - 1) / tile_size
+    let tiles_y = (height + tile_size - 1) / tile_size
+    let num_tiles = tiles_x * tiles_y
+
+    let tile_total_scores: Vec<f64> = Vec.filled(num_tiles, 0.0)
+    let tile_triple_sums: Vec<f64> = Vec.filled(num_tiles, 0.0)
+    let buf_next: Vec<PixelLumaChroma> = Vec.with_capacity(total_pixels)
+
+    let n_triples = frame_count - 2
+    let triple_scores: Vec<f64> = Vec.with_capacity(n_triples)
+    let total_osc_sum: f64 = 0.0
+
+    for t in 0..n_triples {
+        extract_luma_chroma(frames[t + 2], total_pixels, mut buf_next)
+        pair_energy_sum += pairwise_energy(buf_curr, buf_next, total_pixels, config.chroma_weight)
+
+        for k in 0..num_tiles {
+            tile_triple_sums[k] = 0.0
+        }
+
+        let frame_osc_sum: f64 = 0.0
+        for y in 0..height {
+            let ty = y / tile_size
+            let tile_row = ty * tiles_x
+            let row_offset = y * width
+            for x in 0..width {
+                let idx = row_offset + x
+                let p0 = buf_prev[idx]
+                let p1 = buf_curr[idx]
+                let p2 = buf_next[idx]
+
+                let osc_y = osc_component(p1.y - p0.y, p2.y - p1.y, config.noise_floor)
+                let osc_cr = osc_component(p1.cr - p0.cr, p2.cr - p1.cr, config.noise_floor)
+                let osc_cb = osc_component(p1.cb - p0.cb, p2.cb - p1.cb, config.noise_floor)
+                let px_osc = osc_y + config.chroma_weight * 0.5 * (osc_cr + osc_cb)
+
+                frame_osc_sum += px_osc
+                let tx = x / tile_size
+                tile_triple_sums[tile_row + tx] += px_osc
+            }
+        }
+
+        let triple_score = frame_osc_sum / total_pixels.to_f64()
+        triple_scores.push(triple_score)
+        total_osc_sum += triple_score
+
+        for ty in 0..tiles_y {
+            let py = ty * tile_size
+            let th = std.num.min(tile_size, height - py)
+            let tile_row = ty * tiles_x
+            for tx in 0..tiles_x {
+                let px = tx * tile_size
+                let tw = std.num.min(tile_size, width - px)
+                let k = tile_row + tx
+                let area = (tw * th).to_f64()
+                tile_total_scores[k] += tile_triple_sums[k] / area
+            }
+        }
+
+        // Rotate buffers: prev <- curr, curr <- next
+        std.mem.swap(mut buf_prev, mut buf_curr)
+        std.mem.swap(mut buf_curr, mut buf_next)
+    }
+
+    let n_triples_f = n_triples.to_f64()
+    let flicker_score = total_osc_sum / n_triples_f
+    let mean_frame_energy = pair_energy_sum / (frame_count - 1).to_f64()
+
+    // Sliding-window peak over `min(window, n_triples)` triples.
+    let win = std.num.min(window, n_triples)
+    let win_f = win.to_f64()
+    let win_sum: f64 = 0.0
+    for i in 0..win {
+        win_sum += triple_scores[i]
+    }
+    let max_window_flicker = win_sum / win_f
+    for i in win..n_triples {
+        win_sum = win_sum + triple_scores[i] - triple_scores[i - win]
+        let avg = win_sum / win_f
+        if avg > max_window_flicker {
+            max_window_flicker = avg
+        }
+    }
+
+    let hotspots: Vec<FlickerHotspot> = []
+    if config.top_n > 0 {
+        for ty in 0..tiles_y {
+            let py = ty * tile_size
+            let th = std.num.min(tile_size, height - py)
+            let tile_row = ty * tiles_x
+            for tx in 0..tiles_x {
+                let px = tx * tile_size
+                let tw = std.num.min(tile_size, width - px)
+                let score = tile_total_scores[tile_row + tx] / n_triples_f
+                if score > 0.0 {
+                    hotspots.push(FlickerHotspot {
+                        x: px,
+                        y: py,
+                        w: tw,
+                        h: th,
+                        score: score,
+                    })
+                }
+            }
+        }
+        hotspots.sort_by { a, b => compare_hotspots(a, b) }
+        if hotspots.len() > config.top_n {
+            hotspots = hotspots.slice(0, config.top_n)
+        }
+    }
+
+    FlickerReport {
+        frame_count: frame_count,
+        window: window,
+        flicker_score: flicker_score,
+        mean_frame_energy: mean_frame_energy,
+        max_window_flicker: max_window_flicker,
+        hotspots: hotspots,
+    }
+}
+
+/// Serialises a `FlickerReport` to deterministic JSON.
+pub fn flicker_report_to_json(report: FlickerReport) -> str {
+    std.json.encode(report)
+}

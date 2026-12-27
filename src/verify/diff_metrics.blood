@@ -1,0 +1,188 @@
+/// Quantitative linear-light frame-difference metrics (`src/verify/`).
+///
+/// Compares two `blooddotdemo.render.LinearCanvas` buffers in linear-light
+/// RGBA (`f64` accumulation) to compute exact RMS delta, maximum per-channel
+/// delta, changed-pixel count/percentage, and tight axis-aligned bounding box.
+namespace blooddotdemo.verify
+
+/// Axis-aligned bounding box in pixel coordinates.
+@derive(Copy, Eq, std.Json)
+pub struct PixelBBox {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+/// Configuration for linear-light frame differencing.
+@derive(Copy, Eq, std.Json)
+pub struct FrameDiffConfig {
+    pub epsilon: f64 = 1e-4,
+}
+
+impl std.Default for FrameDiffConfig {
+    pub fn default() -> FrameDiffConfig {
+        FrameDiffConfig {
+            epsilon: 1e-4,
+        }
+    }
+}
+
+/// Quantitative comparison metrics between two linear-light frames.
+@derive(Eq, std.Json)
+pub struct FrameDiff {
+    pub delta_rms: f64,
+    pub max_channel_delta: f64,
+    pub changed_pixels: u64,
+    pub total_pixels: u64,
+    pub changed_pct: f64,
+    pub changed_bbox: Option<PixelBBox>,
+}
+
+/// Errors raised by fail-closed linear-light frame differencing.
+@derive(Copy, Eq)
+pub enum DiffError {
+    ZeroDimensions,
+    DimensionMismatch,
+    InvalidBuffer,
+}
+
+priv fn sanitise_channel_f64(v: f32) -> f64 {
+    let x = v.to_f64()
+    if std.f64.is_finite(x) {
+        x
+    } else {
+        0.0
+    }
+}
+
+priv fn sanitise_epsilon(eps: f64) -> f64 {
+    if !std.f64.is_finite(eps) {
+        return 1e-4
+    }
+    if eps < 0.0 {
+        return 0.0
+    }
+    eps
+}
+
+priv fn channel_abs_delta(a: f32, b: f32) -> f64 {
+    let fa = sanitise_channel_f64(a)
+    let fb = sanitise_channel_f64(b)
+    if fa >= fb {
+        fa - fb
+    } else {
+        fb - fa
+    }
+}
+
+/// Compares `prev` and `curr` using default `FrameDiffConfig` (`epsilon = 1e-4`).
+pub fn diff_frames(
+    prev: blooddotdemo.render.LinearCanvas,
+    curr: blooddotdemo.render.LinearCanvas,
+) -> FrameDiff fails { DiffError } {
+    diff_frames_with_config(prev, curr, FrameDiffConfig.default())?
+}
+
+/// Compares `prev` and `curr` in linear-light RGBA (`f64` accumulation) using
+/// `config`.
+///
+/// Fails closed on zero dimensions, dimension mismatches, `width * height`
+/// overflow, or truncated pixel buffers. Non-finite channel values are
+/// sanitised to `0.0`.
+pub fn diff_frames_with_config(
+    prev: blooddotdemo.render.LinearCanvas,
+    curr: blooddotdemo.render.LinearCanvas,
+    config: FrameDiffConfig,
+) -> FrameDiff fails { DiffError } {
+    if prev.width == 0 || prev.height == 0 || curr.width == 0 || curr.height == 0 {
+        fail .ZeroDimensions
+    }
+    if prev.width != curr.width || prev.height != curr.height {
+        fail .DimensionMismatch
+    }
+    let total_pixels = std.u64.checked_mul(prev.width, prev.height) catch {
+        std.Overflow { .. } => fail .InvalidBuffer,
+    }
+    if prev.pixels.len() < total_pixels || curr.pixels.len() < total_pixels {
+        fail .InvalidBuffer
+    }
+
+    let eps = sanitise_epsilon(config.epsilon)
+    let width = prev.width
+    let height = prev.height
+
+    let sq_sum: f64 = 0.0
+    let max_channel_delta: f64 = 0.0
+    let changed_pixels: u64 = 0
+    let has_change = false
+    let min_x: u64 = 0
+    let min_y: u64 = 0
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+
+    for y in 0..height {
+        let row_offset = y * width
+        for x in 0..width {
+            let idx = row_offset + x
+            let p = prev.pixels[idx]
+            let c = curr.pixels[idx]
+
+            let dr = channel_abs_delta(c.r, p.r)
+            let dg = channel_abs_delta(c.g, p.g)
+            let db = channel_abs_delta(c.b, p.b)
+            let da = channel_abs_delta(c.a, p.a)
+
+            sq_sum += dr * dr + dg * dg + db * db + da * da
+
+            let px_max = std.num.max(std.num.max(dr, dg), std.num.max(db, da))
+            if px_max > max_channel_delta {
+                max_channel_delta = px_max
+            }
+
+            if px_max > eps {
+                changed_pixels += 1
+                if !has_change {
+                    has_change = true
+                    min_x = x
+                    max_x = x
+                    min_y = y
+                    max_y = y
+                } else {
+                    if x < min_x { min_x = x }
+                    if x > max_x { max_x = x }
+                    if y < min_y { min_y = y }
+                    if y > max_y { max_y = y }
+                }
+            }
+        }
+    }
+
+    let total_f = total_pixels.to_f64()
+    let delta_rms = std.f64.sqrt(sq_sum / (total_f * 4.0))
+    let changed_pct = (changed_pixels.to_f64() / total_f) * 100.0
+    let changed_bbox: Option<PixelBBox> = if has_change {
+        .Some(PixelBBox {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x + 1,
+            h: max_y - min_y + 1,
+        })
+    } else {
+        .None
+    }
+
+    FrameDiff {
+        delta_rms: delta_rms,
+        max_channel_delta: max_channel_delta,
+        changed_pixels: changed_pixels,
+        total_pixels: total_pixels,
+        changed_pct: changed_pct,
+        changed_bbox: changed_bbox,
+    }
+}
+
+/// Serialises a `FrameDiff` to deterministic JSON.
+pub fn frame_diff_to_json(diff: FrameDiff) -> str {
+    std.json.encode(diff)
+}
