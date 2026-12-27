@@ -1,0 +1,445 @@
+/// Pure Layer 5 session frame evaluation, dirty-tile diffing (`TILE_SIZE = 32`),
+/// crop extraction, base64 PNG preview encoding, and 2 MiB inline payload cap.
+///
+/// Zero wall-clock reads, zero unseeded RNG, and zero mutable state in Layer 2.
+namespace blooddotdemo.mcp
+
+/// Tile edge length in pixels for dirty-region comparison.
+//bsq:future-use gofastercloud/blooddotdemo#108
+pub const TILE_SIZE: u64 = 32
+
+/// Maximum permitted inline PNG payload size (2 MiB, fail-closed).
+//bsq:future-use gofastercloud/blooddotdemo#108
+pub const MAX_INLINE_PNG_BYTES: u64 = 2_097_152
+
+priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
+priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
+
+/// Axis-aligned pixel rectangle used for dirty bounding boxes and crops.
+//bsq:future-use gofastercloud/blooddotdemo#108
+@derive(Copy, Eq, std.Json)
+pub struct DirtyRect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+/// Dirty-tile diff and WCAG flash safety telemetry for a rendered frame.
+//bsq:future-use gofastercloud/blooddotdemo#108
+@derive(Eq, std.Json)
+pub struct DirtyTelemetry {
+    pub delta_rms: f64,
+    pub changed_bbox: Option<DirtyRect>,
+    pub dirty_tile_count: u64,
+    pub total_tile_count: u64,
+    pub flicker_score: f64,
+    pub valid: bool,
+}
+
+/// Request parameters for `SessionStore.render_frame`.
+//bsq:future-use gofastercloud/blooddotdemo#108
+@derive(Eq, std.Json)
+pub struct RenderRequest {
+    pub at: str,
+    pub include_png: bool = true,
+    pub crop: Option<DirtyRect> = .None,
+    pub crop_to_dirty: bool = false,
+}
+
+/// Result returned by `SessionStore.render_frame`.
+//bsq:future-use gofastercloud/blooddotdemo#108
+@derive(Eq, std.Json)
+pub struct RenderFrameResult {
+    pub selector: blooddotdemo.verify.FrameSelector,
+    pub width: u64,
+    pub height: u64,
+    pub mean_luminance: f64,
+    pub telemetry: DirtyTelemetry,
+    pub png_base64: Option<str>,
+    pub png_bytes_len: u64,
+    pub cropped_region: Option<DirtyRect>,
+}
+
+/// Structured, fail-closed errors raised by session frame rendering and encoding.
+//bsq:future-use gofastercloud/blooddotdemo#108
+@derive(Eq, std.Json)
+pub enum SessionRenderError {
+    Session(SessionError),
+    InvalidSelector { selector: str, reason: str },
+    EmptyStoryboard,
+    InvalidCanvasDimensions { width: u64, height: u64 },
+    InvalidCropRect { rect: DirtyRect, width: u64, height: u64, reason: str },
+    EncodeFailed { reason: str },
+    InlinePngTooLarge { byte_len: u64, max_bytes: u64 },
+}
+
+priv fn lin_rgba(r: f32, g: f32, b: f32, a: f32) -> blooddotdemo.render.LinearRgba {
+    blooddotdemo.render.LinearRgba { r, g, b, a }
+}
+
+priv fn blend_over(dst: blooddotdemo.render.LinearRgba, src: blooddotdemo.render.LinearRgba) -> blooddotdemo.render.LinearRgba {
+    let inv = 1.0 - src.a
+    lin_rgba(src.r + dst.r * inv, src.g + dst.g * inv, src.b + dst.b * inv, src.a + dst.a * inv)
+}
+
+priv fn theme_palette(theme: blooddotdemo.schema.StudioTheme) -> (blooddotdemo.render.LinearRgba, blooddotdemo.render.LinearRgba, blooddotdemo.render.LinearRgba) {
+    match theme {
+        .Blood => (lin_rgba(0.36, 0.032, 0.055, 1.0), lin_rgba(0.016, 0.004, 0.007, 1.0), lin_rgba(0.85, 0.14, 0.18, 1.0)),
+        .Catppuccin => (lin_rgba(0.145, 0.125, 0.255, 1.0), lin_rgba(0.014, 0.014, 0.032, 1.0), lin_rgba(0.54, 0.44, 0.92, 1.0)),
+        .Midnight => (lin_rgba(0.055, 0.135, 0.285, 1.0), lin_rgba(0.005, 0.010, 0.026, 1.0), lin_rgba(0.22, 0.56, 0.96, 1.0)),
+        .Sunset => (lin_rgba(0.42, 0.155, 0.038, 1.0), lin_rgba(0.028, 0.008, 0.022, 1.0), lin_rgba(0.95, 0.45, 0.16, 1.0)),
+        .Aurora => (lin_rgba(0.038, 0.26, 0.185, 1.0), lin_rgba(0.005, 0.018, 0.024, 1.0), lin_rgba(0.16, 0.84, 0.56, 1.0)),
+        .Minimal => (lin_rgba(0.145, 0.148, 0.155, 1.0), lin_rgba(0.014, 0.015, 0.017, 1.0), lin_rgba(0.76, 0.78, 0.82, 1.0)),
+    }
+}
+
+priv fn scene_duration_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
+    if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 1 }
+    let ns_f = (sc.duration_beats * NS_PER_MIN_F64) / bpm
+    if !std.f64.is_finite(ns_f) || ns_f < 1.0 { 1 } else { std.f64.round(ns_f).to_u64() }
+}
+
+priv fn resolve_active_scene(sb: blooddotdemo.schema.Storyboard, t_ns: u64) -> (u64, u64) {
+    let bpm = sb.beat_grid.bpm
+    let cursor: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let end_ns = std.u64.saturating_add(cursor, scene_duration_ns(sb.scenes[i], bpm))
+        if t_ns < end_ns || i + 1 == sb.scenes.len() {
+            return (i, if t_ns >= cursor { t_ns - cursor } else { 0 })
+        }
+        cursor = end_ns
+    }
+    (0, 0)
+}
+
+priv fn evaluate_camera_at_beat(kfs: Vec<blooddotdemo.schema.CameraKeyframe>, beat: f64) -> (f64, f64, f64) {
+    if kfs.is_empty() { return (1.0, 0.0, 0.0) }
+    if kfs.len() == 1 || beat <= kfs[0].at_beat {
+        return (std.f64.clamp(kfs[0].zoom, 0.01, 100.0), kfs[0].pan_x, kfs[0].pan_y)
+    }
+    let prev = kfs[0]
+    for i in 1..kfs.len() {
+        let curr = kfs[i]
+        if beat <= curr.at_beat {
+            let span = curr.at_beat - prev.at_beat
+            let u = if span <= 0.0 { 1.0 } else { std.f64.clamp((beat - prev.at_beat) / span, 0.0, 1.0) }
+            let t = match curr.motion { .Linear => u, _ => u * u * (3.0 - 2.0 * u) }
+            return (std.f64.clamp(prev.zoom + (curr.zoom - prev.zoom) * t, 0.01, 100.0), prev.pan_x + (curr.pan_x - prev.pan_x) * t, prev.pan_y + (curr.pan_y - prev.pan_y) * t)
+        }
+        prev = curr
+    }
+    let last = kfs[kfs.len() - 1]
+    (std.f64.clamp(last.zoom, 0.01, 100.0), last.pan_x, last.pan_y)
+}
+
+priv fn fill_rect_over(mut canvas: blooddotdemo.render.LinearCanvas, x0: i64, y0: i64, x1: i64, y1: i64, col: blooddotdemo.render.LinearRgba) {
+    let rx0 = std.num.max(x0, 0)
+    let ry0 = std.num.max(y0, 0)
+    let rx1 = std.num.min(x1, canvas.width.to_i64())
+    let ry1 = std.num.min(y1, canvas.height.to_i64())
+    if rx0 >= rx1 || ry0 >= ry1 { return }
+    for py in ry0..ry1 {
+        let row = py.to_u64() * canvas.width
+        for px in rx0..rx1 {
+            let idx = row + px.to_u64()
+            canvas.pixels[idx] = blend_over(canvas.pixels[idx], col)
+        }
+    }
+}
+
+priv fn find_cached_plate_index(plates: Vec<CachedPlate>, path: str) -> Option<u64> {
+    for i in 0..plates.len() { if plates[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn draw_plate_content(mut canvas: blooddotdemo.render.LinearCanvas, store: blooddotdemo.TimedPlateStore, local_ns: u64, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let pf_opt: Option<view blooddotdemo.PlateFrame> = match try store.sample_at(local_ns) {
+        .Ok(pf) => .Some(pf),
+        .Err(_) => match try store.frame_at(0) { .Ok(pf0) => .Some(pf0), .Err(_) => .None },
+    }
+    let .Some(pf) = pf_opt else { return }
+    if pf.canvas.width == 0 || pf.canvas.height == 0 || x1 <= x0 || y1 <= y0 { return }
+    let rw = (x1 - x0).to_f64()
+    let rh = (y1 - y0).to_f64()
+    let rx0 = std.num.max(x0, 0)
+    let ry0 = std.num.max(y0, 0)
+    let rx1 = std.num.min(x1, canvas.width.to_i64())
+    let ry1 = std.num.min(y1, canvas.height.to_i64())
+    for py in ry0..ry1 {
+        let sy = std.num.clamp((((py - y0).to_f64() + 0.5) / rh * pf.canvas.height.to_f64()).to_i64(), 0, pf.canvas.height.to_i64() - 1).to_u64()
+        let dst_row = py.to_u64() * canvas.width
+        let src_row = sy * pf.canvas.width
+        for px in rx0..rx1 {
+            let sx = std.num.clamp((((px - x0).to_f64() + 0.5) / rw * pf.canvas.width.to_f64()).to_i64(), 0, pf.canvas.width.to_i64() - 1).to_u64()
+            let idx = dst_row + px.to_u64()
+            canvas.pixels[idx] = blend_over(canvas.pixels[idx], pf.canvas.pixels[src_row + sx])
+        }
+    }
+}
+
+priv fn render_scene_into_canvas(mut canvas: blooddotdemo.render.LinearCanvas, session: DemoSession, scene: blooddotdemo.schema.Scene, local_ns: u64) {
+    let w = canvas.width
+    let h = canvas.height
+    let (core, edge, accent) = theme_palette(session.storyboard.theme)
+    let inv_w = if w <= 1 { 1.0 } else { 1.0 / (w - 1).to_f32() }
+    let inv_h = if h <= 1 { 1.0 } else { 1.0 / (h - 1).to_f32() }
+    for py in 0..h {
+        let dy = (py.to_f32() * inv_h) - 0.44
+        let row = py * w
+        for px in 0..w {
+            let dx = (px.to_f32() * inv_w) - 0.48
+            let k = std.f32.clamp((dx * dx + dy * dy) * 2.2, 0.0, 1.0)
+            let inv = 1.0 - k
+            canvas.pixels[row + px] = lin_rgba(core.r * inv + edge.r * k, core.g * inv + edge.g * k, core.b * inv + edge.b * k, 1.0)
+        }
+    }
+
+    let local_beat = (local_ns.to_f64() * session.storyboard.beat_grid.bpm) / NS_PER_MIN_F64
+    let (zoom, pan_x, pan_y) = evaluate_camera_at_beat(scene.camera, local_beat)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let stage_w = wf * 0.72 * zoom
+    let stage_h = hf * 0.72 * zoom
+    let cx = wf * 0.5 - pan_x * wf * zoom
+    let cy = hf * 0.5 - pan_y * hf * zoom
+    let x0 = std.f64.round(cx - stage_w * 0.5).to_i64(); let y0 = std.f64.round(cy - stage_h * 0.5).to_i64()
+    let x1 = std.f64.round(cx + stage_w * 0.5).to_i64(); let y1 = std.f64.round(cy + stage_h * 0.5).to_i64()
+
+    if scene.stage.shadow {
+        let off = std.f64.round(std.f64.max(4.0, scene.stage.elevation * 0.35 * zoom)).to_i64()
+        fill_rect_over(mut canvas, x0 + off, y0 + off, x1 + off, y1 + off, lin_rgba(0.0, 0.0, 0.0, 0.42))
+    }
+    let bezel = if scene.stage.device == .None { 0 } else { std.num.max(2, std.f64.round(stage_w * 0.015).to_i64()) }
+    if bezel > 0 { fill_rect_over(mut canvas, x0, y0, x1, y1, lin_rgba(0.09, 0.10, 0.12, 1.0)) }
+    let ix0 = x0 + bezel; let iy0 = y0 + bezel; let ix1 = x1 - bezel; let iy1 = y1 - bezel
+    fill_rect_over(mut canvas, ix0, iy0, ix1, iy1, lin_rgba(0.035, 0.04, 0.055, 1.0))
+
+    match scene.kind {
+        .Plate { path, alt: _ } => {
+            if find_cached_plate_index(session.plates, path) is .Some(pidx) {
+                draw_plate_content(mut canvas, session.plates[pidx].store, local_ns, ix0, iy0, ix1, iy1)
+            } else {
+                fill_rect_over(mut canvas, ix0 + 8, iy0 + 8, ix1 - 8, iy1 - 8, accent)
+            }
+        },
+        .Card { title, subtitle, badge, body } => {
+            let iw = std.num.max(1, ix1 - ix0)
+            let ih = std.num.max(1, iy1 - iy0)
+            fill_rect_over(mut canvas, ix0, iy0, ix1, iy0 + std.num.max(3, ih / 10), accent)
+            if badge is .Some(b) {
+                let bw = std.num.min(iw / 3, std.num.max(12, (b.len().to_i64() + 2) * 8))
+                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 5, ix0 + iw / 12 + bw, iy0 + ih / 4, accent)
+            }
+            let tw = std.num.min(iw * 3 / 4, std.num.max(16, title.len().to_i64() * 10))
+            fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 3, ix0 + iw / 12 + tw, iy0 + ih / 3 + std.num.max(4, ih / 12), lin_rgba(0.92, 0.94, 0.98, 1.0))
+            if subtitle is .Some(sub) {
+                let sw = std.num.min(iw * 2 / 3, std.num.max(12, sub.len().to_i64() * 7))
+                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 2, ix0 + iw / 12 + sw, iy0 + ih / 2 + std.num.max(3, ih / 18), lin_rgba(0.55, 0.60, 0.70, 1.0))
+            }
+            if body is .Some(bd) {
+                let bw = std.num.min(iw * 3 / 4, std.num.max(12, bd.len().to_i64() * 6))
+                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih * 2 / 3, ix0 + iw / 12 + bw, iy0 + ih * 2 / 3 + std.num.max(3, ih / 16), lin_rgba(0.38, 0.42, 0.50, 1.0))
+            }
+        },
+        .Terminal { command: _, lines, shell: _, cwd: _ } => {
+            let iw = std.num.max(1, ix1 - ix0)
+            let ih = std.num.max(1, iy1 - iy0)
+            fill_rect_over(mut canvas, ix0, iy0, ix1, iy0 + std.num.max(3, ih / 10), lin_rgba(0.08, 0.09, 0.12, 1.0))
+            for r in 0..std.num.min(lines.len() + 1, 6) {
+                let ry = iy0 + ih / 6 + r.to_i64() * std.num.max(4, ih / 10)
+                let col = if r == 0 { accent } else { lin_rgba(0.50, 0.72, 0.58, 1.0) }
+                fill_rect_over(mut canvas, ix0 + iw / 12, ry, ix1 - iw / 6, ry + std.num.max(2, ih / 24), col)
+            }
+        },
+        _ => {
+            let iw = std.num.max(1, ix1 - ix0)
+            let ih = std.num.max(1, iy1 - iy0)
+            fill_rect_over(mut canvas, ix0 + iw / 10, iy0 + ih / 5, ix1 - iw / 10, iy0 + ih * 2 / 5, accent)
+            fill_rect_over(mut canvas, ix0 + iw / 10, iy0 + ih / 2, ix1 - iw / 5, iy1 - ih / 5, lin_rgba(0.28, 0.32, 0.40, 1.0))
+        },
+    }
+}
+
+priv fn frame_mean_luminance(frame: blooddotdemo.render.SrgbFrame) -> f64 {
+    let total_px = frame.width * frame.height
+    if total_px == 0 || frame.pixels.len() < total_px * 4 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..total_px {
+        let base = i * 4
+        sum += blooddotdemo.verify.relative_luminance_srgb_u8(frame.pixels[base], frame.pixels[base + 1], frame.pixels[base + 2])
+    }
+    sum / total_px.to_f64()
+}
+
+/// Pure Layer 5 frame evaluation: resolves `selector_str`, renders the active
+/// scene of `session.storyboard` into a `LinearCanvas`, tone-maps to `SrgbFrame`,
+/// and computes mean relative luminance with zero mutable state in Layer 2.
+//bsq:future-use gofastercloud/blooddotdemo#108
+pub fn render_session_frame(
+    session: DemoSession,
+    selector_str: str,
+) -> (blooddotdemo.verify.FrameSelector, blooddotdemo.render.SrgbFrame, f64) fails { SessionRenderError } {
+    let sb = session.storyboard
+    if sb.scenes.is_empty() { fail .EmptyStoryboard }
+    let w = sb.canvas.width.to_u64()
+    let h = sb.canvas.height.to_u64()
+    let fps = sb.canvas.fps.to_u64()
+    if w == 0 || h == 0 || fps == 0 { fail .InvalidCanvasDimensions { width: w, height: h } }
+    let total_ns: u64 = 0
+    for i in 0..sb.scenes.len() { total_ns = std.u64.saturating_add(total_ns, scene_duration_ns(sb.scenes[i], sb.beat_grid.bpm)) }
+    let total_frames = std.num.max(1, ((total_ns.to_f64() * fps.to_f64()) / NS_PER_SEC_F64).to_u64())
+    let sel = blooddotdemo.verify.parse_time_selector(selector_str, fps, .Some(total_frames)) catch {
+        _ => fail .InvalidSelector { selector: selector_str.clone(), reason: "invalid selector" }
+    }
+    let (scene_idx, local_ns) = resolve_active_scene(sb, sel.t_ns)
+    let total_px = std.u64.checked_mul(w, h) catch { std.Overflow => fail .InvalidCanvasDimensions { width: w, height: h } }
+    let canvas = blooddotdemo.render.LinearCanvas { width: w, height: h, pixels: Vec.filled<blooddotdemo.render.LinearRgba>(total_px, lin_rgba(0.0, 0.0, 0.0, 1.0)) }
+    render_scene_into_canvas(mut canvas, session, sb.scenes[scene_idx], local_ns)
+    let srgb = blooddotdemo.render.grade_canvas(canvas, .Agx, .None)
+    let lum = frame_mean_luminance(srgb)
+    (sel, srgb, lum)
+}
+
+priv fn compute_dirty_telemetry(
+    sb: blooddotdemo.schema.Storyboard,
+    sel: blooddotdemo.verify.FrameSelector,
+    curr: blooddotdemo.render.SrgbFrame,
+    curr_lum: f64,
+    prev_opt: Option<blooddotdemo.render.SrgbFrame>,
+) -> DirtyTelemetry {
+    let w = curr.width
+    let h = curr.height
+    let tiles_x = (w + TILE_SIZE - 1) / TILE_SIZE
+    let tiles_y = (h + TILE_SIZE - 1) / TILE_SIZE
+    let total_tiles = tiles_x * tiles_y
+    let sb_valid = blooddotdemo.schema.validate_storyboard(sb).is_empty()
+    let baseline = DirtyTelemetry { delta_rms: 1.0, changed_bbox: .Some(DirtyRect { x: 0, y: 0, w, h }), dirty_tile_count: total_tiles, total_tile_count: total_tiles, flicker_score: 0.0, valid: sb_valid }
+
+    let .Some(prev) = prev_opt else { return baseline }
+    if prev.width != w || prev.height != h || prev.pixels.len() != curr.pixels.len() { return baseline }
+
+    let sq_sum: f64 = 0.0
+    let dirty_tiles: u64 = 0
+    let has_change = false
+    let min_x: u64 = 0
+    let min_y: u64 = 0
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+
+    for ty in 0..tiles_y {
+        let y0 = ty * TILE_SIZE; let y1 = std.num.min(y0 + TILE_SIZE, h)
+        for tx in 0..tiles_x {
+            let x0 = tx * TILE_SIZE; let x1 = std.num.min(x0 + TILE_SIZE, w)
+            let tile_dirty = false
+            for py in y0..y1 {
+                let row = py * w
+                for px in x0..x1 {
+                    let b = (row + px) * 4
+                    if prev.pixels[b] != curr.pixels[b] || prev.pixels[b + 1] != curr.pixels[b + 1] || prev.pixels[b + 2] != curr.pixels[b + 2] || prev.pixels[b + 3] != curr.pixels[b + 3] {
+                        tile_dirty = true
+                        let dr = (curr.pixels[b].to_f64() - prev.pixels[b].to_f64()) / 255.0
+                        let dg = (curr.pixels[b + 1].to_f64() - prev.pixels[b + 1].to_f64()) / 255.0
+                        let db = (curr.pixels[b + 2].to_f64() - prev.pixels[b + 2].to_f64()) / 255.0
+                        let da = (curr.pixels[b + 3].to_f64() - prev.pixels[b + 3].to_f64()) / 255.0
+                        sq_sum += dr * dr + dg * dg + db * db + da * da
+                        if !has_change { has_change = true; min_x = px; max_x = px; min_y = py; max_y = py }
+                        else {
+                            if px < min_x { min_x = px }; if px > max_x { max_x = px }
+                            if py < min_y { min_y = py }; if py > max_y { max_y = py }
+                        }
+                    }
+                }
+            }
+            if tile_dirty { dirty_tiles += 1 }
+        }
+    }
+
+    let denom = (w * h * 4).to_f64()
+    let delta_rms = if denom <= 0.0 { 0.0 } else { std.f64.clamp(std.f64.sqrt(sq_sum / denom), 0.0, 1.0) }
+    let changed_bbox: Option<DirtyRect> = if has_change { .Some(DirtyRect { x: min_x, y: min_y, w: max_x - min_x + 1, h: max_y - min_y + 1 }) } else { .None }
+    let prev_lum = frame_mean_luminance(prev)
+    let samples: Vec<blooddotdemo.verify.FrameLuminanceSample> = [
+        blooddotdemo.verify.FrameLuminanceSample.from_luminance(0, 0, prev_lum),
+        blooddotdemo.verify.FrameLuminanceSample.from_luminance(sel.frame_index, sel.t_ns, curr_lum),
+    ]
+    let wcag_report = blooddotdemo.verify.verify_wcag_flash(samples, blooddotdemo.verify.VerifyConfig.default())
+    DirtyTelemetry { delta_rms, changed_bbox, dirty_tile_count: dirty_tiles, total_tile_count: total_tiles, flicker_score: std.f64.abs(curr_lum - prev_lum), valid: sb_valid && wcag_report.error_count == 0 }
+}
+
+priv fn extract_crop(frame: blooddotdemo.render.SrgbFrame, rect: DirtyRect) -> blooddotdemo.render.SrgbFrame fails { SessionRenderError } {
+    if rect.w == 0 || rect.h == 0 {
+        fail .InvalidCropRect { rect, width: frame.width, height: frame.height, reason: "crop width and height must be > 0" }
+    }
+    let end_x = std.u64.checked_add(rect.x, rect.w) catch { std.Overflow => fail .InvalidCropRect { rect, width: frame.width, height: frame.height, reason: "crop x+w overflow" } }
+    let end_y = std.u64.checked_add(rect.y, rect.h) catch { std.Overflow => fail .InvalidCropRect { rect, width: frame.width, height: frame.height, reason: "crop y+h overflow" } }
+    if end_x > frame.width || end_y > frame.height {
+        fail .InvalidCropRect { rect, width: frame.width, height: frame.height, reason: "crop exceeds frame bounds" }
+    }
+    let out = Vec.with_capacity<u8>(rect.w * rect.h * 4)
+    for py in rect.y..end_y {
+        let row_start = (py * frame.width + rect.x) * 4
+        for i in row_start..(row_start + rect.w * 4) { out.push(frame.pixels[i]) }
+    }
+    blooddotdemo.render.SrgbFrame { width: rect.w, height: rect.h, pixels: out }
+}
+
+/// Renders a session frame at `request.at`, computes dirty-tile telemetry,
+/// optionally extracts a crop and encodes a <= 2 MiB base64 PNG preview, and
+/// updates `session.last_frame`, memory accounting, and LRU recency.
+//bsq:future-use gofastercloud/blooddotdemo#108
+pub fn SessionStore.render_frame(
+    mut store: SessionStore,
+    session_id: str,
+    request: RenderRequest,
+) -> RenderFrameResult fails { SessionRenderError } {
+    let idx = find_session_index(store.sessions, session_id) catch { e => fail .Session(e) }
+    let (sel, frame, mean_lum) = render_session_frame(store.sessions[idx], request.at)?
+    let telemetry = compute_dirty_telemetry(store.sessions[idx].storyboard, sel, frame, mean_lum, store.sessions[idx].last_frame)
+
+    let png_base64: Option<str> = .None
+    let png_bytes_len: u64 = 0
+    let cropped_region: Option<DirtyRect> = .None
+
+    if request.include_png {
+        let target_rect_opt: Option<DirtyRect> = match request.crop {
+            .Some(r) => .Some(r),
+            .None => if request.crop_to_dirty { telemetry.changed_bbox } else { .None },
+        }
+        if request.crop.is_some() || !request.crop_to_dirty || target_rect_opt.is_some() {
+            let encoded_frame = match target_rect_opt {
+                .Some(r) => { cropped_region = .Some(r); extract_crop(frame, r)? },
+                .None => frame,
+            }
+            let png_bytes = blooddotdemo.render.encode_png(encoded_frame)
+            if png_bytes.is_empty() { fail .EncodeFailed { reason: "PNG encoder returned empty payload" } }
+            if png_bytes.len() > MAX_INLINE_PNG_BYTES {
+                fail .InlinePngTooLarge { byte_len: png_bytes.len(), max_bytes: MAX_INLINE_PNG_BYTES }
+            }
+            png_bytes_len = png_bytes.len()
+            png_base64 = .Some(std.enc.base64_str(png_bytes.view_of(), .Standard))
+        }
+    }
+
+    let no_frame: Option<blooddotdemo.render.SrgbFrame> = .None
+    let new_mem = session_bytes(store.sessions[idx].storyboard, store.sessions[idx].plates, store.sessions[idx].undo_stack, no_frame) + 24 + frame.pixels.len()
+    if new_mem > store.limits.max_session_memory_bytes {
+        fail .Session(.MemoryBudgetExceeded { required_bytes: new_mem, budget_bytes: store.limits.max_session_memory_bytes })
+    }
+    let old_mem = store.sessions[idx].memory_bytes
+    let delta = if new_mem > old_mem { new_mem - old_mem } else { 0 }
+    if delta > 0 {
+        evict_lru_except(mut store, session_id, store.limits.max_concurrent_sessions, delta) catch { e => fail .Session(e) }
+        idx = find_session_index(store.sessions, session_id) catch { e => fail .Session(e) }
+    }
+
+    let seq = store.next_seq
+    store.next_seq += 1
+    let fw = frame.width
+    let fh = frame.height
+    store.sessions[idx].last_frame = .Some(move frame)
+    store.sessions[idx].memory_bytes = new_mem
+    store.sessions[idx].last_used_seq = seq
+
+    RenderFrameResult { selector: sel, width: fw, height: fh, mean_luminance: mean_lum, telemetry, png_base64, png_bytes_len, cropped_region }
+}
