@@ -1,0 +1,248 @@
+namespace blooddotdemo
+
+priv fn master_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn make_test_sine(frames: u64, freq_hz: f64, amp: f64, phase_rad: f64) -> StereoBuffer {
+    let left = Vec.with_capacity(frames)
+    let right = Vec.with_capacity(frames)
+    let sr = AUDIO_SAMPLE_RATE_HZ.to_f64()
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * freq_hz * i.to_f64() / sr + phase_rad) * amp
+        left.push(s)
+        right.push(s)
+    }
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: left,
+        right: right,
+    }
+}
+
+priv fn make_two_segment_sine(
+    frames_a: u64,
+    amp_a: f64,
+    frames_b: u64,
+    amp_b: f64,
+) -> StereoBuffer {
+    let total = frames_a + frames_b
+    let left = Vec.with_capacity(total)
+    let right = Vec.with_capacity(total)
+    let sr = AUDIO_SAMPLE_RATE_HZ.to_f64()
+    for i in 0..total {
+        let amp = if i < frames_a { amp_a } else { amp_b }
+        let s = std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / sr) * amp
+        left.push(s)
+        right.push(s)
+    }
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: total,
+        left: left,
+        right: right,
+    }
+}
+
+test "BS.1770-4 K-weighted 1 kHz sine calibration and dual-gate behaviour" {
+    // 1.0 s stereo 1 kHz sine at 0 dBFS peak (amp = 1.0) -> ~0.00 LKFS.
+    let full_scale = make_test_sine(48_000, 1_000.0, 1.0, 0.0)
+    let lufs_0 = measure_lufs(full_scale)?
+    assert(master_approx_eq(lufs_0, 0.0, 0.05))
+
+    // -20 dB amplitude (amp = 0.1) -> ~-20.00 LKFS.
+    let minus_20 = make_test_sine(48_000, 1_000.0, 0.1, 0.0)
+    let lufs_m20 = measure_lufs(minus_20)?
+    assert(master_approx_eq(lufs_m20, -20.0, 0.05))
+
+    // Single-channel (mono in stereo frame) 1 kHz sine at amp = 1.0 -> ~-3.01 LKFS.
+    let mono_right = Vec.filled(48_000, 0.0)
+    let mono_buf = StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: 48_000,
+        left: full_scale.left,
+        right: mono_right,
+    }
+    let lufs_mono = measure_lufs(mono_buf)?
+    assert(master_approx_eq(lufs_mono, -3.0103, 0.05))
+
+    // Absolute gate (-70 LKFS): 1.2 s at -14 LUFS + 2.4 s at -75 LKFS.
+    // Excludes -75 LKFS blocks (ungated mean ~-18.8 LUFS), leaving 9 full + 3 boundary blocks (~-14.58 LUFS).
+    let amp_m14 = std.f64.pow(10.0, -14.0 / 20.0)
+    let amp_m75 = std.f64.pow(10.0, -75.0 / 20.0)
+    let abs_gated = make_two_segment_sine(57_600, amp_m14, 115_200, amp_m75)
+    let lufs_abs = measure_lufs(abs_gated)?
+    assert(master_approx_eq(lufs_abs, -14.58, 0.1))
+
+    // Relative gate (-10 LU): 1.2 s at -10 LUFS + 2.4 s at -26 LUFS.
+    // Ungated mean is ~-14.8 LUFS; relative gate excludes the -26 LUFS blocks (leaving only -10 LUFS + 3 boundary blocks).
+    let amp_m10 = std.f64.pow(10.0, -10.0 / 20.0)
+    let amp_m26 = std.f64.pow(10.0, -26.0 / 20.0)
+    let rel_gated = make_two_segment_sine(57_600, amp_m10, 115_200, amp_m26)
+    let lufs_rel = measure_lufs(rel_gated)?
+    assert(lufs_rel > -11.0 && lufs_rel < -9.9)
+}
+
+test "LUFS normalisation presets (Web -14, Mobile -16, Custom) and sub-gate invariance" {
+    let raw = make_test_sine(48_000, 1_000.0, 0.05, 0.0)
+
+    let web = normalise_lufs(raw, .Web)?
+    assert(master_approx_eq(measure_lufs(web)?, -14.0, 0.05))
+
+    let mobile = normalise_lufs(raw, .Mobile)?
+    assert(master_approx_eq(measure_lufs(mobile)?, -16.0, 0.05))
+
+    let custom = normalise_lufs(raw, .Custom { target_lufs: -18.0 })?
+    assert(master_approx_eq(measure_lufs(custom)?, -18.0, 0.05))
+
+    // Sub-gate signal (<= -70 LKFS, here ~-100 LKFS) must remain untouched without amplification.
+    let sub_gate = make_test_sine(48_000, 1_000.0, 1.0e-5, 0.0)
+    assert(measure_lufs(sub_gate)? <= -70.0)
+    let sub_norm = normalise_lufs(sub_gate, .Web)?
+    for i in 0..sub_norm.frames {
+        assert(std.f64.is_finite(sub_norm.left[i]))
+        assert(std.f64.is_finite(sub_norm.right[i]))
+        assert(sub_norm.left[i] == sub_gate.left[i])
+        assert(sub_norm.right[i] == sub_gate.right[i])
+    }
+}
+
+test "true-peak limiter enforces -1.0 dBTP ceiling on hot and inter-sample-peaking signals" {
+    // 1. Hot 1 kHz sine at +6 dBFS (amp = 2.0) must be limited to <= -1.0 dBTP.
+    let hot = make_test_sine(48_000, 1_000.0, 2.0, 0.0)
+    let limited_hot = limit_true_peak(hot, -1.0)?
+    let hot_metrics = measure_audio_metrics(limited_hot)?
+    assert(!hot_metrics.is_silent)
+    assert(hot_metrics.sample_peak_dbfs <= -1.0)
+    assert(hot_metrics.true_peak_dbtp <= -1.0)
+    assert(hot_metrics.true_peak_dbtp > -1.2)
+
+    // 2. Inter-sample-peaking 12 kHz sine at 48 kHz with pi/4 phase offset:
+    //    Sample values are +/- 0.7071 (-3.01 dBFS), while inter-sample true peak is ~0.0 dBTP.
+    let isp = make_test_sine(24_000, 12_000.0, 1.0, std.f64.PI / 4.0)
+    let pre_metrics = measure_audio_metrics(isp)?
+    assert(pre_metrics.sample_peak_dbfs < -2.9)
+    assert(pre_metrics.true_peak_dbtp > -0.2)
+
+    let limited_isp = limit_true_peak(isp, -1.0)?
+    let post_metrics = measure_audio_metrics(limited_isp)?
+    assert(post_metrics.true_peak_dbtp <= -1.0)
+    assert(post_metrics.sample_peak_dbfs <= -1.0)
+    for i in 0..limited_isp.frames {
+        assert(std.f64.is_finite(limited_isp.left[i]))
+        assert(std.f64.is_finite(limited_isp.right[i]))
+    }
+}
+
+test "digital silence invariance, determinism, and fail-closed validation" {
+    // Empty (0-frame) and 1.0 s digital silence buffers.
+    let empty = stereo_buffer_silence(0)?
+    let (empty_m, empty_metrics) = master_stereo(empty, .Web)?
+    assert(empty_m.frames == 0)
+    assert(empty_metrics.is_silent)
+    assert(empty_metrics.duration_ns == 0)
+    assert(std.f64.is_finite(empty_metrics.integrated_lufs))
+    assert(std.f64.is_finite(empty_metrics.true_peak_dbtp))
+    assert(std.f64.is_finite(empty_metrics.sample_peak_dbfs))
+
+    let silent = stereo_buffer_silence(48_000)?
+    let (silent_m, silent_metrics) = master_stereo(silent, .Web)?
+    assert(silent_metrics.is_silent)
+    assert(silent_metrics.integrated_lufs <= -70.0)
+    assert(silent_metrics.duration_ns == 1_000_000_000)
+    assert(stereo_buffer_is_digital_silence(silent_m))
+    for i in 0..silent_m.frames {
+        assert(std.f64.to_bits(silent_m.left[i]) == 0)
+        assert(std.f64.to_bits(silent_m.right[i]) == 0)
+    }
+
+    // Bit-identical determinism across repeated master_stereo calls.
+    let tone = make_test_sine(24_000, 440.0, 0.25, 0.0)
+    let (m1, _) = master_stereo(tone, .Mobile)?
+    let (m2, _) = master_stereo(tone, .Mobile)?
+    assert(m1.frames == m2.frames)
+    for i in 0..m1.frames {
+        assert(std.f64.to_bits(m1.left[i]) == std.f64.to_bits(m2.left[i]))
+        assert(std.f64.to_bits(m1.right[i]) == std.f64.to_bits(m2.right[i]))
+    }
+
+    // Fail-closed validation on NaN sample and mismatched channel lengths.
+    let bad_nan = StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: 2,
+        left: [0.0, std.f64.NAN],
+        right: [0.0, 0.0],
+    }
+    assert((try { measure_lufs(bad_nan)? }) is .Err(.NonFiniteSample))
+    assert((try { normalise_lufs(bad_nan, .Web)? }) is .Err(.NonFiniteSample))
+    assert((try { limit_true_peak(bad_nan, -1.0)? }) is .Err(.NonFiniteSample))
+
+    let bad_len = StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: 4,
+        left: [0.0, 0.0],
+        right: [0.0, 0.0, 0.0, 0.0],
+    }
+    assert((try { measure_audio_metrics(bad_len)? }) is .Err(.ChannelCountMismatch))
+}
+
+test "end-to-end foley -> mixer -> master -> wav round-trip" {
+    let events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Ambient,
+            start_ns: 0,
+            gain: 0.4,
+            pan: 0.0,
+            source: .Foley {
+                cue: .AmbientBed { root_hz: 110.0, duration_ns: 1_500_000_000 },
+                seed: 101,
+            },
+        },
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 100_000_000,
+            gain: 0.8,
+            pan: -0.2,
+            source: .Foley {
+                cue: .Keystroke { key_code: 42, velocity: 0.9 },
+                seed: 202,
+            },
+        },
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 400_000_000,
+            gain: 0.9,
+            pan: 0.0,
+            source: .Foley {
+                cue: .BeatDrop { root_hz: 55.0, duration_ns: 600_000_000 },
+                seed: 303,
+            },
+        },
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 800_000_000,
+            gain: 0.7,
+            pan: 0.25,
+            source: .Foley {
+                cue: .GlassChime { root_hz: 880.0, duration_ns: 500_000_000 },
+                seed: 404,
+            },
+        },
+    ]
+
+    let mixed = mix_timeline(events, 1_500_000_000, default_sidechain_config())?
+    let (mastered, metrics) = master_stereo(mixed, .Web)?
+
+    assert(!metrics.is_silent)
+    assert(metrics.duration_ns == 1_500_000_000)
+    assert(metrics.true_peak_dbtp <= -1.0)
+    assert(metrics.sample_peak_dbfs <= -1.0)
+    assert(metrics.integrated_lufs > -20.0 && metrics.integrated_lufs <= -13.5)
+
+    let wav_bytes = encode_wav(mastered, .Pcm24)?
+    let decoded = decode_wav(wav_bytes)?
+    assert(decoded.frames == mastered.frames)
+    assert(!stereo_buffer_is_digital_silence(decoded))
+    assert(stereo_buffer_peak_amplitude(decoded) <= std.f64.pow(10.0, -1.0 / 20.0) + 1.0e-5)
+}
