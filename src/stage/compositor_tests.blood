@@ -358,4 +358,230 @@ test "compositor fails closed on invalid dimensions, non-finite background, and 
     }]
     let r3 = try compose_stage_frame(bad_priv_scene, 0, 16_666_667)
     assert(r3.is_err())
+    let r3_snap = try compute_layout_snapshot(bad_priv_scene, 0)
+    assert(r3_snap.is_err())
+}
+
+test "element_bounds_is_clipped rejects NaN, non-finite, and inverted bounds" {
+    assert(!element_bounds_is_clipped(element_bounds_new(0.0, 0.0, 100.0, 80.0), 100, 80))
+    assert(element_bounds_is_clipped(element_bounds_new(std.f64.NAN, 0.0, 50.0, 50.0), 100, 80))
+    assert(element_bounds_is_clipped(element_bounds_new(0.0, 0.0, 50.0, std.f64.NAN), 100, 80))
+    assert(element_bounds_is_clipped(element_bounds_new(0.0, 0.0, std.f64.INFINITY, 50.0), 100, 80))
+    assert(element_bounds_is_clipped(element_bounds_new(60.0, 10.0, 40.0, 50.0), 100, 80))
+    assert(element_bounds_is_clipped(element_bounds_new(10.0, 50.0, 40.0, 20.0), 100, 80))
+}
+
+test "compute_layout_snapshot fails closed on invalid CalloutBox, PipOverlay, SpotlightMask, and pip privacy_rects" {
+    let bad_callout = make_default_scene(64, 64)
+    bad_callout.callouts = [StageCallout {
+        id: "bad-co",
+        callout: CalloutBox {
+            x: 10.0,
+            y: 10.0,
+            width: 0.0,
+            height: 20.0,
+            corner_radius: 2.0,
+            border_thickness: 1.0,
+            border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            fill_color: LinearPixel { r: 0.5, g: 0.5, b: 0.5, a: 1.0 },
+            shadow_opacity: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_spread_near: 0.0,
+            shadow_spread_far: 0.0,
+            opacity: 1.0,
+        },
+        z_order: 0,
+        camera_space: false,
+    }]
+    assert((try compute_layout_snapshot(bad_callout, 0)).is_err())
+
+    let nan_callout_color = make_default_scene(64, 64)
+    nan_callout_color.callouts = [StageCallout {
+        id: "nan-co",
+        callout: CalloutBox {
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+            corner_radius: 2.0,
+            border_thickness: 1.0,
+            border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            fill_color: LinearPixel { r: std.f64.NAN, g: 0.5, b: 0.5, a: 1.0 },
+            shadow_opacity: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_spread_near: 0.0,
+            shadow_spread_far: 0.0,
+            opacity: 1.0,
+        },
+        z_order: 0,
+        camera_space: false,
+    }]
+    assert((try compute_layout_snapshot(nan_callout_color, 0)).is_err())
+
+    let bad_pip = make_default_scene(64, 64)
+    bad_pip.pips = [StagePip {
+        id: "bad-pip",
+        source: make_comp_plate(8, 8, linear_pixel_zero()),
+        privacy_rects: [],
+        pip: PipOverlay {
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: -5.0,
+            corner_radius: 2.0,
+            border_thickness: 1.0,
+            border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            shadow_opacity: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_spread_near: 0.0,
+            shadow_spread_far: 0.0,
+            opacity: 1.0,
+        },
+        z_order: 0,
+    }]
+    assert((try compute_layout_snapshot(bad_pip, 0)).is_err())
+
+    let bad_pip_priv = make_default_scene(64, 64)
+    bad_pip_priv.pips = [StagePip {
+        id: "bad-pip-priv",
+        source: make_comp_plate(8, 8, linear_pixel_zero()),
+        privacy_rects: [privacy_blur_rect_new(0.8, 0.8, 0.5, 0.2, 4.0)],
+        pip: PipOverlay {
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+            corner_radius: 2.0,
+            border_thickness: 1.0,
+            border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            shadow_opacity: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_spread_near: 0.0,
+            shadow_spread_far: 0.0,
+            opacity: 1.0,
+        },
+        z_order: 0,
+    }]
+    assert((try compute_layout_snapshot(bad_pip_priv, 0)).is_err())
+
+    let bad_spot = make_default_scene(64, 64)
+    bad_spot.spotlights = [StageSpotlight {
+        id: "bad-spot",
+        mask: SpotlightMask {
+            rects: [FocusRect { x: 10.0, y: 10.0, width: 20.0, height: 20.0, corner_radius: 2.0 }],
+            dim_opacity: std.f64.NAN,
+            feather_px: 2.0,
+        },
+        z_order: 0,
+        camera_space: false,
+    }]
+    assert((try compute_layout_snapshot(bad_spot, 0)).is_err())
+}
+
+test "non-monotonic z_order sorts callouts and pips consistently in render and LayoutSnapshot" {
+    let scene = make_default_scene(80, 60)
+    scene.shutter = shutter_config_default_180(1, 100.0)
+
+    // Callout 0 has higher z_order (10, red) than Callout 1 (2, blue).
+    scene.callouts = [
+        StageCallout {
+            id: "co-top",
+            callout: CalloutBox {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                corner_radius: 0.0,
+                border_thickness: 0.0,
+                border_color: linear_pixel_zero(),
+                fill_color: LinearPixel { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                shadow_opacity: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_spread_near: 0.0,
+                shadow_spread_far: 0.0,
+                opacity: 1.0,
+            },
+            z_order: 10,
+            camera_space: false,
+        },
+        StageCallout {
+            id: "co-bottom",
+            callout: CalloutBox {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                corner_radius: 0.0,
+                border_thickness: 0.0,
+                border_color: linear_pixel_zero(),
+                fill_color: LinearPixel { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+                shadow_opacity: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_spread_near: 0.0,
+                shadow_spread_far: 0.0,
+                opacity: 1.0,
+            },
+            z_order: 2,
+            camera_space: false,
+        },
+    ]
+
+    // PiP 0 has higher z_order (20, green) than PiP 1 (5, yellow).
+    scene.pips = [
+        StagePip {
+            id: "pip-top",
+            source: make_comp_plate(8, 8, LinearPixel { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+            privacy_rects: [],
+            pip: PipOverlay {
+                x: 45.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                corner_radius: 0.0,
+                border_thickness: 0.0,
+                border_color: linear_pixel_zero(),
+                shadow_opacity: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_spread_near: 0.0,
+                shadow_spread_far: 0.0,
+                opacity: 1.0,
+            },
+            z_order: 20,
+        },
+        StagePip {
+            id: "pip-bottom",
+            source: make_comp_plate(8, 8, LinearPixel { r: 1.0, g: 1.0, b: 0.0, a: 1.0 }),
+            privacy_rects: [],
+            pip: PipOverlay {
+                x: 45.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                corner_radius: 0.0,
+                border_thickness: 0.0,
+                border_color: linear_pixel_zero(),
+                shadow_opacity: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_spread_near: 0.0,
+                shadow_spread_far: 0.0,
+                opacity: 1.0,
+            },
+            z_order: 5,
+        },
+    ]
+
+    let res = compose_stage_frame(scene, 0, 16_666_667) catch { _ => { assert(false); return } }
+    assert(res.layout.elements.len() == 4)
+    assert(res.layout.elements[0].id == "co-bottom")
+    assert(res.layout.elements[1].id == "co-top")
+    assert(res.layout.elements[2].id == "pip-bottom")
+    assert(res.layout.elements[3].id == "pip-top")
+
+    // Centre of overlapping callouts at (20, 20) must be red (co-top, z_order=10).
+    let co_px = res.frame.pixels[20 * 80 + 20]
+    assert(co_px.r > 0.9 && co_px.b < 0.1)
+
+    // Centre of overlapping PiPs at (55, 20) must be green (pip-top, z_order=20).
+    let pip_px = res.frame.pixels[20 * 80 + 55]
+    assert(pip_px.g > 0.9 && pip_px.r < 0.1)
 }

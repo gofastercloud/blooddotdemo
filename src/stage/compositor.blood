@@ -206,14 +206,14 @@ priv fn transform_callout_box(
     }
 }
 
-priv fn sorted_slab_indices(slabs: Vec<StageSlab>) -> Vec<u64> {
-    let indices: Vec<u64> = Vec.with_capacity(slabs.len())
-    for i in 0..slabs.len() {
+priv fn sorted_indices_by_z(z_orders: Vec<i64>) -> Vec<u64> {
+    let indices: Vec<u64> = Vec.with_capacity(z_orders.len())
+    for i in 0..z_orders.len() {
         indices.push(i)
     }
     indices.sort_by { a, b =>
-        let za = slabs[a].z_order
-        let zb = slabs[b].z_order
+        let za = z_orders[a]
+        let zb = z_orders[b]
         if za < zb {
             .Less
         } else if za > zb {
@@ -257,16 +257,14 @@ priv fn compute_slab_bounds(style: SlabStyle) -> ElementBounds fails { StageErro
 }
 
 priv fn compute_spotlight_bounds(mask: SpotlightMask) -> ElementBounds fails { StageError } {
-    if mask.rects.is_empty() {
-        fail .Overlay(.InvalidMask)
-    }
-    let first = validate_focus_rect(mask.rects[0]) catch { e => fail .Overlay(e) }
+    let rects = validate_spotlight_mask(mask) catch { e => fail .Overlay(e) }
+    let first = rects[0]
     let min_x = first.x
     let min_y = first.y
     let max_x = first.x + first.width
     let max_y = first.y + first.height
-    for i in 1..mask.rects.len() {
-        let r = validate_focus_rect(mask.rects[i]) catch { e => fail .Overlay(e) }
+    for i in 1..rects.len() {
+        let r = rects[i]
         if r.x < min_x { min_x = r.x }
         if r.y < min_y { min_y = r.y }
         if r.x + r.width > max_x { max_x = r.x + r.width }
@@ -323,9 +321,12 @@ priv fn compute_layout_snapshot(
     let elements: Vec<LayoutElement> = []
     let peak_lum = linear_luminance(scene.background)
 
-    let slab_order = sorted_slab_indices(scene.slabs)
+    let slab_order = sorted_indices_by_z([s.z_order for s in scene.slabs])
     for idx in 0..slab_order.len() {
         let slab = scene.slabs[slab_order[idx]]
+        let _pv = validate_privacy_inputs(slab.plate, slab.privacy_rects) catch {
+            e => fail .Privacy(e)
+        }
         let st = apply_camera_to_slab_style(slab.style, cam, vw, vh)
         let bounds = compute_slab_bounds(st)?
         let plate_lum = buffer_peak_luminance(slab.plate)
@@ -345,8 +346,9 @@ priv fn compute_layout_snapshot(
         ))
     }
 
-    for i in 0..scene.spotlights.len() {
-        let sp = scene.spotlights[i]
+    let spotlight_order = sorted_indices_by_z([sp.z_order for sp in scene.spotlights])
+    for idx in 0..spotlight_order.len() {
+        let sp = scene.spotlights[spotlight_order[idx]]
         let mask = transform_spotlight_mask(sp.mask, cam, vw, vh, sp.camera_space)
         let bounds = compute_spotlight_bounds(mask)?
         elements.push(layout_element_new(
@@ -360,9 +362,11 @@ priv fn compute_layout_snapshot(
         ))
     }
 
-    for i in 0..scene.callouts.len() {
-        let co = scene.callouts[i]
+    let callout_order = sorted_indices_by_z([co.z_order for co in scene.callouts])
+    for idx in 0..callout_order.len() {
+        let co = scene.callouts[callout_order[idx]]
         let box_t = transform_callout_box(co.callout, cam, vw, vh, co.camera_space)
+        validate_callout_box(box_t) catch { e => fail .Overlay(e) }
         let bounds = element_bounds_new(box_t.x, box_t.y, box_t.x + box_t.width, box_t.y + box_t.height)
         let lum = std.f64.max(
             linear_luminance(box_t.fill_color),
@@ -382,8 +386,13 @@ priv fn compute_layout_snapshot(
         ))
     }
 
-    for i in 0..scene.pips.len() {
-        let p = scene.pips[i]
+    let pip_order = sorted_indices_by_z([p.z_order for p in scene.pips])
+    for idx in 0..pip_order.len() {
+        let p = scene.pips[pip_order[idx]]
+        let _pv = validate_privacy_inputs(p.source, p.privacy_rects) catch {
+            e => fail .Privacy(e)
+        }
+        validate_pip_overlay(p.pip, p.source) catch { e => fail .Overlay(e) }
         let bounds = element_bounds_new(p.pip.x, p.pip.y, p.pip.x + p.pip.width, p.pip.y + p.pip.height)
         let lum = std.f64.max(
             buffer_peak_luminance(p.source),
@@ -439,6 +448,9 @@ priv fn render_single_tap(
     blurred_slabs: Vec<LinearBuffer>,
     blurred_pips: Vec<LinearBuffer>,
     slab_order: Vec<u64>,
+    spotlight_order: Vec<u64>,
+    callout_order: Vec<u64>,
+    pip_order: Vec<u64>,
     tap_t_ns: i64,
 ) -> LinearBuffer fails { StageError } {
     let vw = scene.width.to_f64()
@@ -460,22 +472,23 @@ priv fn render_single_tap(
         }
     }
 
-    // Step 4: Spotlight, callout, PiP, and cursor+click overlays.
-    for i in 0..scene.spotlights.len() {
-        let sp = scene.spotlights[i]
+    // Step 4: Spotlight, callout, PiP, and cursor+click overlays (each sorted by z_order).
+    for idx in 0..spotlight_order.len() {
+        let sp = scene.spotlights[spotlight_order[idx]]
         let mask = transform_spotlight_mask(sp.mask, cam, vw, vh, sp.camera_space)
         apply_spotlight_dimming(mut fb, mask) catch { e => fail .Overlay(e) }
     }
 
-    for i in 0..scene.callouts.len() {
-        let co = scene.callouts[i]
+    for idx in 0..callout_order.len() {
+        let co = scene.callouts[callout_order[idx]]
         let box_t = transform_callout_box(co.callout, cam, vw, vh, co.camera_space)
         let _res = render_callout(mut fb, box_t) catch { e => fail .Overlay(e) }
     }
 
-    for i in 0..scene.pips.len() {
-        let p = scene.pips[i]
-        let _res = render_pip(mut fb, blurred_pips[i], p.pip) catch { e => fail .Overlay(e) }
+    for idx in 0..pip_order.len() {
+        let p_idx = pip_order[idx]
+        let p = scene.pips[p_idx]
+        let _res = render_pip(mut fb, blurred_pips[p_idx], p.pip) catch { e => fail .Overlay(e) }
     }
 
     match scene.cursor {
@@ -518,7 +531,10 @@ priv fn compose_stage_frame(
         blurred_pips.push(move blurred)
     }
 
-    let slab_order = sorted_slab_indices(scene.slabs)
+    let slab_order = sorted_indices_by_z([s.z_order for s in scene.slabs])
+    let spotlight_order = sorted_indices_by_z([sp.z_order for sp in scene.spotlights])
+    let callout_order = sorted_indices_by_z([co.z_order for co in scene.callouts])
+    let pip_order = sorted_indices_by_z([p.z_order for p in scene.pips])
     let layout = compute_layout_snapshot(scene, t_ns)?
 
     // Step 5: Velocity-matched 180-degree Hann shutter tap scheduling.
@@ -527,7 +543,20 @@ priv fn compose_stage_frame(
     let tap_count = taps.len()
 
     let frame = if tap_count <= 1 {
-        render_single_tap(scene, blurred_slabs, blurred_pips, slab_order, taps[0].t_ns)?
+        let single_t_ns = match taps.get_view(0) {
+            .Some(tap) => tap.t_ns,
+            .None => t_ns,
+        }
+        render_single_tap(
+            scene,
+            blurred_slabs,
+            blurred_pips,
+            slab_order,
+            spotlight_order,
+            callout_order,
+            pip_order,
+            single_t_ns,
+        )?
     } else {
         let tap_frames: Vec<LinearBuffer> = Vec.with_capacity(tap_count)
         for ti in 0..tap_count {
@@ -536,6 +565,9 @@ priv fn compose_stage_frame(
                 blurred_slabs,
                 blurred_pips,
                 slab_order,
+                spotlight_order,
+                callout_order,
+                pip_order,
                 taps[ti].t_ns,
             )?
             tap_frames.push(move tap_fb)

@@ -67,11 +67,22 @@ priv fn element_bounds_from_screen(b: ScreenBounds) -> ElementBounds {
     }
 }
 
-/// Returns `true` if any corner of `b` extends outside `[0, viewport_w] x [0, viewport_h]`.
+/// Returns `true` if any corner of `b` extends outside `[0, viewport_w] x [0, viewport_h]`,
+/// or if `b` has non-finite or inverted coordinates (`min > max`).
 priv fn element_bounds_is_clipped(b: ElementBounds, viewport_w: u64, viewport_h: u64) -> bool {
     let vw = viewport_w.to_f64()
     let vh = viewport_h.to_f64()
-    b.min_x < 0.0 || b.min_y < 0.0 || b.max_x > vw || b.max_y > vh
+    let valid_and_inside = std.f64.is_finite(b.min_x)
+        && std.f64.is_finite(b.min_y)
+        && std.f64.is_finite(b.max_x)
+        && std.f64.is_finite(b.max_y)
+        && b.min_x <= b.max_x
+        && b.min_y <= b.max_y
+        && b.min_x >= 0.0
+        && b.min_y >= 0.0
+        && b.max_x <= vw
+        && b.max_y <= vh
+    !valid_and_inside
 }
 
 /// Returns `true` if two `ElementBounds` have a non-empty open intersection.
