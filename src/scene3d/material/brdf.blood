@@ -246,7 +246,7 @@ priv fn eval_glass(ior: f64, roughness: f64, tint: blooddotdemo.scene3d.geom.Vec
         let wo_u = if entering { wo } else { blooddotdemo.scene3d.geom.vec3_neg(wo) }
         let wi_u = if wi.z > 0.0 { wi } else { blooddotdemo.scene3d.geom.vec3_neg(wi) }
         let (dg, wm) = eval_ggx_reflection(wo_u, wi_u, alpha, alpha)
-        let f = fresnel_dielectric(blooddotdemo.scene3d.geom.vec3_dot(wo_u, wm), 1.0, eta_t)
+        let f = fresnel_dielectric(blooddotdemo.scene3d.geom.vec3_dot(wo_u, wm), if entering { 1.0 } else { eta_t }, if entering { eta_t } else { 1.0 })
         return blooddotdemo.scene3d.geom.vec3_scale(tint_c, f * dg)
     }
     let eta = if entering { 1.0 / eta_t } else { eta_t }
@@ -268,7 +268,7 @@ priv fn pdf_glass(ior: f64, roughness: f64, wo: blooddotdemo.scene3d.geom.Vec3, 
         let wm_raw = blooddotdemo.scene3d.geom.vec3_add(wo_u, wi_u)
         if blooddotdemo.scene3d.geom.vec3_length_sq(wm_raw) <= EPS_LEN_SQ { return 0.0 }
         let wm = blooddotdemo.scene3d.geom.vec3_normalise(wm_raw)
-        let f = fresnel_dielectric(blooddotdemo.scene3d.geom.vec3_dot(wo_u, wm), 1.0, eta_t)
+        let f = fresnel_dielectric(blooddotdemo.scene3d.geom.vec3_dot(wo_u, wm), if entering { 1.0 } else { eta_t }, if entering { eta_t } else { 1.0 })
         return f * pdf_ggx_reflection(wo_u, wi_u, alpha, alpha)
     }
     let eta = if entering { 1.0 / eta_t } else { eta_t }
@@ -371,10 +371,19 @@ pub fn sample_bsdf(mat: Material, basis: blooddotdemo.scene3d.geom.OrthonormalBa
             let wm = if entering { wm_u } else { blooddotdemo.scene3d.geom.vec3_neg(wm_u) }
             let f = fresnel_dielectric(std.f64.abs(blooddotdemo.scene3d.geom.vec3_dot(wo, wm)), if entering { 1.0 } else { eta_t }, if entering { eta_t } else { 1.0 })
             let u_lobe = std.f64.fract(su1 * 17.320508075688772 + su2 * 31.622776601683793)
-            let wi_l = if u_lobe < f { reflect_local(wo, wm) } else { refract_local(wo, wm, eta) ?? reflect_local(wo, wm) }
+            let is_reflect = u_lobe < f
+            let wi_l = if is_reflect {
+                reflect_local(wo, wm)
+            } else {
+                let .Some(wt_l) = refract_local(wo, wm, eta) else { return invalid_sample() }
+                wt_l
+            }
+            if is_reflect && (wo.z * wi_l.z <= 0.0) { return invalid_sample() }
+            if !is_reflect && (wo.z * wi_l.z >= 0.0) { return invalid_sample() }
+            if std.f64.abs(wi_l.z) <= EPS_COS { return invalid_sample() }
             let pdf_val = pdf_glass(ior, r, wo, wi_l)
             if pdf_val <= EPS_DENOM { return invalid_sample() }
-            BsdfSample { wi: blooddotdemo.scene3d.geom.onb_to_world(basis, wi_l), f: eval_glass(ior, r, tint_c, wo, wi_l), pdf: pdf_val, is_delta: false, is_transmission: wo.z * wi_l.z < 0.0 }
+            BsdfSample { wi: blooddotdemo.scene3d.geom.onb_to_world(basis, wi_l), f: eval_glass(ior, r, tint_c, wo, wi_l), pdf: pdf_val, is_delta: false, is_transmission: !is_reflect }
         },
         .AnisotropicMetal { f0, edge_tint, alpha_x, alpha_y } => {
             if wo.z <= EPS_COS { return invalid_sample() }

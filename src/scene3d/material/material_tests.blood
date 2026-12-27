@@ -209,3 +209,64 @@ test "zero NaN or Inf at grazing angles, near-zero roughness, and invalid inputs
     let se = sample_bsdf(emissive, basis, wo_grazing, 0.2, 0.3)
     assert(sample_all_finite(se) && se.pdf == 0.0)
 }
+
+test "rough glass exiting TIR reflection matches unit-Fresnel GGX and preserves lobe hemisphere consistency" {
+    let basis = blooddotdemo.scene3d.geom.onb_from_normal(blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0))
+    let r = 0.25
+    let alpha = r * r
+    let rough_glass = Material.DielectricGlass {
+        ior: 1.5,
+        roughness: r,
+        tint: blooddotdemo.scene3d.geom.vec3_one(),
+        absorption: blooddotdemo.scene3d.geom.vec3_zero(),
+    }
+    let unit_metal = Material.AnisotropicMetal {
+        f0: blooddotdemo.scene3d.geom.vec3_one(),
+        edge_tint: blooddotdemo.scene3d.geom.vec3_one(),
+        alpha_x: alpha,
+        alpha_y: alpha,
+    }
+    let wo_inside_tir = blooddotdemo.scene3d.geom.vec3_normalise(blooddotdemo.scene3d.geom.vec3(0.95, -0.31, 0.0))
+    let wi_refl = blooddotdemo.scene3d.geom.vec3_normalise(blooddotdemo.scene3d.geom.vec3(-0.95, -0.31, 0.0))
+
+    let f_glass = eval_bsdf(rough_glass, basis, wo_inside_tir, wi_refl)
+    let p_glass = pdf_bsdf(rough_glass, basis, wo_inside_tir, wi_refl)
+    let f_metal = eval_bsdf(unit_metal, basis, blooddotdemo.scene3d.geom.vec3_neg(wo_inside_tir), blooddotdemo.scene3d.geom.vec3_neg(wi_refl))
+    let p_metal = pdf_bsdf(unit_metal, basis, blooddotdemo.scene3d.geom.vec3_neg(wo_inside_tir), blooddotdemo.scene3d.geom.vec3_neg(wi_refl))
+
+    assert(p_glass > 0.0)
+    assert(approx_eq(f_glass.x, f_metal.x, 1.0e-12))
+    assert(approx_eq(f_glass.y, f_metal.y, 1.0e-12))
+    assert(approx_eq(f_glass.z, f_metal.z, 1.0e-12))
+    assert(approx_eq(p_glass, p_metal, 1.0e-12))
+
+    // Sweep grazing entering and exiting directions to verify lobe hemisphere consistency.
+    let wos: Vec<blooddotdemo.scene3d.geom.Vec3> = [
+        blooddotdemo.scene3d.geom.vec3_normalise(blooddotdemo.scene3d.geom.vec3(0.995, 0.09, 0.0)),
+        blooddotdemo.scene3d.geom.vec3_normalise(blooddotdemo.scene3d.geom.vec3(0.995, -0.09, 0.0)),
+        wo_inside_tir,
+    ]
+    for wo in wos {
+        let wo_n = blooddotdemo.scene3d.geom.vec3_dot(wo, basis.normal)
+        for iy in 0..8 {
+            let u2 = (iy.to_f64() + 0.5) / 8.0
+            for ix in 0..8 {
+                let u1 = (ix.to_f64() + 0.5) / 8.0
+                let s = sample_bsdf(rough_glass, basis, wo, u1, u2)
+                assert(sample_all_finite(s))
+                if s.pdf > 0.0 {
+                    let wi_n = blooddotdemo.scene3d.geom.vec3_dot(s.wi, basis.normal)
+                    if s.is_transmission {
+                        assert(wo_n * wi_n < 0.0)
+                    } else {
+                        assert(wo_n * wi_n > 0.0)
+                    }
+                    let f_e = eval_bsdf(rough_glass, basis, wo, s.wi)
+                    let p_e = pdf_bsdf(rough_glass, basis, wo, s.wi)
+                    assert(approx_eq(f_e.x, s.f.x, 1.0e-10))
+                    assert(approx_eq(p_e, s.pdf, 1.0e-10))
+                }
+            }
+        }
+    }
+}
