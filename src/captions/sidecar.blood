@@ -1,0 +1,644 @@
+/// Deterministic WebVTT and SubRip SRT caption sidecar generator.
+///
+/// Converts a resolved `NarrationSchedule` into balanced, UTF-8 safe
+/// `CaptionCue` records and formats standards-compliant `.vtt` and `.srt`
+/// sidecars with confined, atomic, non-destructive filesystem writes.
+namespace blooddotdemo.captions
+
+/// Classification of fail-closed caption generation and sidecar write errors.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CaptionErrorKind {
+    InvalidConfig,
+    InvalidSchedule,
+    InvalidPath,
+    TraversalEscape,
+    AbsolutePathEscape,
+    SymlinkEscape,
+    AlreadyExists,
+    IoFailure,
+}
+
+/// Structured error returned by caption layout, formatting, and sidecar writes.
+@derive(Eq)
+pub struct CaptionError {
+    pub kind: CaptionErrorKind,
+    pub message: str,
+    pub detail: Option<str>,
+}
+
+/// Configuration for balanced line wrapping and sub-cue splitting.
+@derive(Copy, Eq, std.Json)
+pub struct SidecarOptions {
+    pub max_chars_per_line: u64 = 42,
+    pub max_lines_per_cue: u64 = 2,
+    pub min_subcue_duration_ns: u64 = 500_000_000,
+    pub cue_gap_ns: u64 = 0,
+}
+
+impl std.Default for SidecarOptions {
+    pub fn default() -> SidecarOptions {
+        SidecarOptions {
+            max_chars_per_line: 42,
+            max_lines_per_cue: 2,
+            min_subcue_duration_ns: 500_000_000,
+            cue_gap_ns: 0,
+        }
+    }
+}
+
+/// Options controlling confined atomic sidecar file output.
+@derive(Copy, Eq, std.Json)
+pub struct SidecarWriteOptions {
+    pub overwrite: bool = false,
+    pub write_vtt: bool = true,
+    pub write_srt: bool = true,
+}
+
+impl std.Default for SidecarWriteOptions {
+    pub fn default() -> SidecarWriteOptions {
+        SidecarWriteOptions { overwrite: false, write_vtt: true, write_srt: true }
+    }
+}
+
+/// Single wrapped caption line with character-count and UTF-8 byte-length metadata.
+@derive(Eq, std.Json)
+pub struct WrappedLine {
+    pub text: str,
+    pub char_count: u64,
+    pub byte_len: u64,
+}
+
+/// Balanced wrapped-line geometry shared between sidecar writers and burned-in captions.
+@derive(Eq, std.Json)
+pub struct CaptionLineLayout {
+    pub lines: Vec<WrappedLine>,
+    pub max_line_chars: u64,
+    pub line_count: u64,
+}
+
+/// Frame- and nanosecond-accurate caption cue with deterministic line breaks.
+@derive(Eq, std.Json)
+pub struct CaptionCue {
+    pub index: u64,
+    pub cue_id: str,
+    pub step_id: str,
+    pub subcue_index: u64,
+    pub subcue_count: u64,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub layout: CaptionLineLayout,
+}
+
+/// Result of writing confined `.vtt` and `.srt` sidecar files.
+@derive(Eq, std.Json)
+pub struct SidecarWriteResult {
+    pub vtt_path: Option<str>,
+    pub srt_path: Option<str>,
+    pub cue_count: u64,
+}
+
+priv fn new_error(kind: CaptionErrorKind, message: str, detail: Option<str>) -> CaptionError {
+    CaptionError { kind: kind, message: message.clone(), detail: detail.clone() }
+}
+
+priv fn validate_options(options: SidecarOptions) fails { CaptionError } {
+    if options.max_chars_per_line == 0 {
+        fail new_error(.InvalidConfig, "max_chars_per_line must be greater than zero", .None)
+    }
+    if options.max_lines_per_cue == 0 {
+        fail new_error(.InvalidConfig, "max_lines_per_cue must be greater than zero", .None)
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Advances from `start_byte` (a UTF-8 char boundary) by at most `max_chars`
+/// Unicode scalar values, returning an exact UTF-8 char boundary.
+priv fn advance_chars_boundary(s: str, start_byte: u64, max_chars: u64) -> u64 {
+    let len = s.len()
+    let pos = start_byte
+    let chars: u64 = 0
+    while pos < len && chars < max_chars {
+        pos += 1
+        while pos < len && !s.is_char_boundary(pos) { pos += 1 }
+        chars += 1
+    }
+    pos
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Extracts whitespace-delimited words, splitting any overlong word at
+/// `max_chars_per_line` scalar boundaries without trapping on multi-byte UTF-8.
+priv fn tokenise_words(text: str, max_chars_per_line: u64) -> Vec<str> {
+    let words: Vec<str> = []
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && is_ascii_ws(text.byte(i)) { i += 1 }
+        if i >= len { break }
+        let start = i
+        while i < len && !is_ascii_ws(text.byte(i)) { i += 1 }
+        let pos = start
+        while pos < i {
+            let next = advance_chars_boundary(text[0..i], pos, max_chars_per_line)
+            if next <= pos { break }
+            words.push(text[pos..next].clone())
+            pos = next
+        }
+    }
+    words
+}
+
+priv fn join_word_range(words: [str], start: u64, end: u64) -> WrappedLine {
+    let text = ""
+    for i in start..end {
+        if i > start { text.push(" ") }
+        text.push(words[i])
+    }
+    WrappedLine { char_count: count_chars(text), byte_len: text.len(), text: text }
+}
+
+priv fn greedy_line_count(words: [str], start: u64, end: u64, max_chars: u64) -> u64 {
+    if start >= end { return 0 }
+    let lines: u64 = 1
+    let cur_len = count_chars(words[start])
+    for i in (start + 1)..end {
+        let wlen = count_chars(words[i])
+        if cur_len + 1 + wlen <= max_chars {
+            cur_len += 1 + wlen
+        } else {
+            lines += 1
+            cur_len = wlen
+        }
+    }
+    lines
+}
+
+priv fn max_fit_end(words: [str], start: u64, total: u64, max_chars: u64, max_lines: u64) -> u64 {
+    let lines: u64 = 1
+    let cur_len = count_chars(words[start])
+    let i = start + 1
+    while i < total {
+        let wlen = count_chars(words[i])
+        if cur_len + 1 + wlen <= max_chars {
+            cur_len += 1 + wlen
+        } else {
+            if lines >= max_lines { break }
+            lines += 1
+            cur_len = wlen
+        }
+        i += 1
+    }
+    i
+}
+
+/// Balances `words[start..end]` across its minimum line count, minimising
+/// squared slack across lines while preserving deterministic word order.
+priv fn balance_word_range(words: [str], start: u64, end: u64, max_chars: u64) -> CaptionLineLayout {
+    let n = end - start
+    if n == 0 {
+        return CaptionLineLayout { lines: [], max_line_chars: 0, line_count: 0 }
+    }
+    let target_lines = greedy_line_count(words, start, end, max_chars)
+    if target_lines <= 1 {
+        let line = join_word_range(words, start, end)
+        let max_c = line.char_count
+        return CaptionLineLayout { lines: [line], max_line_chars: max_c, line_count: 1 }
+    }
+
+    let word_lens: Vec<u64> = Vec.with_capacity(n)
+    for i in start..end { word_lens.push(count_chars(words[i])) }
+
+    let inf: u64 = 1_000_000_000_000
+    let stride = n + 1
+    let dp: Vec<u64> = Vec.filled((target_lines + 1) * stride, inf)
+    let next_split: Vec<u64> = Vec.filled((target_lines + 1) * stride, n)
+    dp[target_lines * stride + n] = 0
+
+    let line_idx = target_lines
+    while line_idx > 0 {
+        line_idx -= 1
+        let i = n
+        while i > 0 {
+            i -= 1
+            let len: u64 = 0
+            let j = i
+            while j < n {
+                len = if j == i { word_lens[j] } else { len + 1 + word_lens[j] }
+                if len > max_chars { break }
+                let tail_cost = dp[(line_idx + 1) * stride + (j + 1)]
+                if tail_cost < inf {
+                    let slack = max_chars - len
+                    let cost = slack * slack + tail_cost
+                    let slot = line_idx * stride + i
+                    if cost < dp[slot] {
+                        dp[slot] = cost
+                        next_split[slot] = j + 1
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+
+    let lines: Vec<WrappedLine> = []
+    let max_c: u64 = 0
+    let cur: u64 = 0
+    let l: u64 = 0
+    while cur < n && l < target_lines {
+        let split = next_split[l * stride + cur]
+        if split <= cur || split > n { break }
+        let line = join_word_range(words, start + cur, start + split)
+        if line.char_count > max_c { max_c = line.char_count }
+        lines.push(line)
+        cur = split
+        l += 1
+    }
+
+    let count = lines.len()
+    CaptionLineLayout { lines: lines, max_line_chars: max_c, line_count: count }
+}
+
+/// Splits `words` into balanced sub-cue layouts, each respecting `max_chars`
+/// and `max_lines` without dropping or reordering any word.
+priv fn layout_subcues(words: [str], max_chars: u64, max_lines: u64) -> Vec<CaptionLineLayout> {
+    let total = words.len()
+    if total == 0 { return [] }
+    let total_lines = greedy_line_count(words, 0, total, max_chars)
+    if total_lines <= max_lines {
+        return [balance_word_range(words, 0, total, max_chars)]
+    }
+
+    let num_subcues = (total_lines + max_lines - 1) / max_lines
+    let layouts: Vec<CaptionLineLayout> = []
+    let cursor: u64 = 0
+    let remaining_subcues = num_subcues
+    while cursor < total {
+        let fit_end = max_fit_end(words, cursor, total, max_chars, max_lines)
+        if remaining_subcues <= 1 || fit_end == total {
+            layouts.push(balance_word_range(words, cursor, fit_end, max_chars))
+            cursor = fit_end
+            remaining_subcues = if remaining_subcues > 0 { remaining_subcues - 1 } else { 0 }
+            continue
+        }
+        let rem_chars: u64 = 0
+        for k in cursor..total { rem_chars += count_chars(words[k]) + 1 }
+        let target_chars = rem_chars / remaining_subcues
+        let chosen_end = cursor + 1
+        let acc_chars = count_chars(words[cursor]) + 1
+        while chosen_end < fit_end && acc_chars < target_chars {
+            acc_chars += count_chars(words[chosen_end]) + 1
+            chosen_end += 1
+        }
+        if total - chosen_end == 1 && fit_end == total { chosen_end = total }
+        layouts.push(balance_word_range(words, cursor, chosen_end, max_chars))
+        cursor = chosen_end
+        remaining_subcues -= 1
+    }
+    layouts
+}
+
+/// Allocates non-overlapping `[start_ns, end_ns]` intervals for each sub-cue
+/// proportionally to its character weight using widening 128-bit arithmetic.
+priv fn allocate_subcue_timings(
+    start_ns: u64,
+    end_ns: u64,
+    layouts: [CaptionLineLayout],
+    options: SidecarOptions,
+) -> Vec<(u64, u64)> {
+    let k = layouts.len()
+    if k == 0 { return [] }
+    let duration_ns = end_ns - start_ns
+    if k == 1 || duration_ns == 0 { return [(start_ns, end_ns)] }
+
+    let gap_total = std.u64.saturating_mul(options.cue_gap_ns, k - 1)
+    let eff_gap = if gap_total + k <= duration_ns { options.cue_gap_ns } else { 0 }
+    let avail_ns = duration_ns - eff_gap * (k - 1)
+
+    let weights: Vec<u64> = Vec.with_capacity(k)
+    let total_weight: u64 = 0
+    for i in 0..k {
+        let w: u64 = 0
+        for l in 0..layouts[i].lines.len() { w += layouts[i].lines[l].char_count }
+        let clamped = if w == 0 { 1 } else { w }
+        weights.push(clamped)
+        total_weight += clamped
+    }
+
+    let use_floor = std.u64.saturating_mul(options.min_subcue_duration_ns, k) <= avail_ns
+    let floor_ns = if use_floor { options.min_subcue_duration_ns } else { if avail_ns >= k { 1 } else { 0 } }
+    let flex_ns = avail_ns - floor_ns * k
+
+    let timings: Vec<(u64, u64)> = Vec.with_capacity(k)
+    let cursor = start_ns
+    for i in 0..k {
+        let sub_end = if i + 1 == k {
+            end_ns
+        } else {
+            let prod = std.u64.mul_wide(flex_ns, weights[i])
+            let (share, _rem): (u64, u64) = std.u64.div_rem_wide(prod, total_weight) catch {
+                std.DivByZero => (0, 0),
+                std.Overflow => (flex_ns, 0),
+            }
+            let candidate = cursor + floor_ns + share
+            if candidate > end_ns { end_ns } else { candidate }
+        }
+        timings.push((cursor, sub_end))
+        cursor = if sub_end + eff_gap <= end_ns { sub_end + eff_gap } else { end_ns }
+    }
+    timings
+}
+
+/// Converts a resolved `NarrationSchedule` into deterministic, balanced,
+/// non-overlapping `CaptionCue` records.
+pub fn build_caption_cues(
+    schedule: blooddotdemo.media.NarrationSchedule,
+    options: SidecarOptions,
+) -> Vec<CaptionCue> fails { CaptionError } {
+    validate_options(options)?
+    let out: Vec<CaptionCue> = []
+    let prev_end_ns: u64 = 0
+    let cue_num: u64 = 1
+
+    for i in 0..schedule.cues.len() {
+        let nc = schedule.cues[i]
+        if nc.end_ns < nc.start_ns {
+            fail new_error(.InvalidSchedule, "narration cue end_ns precedes start_ns", .Some(nc.cue_id.clone()))
+        }
+        if nc.start_ns < prev_end_ns {
+            fail new_error(.InvalidSchedule, "narration cues overlap in schedule", .Some(nc.cue_id.clone()))
+        }
+        prev_end_ns = nc.end_ns
+
+        let .Some(raw_text) = nc.text else { continue }
+        let words = tokenise_words(raw_text, options.max_chars_per_line)
+        if words.is_empty() { continue }
+
+        let layouts = layout_subcues(words.view_of(), options.max_chars_per_line, options.max_lines_per_cue)
+        let timings = allocate_subcue_timings(nc.start_ns, nc.end_ns, layouts.view_of(), options)
+        let sub_count = layouts.len()
+
+        for j in 0..sub_count {
+            let (s_ns, e_ns) = timings[j]
+            out.push(CaptionCue {
+                index: cue_num,
+                cue_id: nc.cue_id.clone(),
+                step_id: nc.step_id.clone(),
+                subcue_index: j,
+                subcue_count: sub_count,
+                start_ns: s_ns,
+                end_ns: e_ns,
+                layout: CaptionLineLayout {
+                    lines: layouts[j].lines.clone(),
+                    max_line_chars: layouts[j].max_line_chars,
+                    line_count: layouts[j].line_count,
+                },
+            })
+            cue_num += 1
+        }
+    }
+    out
+}
+
+/// Joins a `CaptionCue`'s wrapped lines with `\n` for burned-in or plain display.
+pub fn format_cue_text(cue: CaptionCue) -> str {
+    let out = ""
+    for i in 0..cue.layout.lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(cue.layout.lines[i].text)
+    }
+    out
+}
+
+priv fn push_padded_2(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+priv fn push_padded_3(mut out: str, v: u64) {
+    if v < 100 { out.push("0") }
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+/// Formats nanosecond timestamp as `HH:MM:SS.mmm` (WebVTT) or `HH:MM:SS,mmm` (SRT).
+pub fn format_timestamp(t_ns: u64, decimal_sep: u8) -> str {
+    let total_ms = t_ns / 1_000_000
+    let ms = total_ms % 1000
+    let total_sec = total_ms / 1000
+    let sec = total_sec % 60
+    let total_min = total_sec / 60
+    let min = total_min % 60
+    let hours = total_min / 60
+
+    let out = ""
+    if hours >= 100 { std.text.push_u64(mut out, hours) } else { push_padded_2(mut out, hours) }
+    out.push(":")
+    push_padded_2(mut out, min)
+    out.push(":")
+    push_padded_2(mut out, sec)
+    out.push(if decimal_sep == 46u8 { "." } else { "," })
+    push_padded_3(mut out, ms)
+    out
+}
+
+priv fn sanitise_line(line: str, is_vtt: bool) -> str {
+    let cleaned = line.replace("\r", " ").replace("\n", " ")
+    if is_vtt {
+        cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    } else {
+        cleaned.replace("-->", "-- >")
+    }
+}
+
+priv fn format_cues_with(cues: [CaptionCue], header: str, decimal_sep: u8, include_index: bool, is_vtt: bool) -> str {
+    let out = header.clone()
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        if include_index {
+            std.text.push_u64(mut out, i + 1)
+            out.push("\n")
+        }
+        out.push(format_timestamp(cue.start_ns, decimal_sep))
+        out.push(" --> ")
+        out.push(format_timestamp(cue.end_ns, decimal_sep))
+        out.push("\n")
+        for l in 0..cue.layout.lines.len() {
+            let safe = sanitise_line(cue.layout.lines[l].text, is_vtt)
+            if !safe.is_empty() {
+                out.push(safe)
+                out.push("\n")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats `cues` as a standards-compliant WebVTT (`WEBVTT`) sidecar document.
+pub fn format_vtt(cues: [CaptionCue]) -> str {
+    format_cues_with(cues, "WEBVTT\n\n", 46u8, false, true)
+}
+
+/// Formats `cues` as a standards-compliant SubRip (`1..N`) SRT sidecar document.
+pub fn format_srt(cues: [CaptionCue]) -> str {
+    format_cues_with(cues, "", 44u8, true, false)
+}
+
+priv fn validate_no_null_or_empty(s: str, label: str) fails { CaptionError } {
+    if s.contains("\0") { fail new_error(.InvalidPath, "${label} contains null byte", .None) }
+    if s.trim().is_empty() { fail new_error(.InvalidPath, "${label} must not be empty", .None) }
+}
+
+priv fn split_confined_segments(rel: str) -> Vec<str> fails { CaptionError } {
+    if rel.starts_with("/") || rel.starts_with("\\") {
+        fail new_error(.AbsolutePathEscape, "relative sidecar name must not be absolute", .Some(rel.clone()))
+    }
+    let parts = rel.replace("\\", "/").split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { fail new_error(.TraversalEscape, "path traversal (..) is forbidden", .Some(rel.clone())) }
+        clean.push(seg)
+    }
+    if clean.is_empty() { fail new_error(.InvalidPath, "sidecar name resolves to empty", .Some(rel.clone())) }
+    clean
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") { return p[0..(p.len() - 1)].clone() }
+    p.clone()
+}
+
+priv fn is_strictly_under_root(candidate: str, canon_root: str) -> bool {
+    let clean_cand = trim_trailing_slash(candidate)
+    let clean_root = trim_trailing_slash(canon_root)
+    if clean_root == "/" { return clean_cand.starts_with("/") && clean_cand.len() > 1 }
+    clean_cand.starts_with("${clean_root}/")
+}
+
+priv fn path_exists_or_symlink(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(p) { .Ok(true) => return true, _ => () }
+    match try std.sys.Fs.lstat(p) { .Ok(_) => true, .Err(_) => false }
+}
+
+priv fn canonicalise_output_dir(root: str) -> str needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(root, "output_dir")?
+    let flavour = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavour, root)
+    if path_exists_or_symlink(norm) {
+        let resolved = std.sys.Fs.resolve(norm) catch {
+            e => fail new_error(.IoFailure, "failed to resolve output_dir: ${e}", .Some(root.clone())),
+        }
+        return trim_trailing_slash(resolved)
+    }
+    let tail: Vec<str> = []
+    let cursor = norm.clone()
+    loop {
+        if path_exists_or_symlink(cursor) {
+            let base = std.sys.Fs.resolve(cursor) catch {
+                e => fail new_error(.IoFailure, "failed to resolve output_dir ancestor: ${e}", .Some(root.clone())),
+            }
+            let out = trim_trailing_slash(base)
+            let idx = tail.len()
+            while idx > 0 {
+                idx -= 1
+                out = std.path.join_in(flavour, out, tail[idx])
+            }
+            return trim_trailing_slash(out)
+        }
+        let name = std.path.file_name_in(flavour, cursor) catch { std.NotFound => break }
+        let parent = std.path.parent_in(flavour, cursor) catch { std.NotFound => break }
+        if parent == cursor { break }
+        tail.push(name)
+        cursor = parent
+    }
+    trim_trailing_slash(norm)
+}
+
+priv fn resolve_confined_sidecar_path(output_dir: str, rel_file: str) -> str needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(output_dir, "output_dir")?
+    validate_no_null_or_empty(rel_file, "sidecar_name")?
+    let segments = split_confined_segments(rel_file)?
+    let canon_root = canonicalise_output_dir(output_dir)?
+    let flavour = std.path.host_flavor()
+
+    let cur = canon_root.clone()
+    for i in 0..segments.len() {
+        let next = std.path.join_in(flavour, cur, segments[i])
+        if path_exists_or_symlink(next) {
+            let resolved = std.sys.Fs.resolve(next) catch {
+                _ => fail new_error(.SymlinkEscape, "unresolvable symlink or path inside output_dir", .Some(rel_file.clone())),
+            }
+            if !is_strictly_under_root(resolved, canon_root) {
+                fail new_error(.SymlinkEscape, "resolved sidecar path escapes output_dir", .Some(rel_file.clone()))
+            }
+            cur = trim_trailing_slash(resolved)
+        } else {
+            cur = next
+        }
+    }
+    if !is_strictly_under_root(cur, canon_root) {
+        fail new_error(.SymlinkEscape, "confined sidecar path escaped output_dir", .Some(rel_file.clone()))
+    }
+    cur
+}
+
+priv fn write_resolved_sidecar(target: str, content: str) needs { std.sys.Fs } fails { CaptionError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), target) catch {
+        std.NotFound => fail new_error(.InvalidPath, "sidecar target has no parent directory", .Some(target.clone())),
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail new_error(.IoFailure, "failed to create sidecar parent directory: ${e}", .Some(parent.clone())),
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(target, bytes.view_of()) catch {
+        e => fail new_error(.IoFailure, "failed to atomically write sidecar: ${e}", .Some(target.clone())),
+    }
+}
+
+priv fn preflight_sidecar_target(
+    output_dir: str,
+    rel_file: str,
+    overwrite: bool,
+) -> str needs { std.sys.Fs } fails { CaptionError } {
+    let target = resolve_confined_sidecar_path(output_dir, rel_file)?
+    if !overwrite && path_exists_or_symlink(target) {
+        fail new_error(.AlreadyExists, "sidecar file already exists (overwrite=false)", .Some(target.clone()))
+    }
+    target
+}
+
+/// Writes confined, atomic, non-destructive `<base_name>.vtt` and `<base_name>.srt`
+/// sidecar files inside `output_dir`.
+pub fn write_sidecars(
+    output_dir: str,
+    base_name: str,
+    cues: [CaptionCue],
+    options: SidecarWriteOptions,
+) -> SidecarWriteResult needs { std.sys.Fs } fails { CaptionError } {
+    validate_no_null_or_empty(base_name, "base_name")?
+    if !options.write_vtt && !options.write_srt {
+        fail new_error(.InvalidConfig, "at least one of write_vtt or write_srt must be true", .None)
+    }
+    let vtt_target: Option<str> = if options.write_vtt {
+        .Some(preflight_sidecar_target(output_dir, "${base_name}.vtt", options.overwrite)?)
+    } else { .None }
+    let srt_target: Option<str> = if options.write_srt {
+        .Some(preflight_sidecar_target(output_dir, "${base_name}.srt", options.overwrite)?)
+    } else { .None }
+
+    if vtt_target is .Some(p) { write_resolved_sidecar(p, format_vtt(cues))? }
+    if srt_target is .Some(p) { write_resolved_sidecar(p, format_srt(cues))? }
+
+    SidecarWriteResult { vtt_path: vtt_target, srt_path: srt_target, cue_count: cues.len() }
+}

@@ -1,0 +1,255 @@
+/// Unit tests for synced line-wrapped WebVTT and SRT sidecar generation.
+namespace blooddotdemo.captions
+
+fn expect_caption_err<T>(res: Result<T, CaptionError>, expected: CaptionErrorKind) {
+    match res {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.kind == expected),
+    }
+}
+
+fn new_cue(
+    cue_id: str,
+    step_id: str,
+    start_ns: u64,
+    end_ns: u64,
+    text: Option<str>,
+) -> blooddotdemo.media.ScheduledNarrationCue {
+    blooddotdemo.media.ScheduledNarrationCue {
+        cue_id: cue_id.clone(),
+        step_id: step_id.clone(),
+        clip_path: "/cache/${cue_id}.wav",
+        start_ns: start_ns,
+        end_ns: end_ns,
+        duration_ns: end_ns - start_ns,
+        text: text.clone(),
+    }
+}
+
+fn new_schedule(cues: Vec<blooddotdemo.media.ScheduledNarrationCue>, total_ns: u64) -> blooddotdemo.media.NarrationSchedule {
+    blooddotdemo.media.NarrationSchedule {
+        bpm: 120,
+        beat_subdivision: 1,
+        total_duration_ns: total_ns,
+        steps: [],
+        cues: cues.clone(),
+        ducking_windows: [],
+    }
+}
+
+test "balanced line wrapping and structured geometry metadata" {
+    let sched = new_schedule([
+        new_cue("c1", "intro", 0, 3_000_000_000, .Some("Build deterministic product demos in native Blood")),
+    ], 3_000_000_000)
+
+    let opts = SidecarOptions {
+        max_chars_per_line: 30,
+        max_lines_per_cue: 2,
+        min_subcue_duration_ns: 500_000_000,
+        cue_gap_ns: 0,
+    }
+    let cues = build_caption_cues(sched, opts)?
+    assert(cues.len() == 1)
+    let cue = cues[0]
+    assert(cue.index == 1)
+    assert(cue.subcue_index == 0)
+    assert(cue.subcue_count == 1)
+    assert(cue.layout.line_count == 2)
+    assert(cue.layout.lines[0].char_count <= 30)
+    assert(cue.layout.lines[1].char_count <= 30)
+    assert(cue.layout.max_line_chars <= 30)
+
+    // Balanced split avoids a tiny widow word on line 2.
+    assert(cue.layout.lines[0].text == "Build deterministic product")
+    assert(cue.layout.lines[1].text == "demos in native Blood")
+    assert(format_cue_text(cue) == "Build deterministic product\ndemos in native Blood")
+}
+
+test "UTF-8 safe wrapping splits multi-byte words without trapping" {
+    // 2-byte (é), 3-byte (—), 4-byte (🚀), and unspaced CJK text.
+    let sched = new_schedule([
+        new_cue("u1", "s1", 0, 2_000_000_000, .Some("café—naïve🚀")),
+        new_cue("u2", "s2", 2_000_000_000, 5_000_000_000, .Some("日本語テスト文字列分割")),
+    ], 5_000_000_000)
+
+    let opts = SidecarOptions {
+        max_chars_per_line: 5,
+        max_lines_per_cue: 2,
+        min_subcue_duration_ns: 200_000_000,
+        cue_gap_ns: 0,
+    }
+    let cues = build_caption_cues(sched, opts)?
+    assert(cues.len() >= 3)
+
+    for i in 0..cues.len() {
+        let c = cues[i]
+        assert(c.layout.line_count >= 1)
+        assert(c.layout.line_count <= 2)
+        for l in 0..c.layout.lines.len() {
+            let line = c.layout.lines[l]
+            assert(line.char_count <= 5)
+            assert(line.byte_len == line.text.len())
+            // Verify valid UTF-8 roundtrip.
+            let _ = std.bytes.of_str(line.text)
+        }
+    }
+}
+
+test "long narration cue splits into sequential non-overlapping sub-cues" {
+    let long_text = "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+    let sched = new_schedule([
+        new_cue("long", "walkthrough", 1_000_000_000, 7_000_000_000, .Some(long_text)),
+    ], 7_000_000_000)
+
+    let opts = SidecarOptions {
+        max_chars_per_line: 20,
+        max_lines_per_cue: 2,
+        min_subcue_duration_ns: 500_000_000,
+        cue_gap_ns: 10_000_000,
+    }
+    let cues = build_caption_cues(sched, opts)?
+    assert(cues.len() >= 2)
+    assert(cues[0].start_ns == 1_000_000_000)
+    assert(cues[cues.len() - 1].end_ns == 7_000_000_000)
+
+    for i in 0..cues.len() {
+        assert(cues[i].index == i + 1)
+        assert(cues[i].subcue_index == i)
+        assert(cues[i].subcue_count == cues.len())
+        assert(cues[i].start_ns < cues[i].end_ns)
+        assert(cues[i].layout.line_count <= 2)
+        if i + 1 < cues.len() {
+            assert(cues[i].end_ns + 10_000_000 <= cues[i + 1].start_ns)
+        }
+    }
+}
+
+test "VTT and SRT timestamp formatting across hour boundaries and escaping" {
+    let hour_plus = 3_661_005_000_000 // 01:01:01.005
+    let hundred_hours = 360_000_000_000_000 // 100:00:00.000
+    assert(format_timestamp(0, 46u8) == "00:00:00.000")
+    assert(format_timestamp(hour_plus, 46u8) == "01:01:01.005")
+    assert(format_timestamp(hour_plus, 44u8) == "01:01:01,005")
+    assert(format_timestamp(hundred_hours, 46u8) == "100:00:00.000")
+
+    let sched = new_schedule([
+        new_cue("c1", "s1", 500_000_000, hour_plus, .Some("Fast --> clean & <safe>\r\n\r\ndemos")),
+        new_cue("c2", "s2", hour_plus, hundred_hours, .None),
+    ], hundred_hours)
+
+    let cues = build_caption_cues(sched, SidecarOptions.default())?
+    assert(cues.len() == 1)
+
+    let vtt = format_vtt(cues.view_of())
+    assert(vtt.starts_with("WEBVTT\n\n"))
+    assert(vtt.contains("00:00:00.500 --> 01:01:01.005\n"))
+    assert(vtt.contains("Fast --&gt; clean &amp; &lt;safe&gt; demos"))
+    // Reserved cue-timing token must not appear in cue payload lines.
+    assert(!vtt.contains("Fast -->"))
+
+    let srt = format_srt(cues.view_of())
+    assert(srt.starts_with("1\n00:00:00,500 --> 01:01:01,005\n"))
+    assert(srt.contains("Fast -- > clean & <safe> demos"))
+    assert(!srt.contains("Fast -->"))
+
+    // Byte-identical determinism on repeated calls.
+    assert(vtt == format_vtt(cues.view_of()))
+    assert(srt == format_srt(cues.view_of()))
+}
+
+test "build_caption_cues fails closed on invalid config and overlapping schedule" {
+    let empty_sched = new_schedule([], 0)
+    expect_caption_err(
+        try build_caption_cues(empty_sched, SidecarOptions {
+            max_chars_per_line: 0,
+            max_lines_per_cue: 2,
+            min_subcue_duration_ns: 0,
+            cue_gap_ns: 0,
+        }),
+        .InvalidConfig,
+    )
+    expect_caption_err(
+        try build_caption_cues(empty_sched, SidecarOptions {
+            max_chars_per_line: 42,
+            max_lines_per_cue: 0,
+            min_subcue_duration_ns: 0,
+            cue_gap_ns: 0,
+        }),
+        .InvalidConfig,
+    )
+
+    let overlapping = new_schedule([
+        new_cue("c1", "s1", 1_000_000_000, 3_000_000_000, .Some("first")),
+        new_cue("c2", "s2", 2_500_000_000, 4_000_000_000, .Some("second")),
+    ], 4_000_000_000)
+    expect_caption_err(try build_caption_cues(overlapping, SidecarOptions.default()), .InvalidSchedule)
+}
+
+test "write_sidecars enforces confinement, non-destructive writes, and MemFs symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/sub")?
+        std.sys.Fs.make_dir_all("/out2")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.vtt", [65u8])?
+        std.sys.Fs.write("/out2/sib.srt", [66u8])?
+
+        let sched = new_schedule([
+            new_cue("c1", "s1", 0, 1_500_000_000, .Some("Hello native Blood")),
+        ], 1_500_000_000)
+        let cues = build_caption_cues(sched, SidecarOptions.default())?
+
+        // Initial non-destructive write succeeds.
+        let res = write_sidecars("/out", "demo", cues.view_of(), SidecarWriteOptions.default())?
+        assert(res.vtt_path == .Some("/out/demo.vtt"))
+        assert(res.srt_path == .Some("/out/demo.srt"))
+        assert(res.cue_count == 1)
+
+        let vtt_disk = std.sys.Fs.read_text("/out/demo.vtt")?
+        let srt_disk = std.sys.Fs.read_text("/out/demo.srt")?
+        assert(vtt_disk == format_vtt(cues.view_of()))
+        assert(srt_disk == format_srt(cues.view_of()))
+
+        // Silent overwrite refused by default.
+        expect_caption_err(
+            try write_sidecars("/out", "demo", cues.view_of(), SidecarWriteOptions.default()),
+            .AlreadyExists,
+        )
+
+        // Pre-flight check prevents partial VTT write when only SRT already exists.
+        std.sys.Fs.write("/out/partial.srt", [88u8])?
+        expect_caption_err(
+            try write_sidecars("/out", "partial", cues.view_of(), SidecarWriteOptions.default()),
+            .AlreadyExists,
+        )
+        assert(!(std.sys.Fs.exists("/out/partial.vtt")?))
+
+        // Explicit overwrite succeeds.
+        let ow = SidecarWriteOptions { overwrite: true, write_vtt: true, write_srt: true }
+        let res_ow = write_sidecars("/out", "demo", cues.view_of(), ow)?
+        assert(res_ow.vtt_path == .Some("/out/demo.vtt"))
+
+        // Traversal, absolute, null byte, and empty paths fail closed.
+        expect_caption_err(try write_sidecars("/out", "../outside/evil", cues.view_of(), ow), .TraversalEscape)
+        expect_caption_err(try write_sidecars("/out", "sub\\..\\..\\evil", cues.view_of(), ow), .TraversalEscape)
+        expect_caption_err(try write_sidecars("/out", "/outside/evil", cues.view_of(), ow), .AbsolutePathEscape)
+        expect_caption_err(try write_sidecars("/out", "bad\0name", cues.view_of(), ow), .InvalidPath)
+        expect_caption_err(try write_sidecars("/out", "   ", cues.view_of(), ow), .InvalidPath)
+
+        // Symlink escapes (dir symlink, leaf symlink, sibling prefix /out2) fail closed.
+        std.sys.Fs.symlink("/outside", "/out/esc_dir")?
+        expect_caption_err(try write_sidecars("/out", "esc_dir/cap", cues.view_of(), ow), .SymlinkEscape)
+
+        std.sys.Fs.symlink("/outside/secret.vtt", "/out/esc_leaf.vtt")?
+        expect_caption_err(try write_sidecars("/out", "esc_leaf", cues.view_of(), ow), .SymlinkEscape)
+
+        std.sys.Fs.symlink("/out2", "/out/sib")?
+        expect_caption_err(try write_sidecars("/out", "sib/cap", cues.view_of(), ow), .SymlinkEscape)
+
+        // Internal symlink strictly inside /out is permitted and canonicalised.
+        std.sys.Fs.make_dir_all("/out/real")?
+        std.sys.Fs.symlink("/out/real", "/out/alias")?
+        let res_alias = write_sidecars("/out", "alias/nested", cues.view_of(), SidecarWriteOptions.default())?
+        assert(res_alias.vtt_path == .Some("/out/real/nested.vtt"))
+        assert(res_alias.srt_path == .Some("/out/real/nested.srt"))
+    }
+}
