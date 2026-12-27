@@ -43,6 +43,43 @@ priv layer PureRegistryDispatch(
     }
 }
 
+priv layer HostRegistryDispatch(
+    tools: Vec<RegisteredTool>,
+    resources: Vec<RegisteredResource>,
+    prompts: Vec<RegisteredPrompt>,
+): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+    fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
+        if ctx.name == "check_environment" {
+            return match handle_check_environment(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        for i in 0..tools.len() {
+            if tools[i].spec.name == ctx.name {
+                let h = tools[i].handler
+                return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+    }
+    fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
+        for i in 0..resources.len() {
+            if resources[i].spec.uri == uri {
+                let h = resources[i].handler
+                return match h(uri) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown resource: ${uri}" }
+    }
+    fn get_prompt(name: str, arguments_json: str) -> PromptResult fails { RpcError } {
+        for i in 0..prompts.len() {
+            if prompts[i].spec.name == name {
+                let h = prompts[i].handler
+                return match h(arguments_json) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown prompt: ${name}" }
+    }
+}
+
 /// Native Blood MCP JSON-RPC 2.0 stdio server.
 pub struct McpServer {
     pub info: ServerInfo,
@@ -62,10 +99,11 @@ priv fn append_bounded<T>(mut items: Vec<T>, move item: T) {
     items.push(move item)
 }
 
-/// Creates a new `McpServer` with optional `--output-dir` confinement.
+/// Creates a new `McpServer` with optional `--output-dir` confinement and
+/// registers the built-in environment and preset discovery tools.
 //bsq:future-use gofastercloud/blooddotdemo#5
 pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpServer {
-    McpServer {
+    let srv = McpServer {
         info: info.clone(),
         output_root: output_root.clone(),
         negotiated_era: .Unnegotiated,
@@ -77,6 +115,8 @@ pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpSe
         progress_log: [],
         cancelled_requests: [],
     }
+    register_env_tools(mut srv)
+    srv
 }
 
 /// Registers a tool specification and handler on `srv`.
@@ -345,6 +385,21 @@ pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Std
     }
 }
 
+/// Processes a single line-delimited JSON-RPC 2.0 message using the registered
+/// handlers on `srv` with live host capability dispatch.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn McpServer.handle_line_host(
+    mut srv: McpServer,
+    line: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+    let tools_copy = srv.tools.clone()
+    let res_copy = srv.resources.clone()
+    let prompts_copy = srv.prompts.clone()
+    provide { HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
+        srv.handle_line_with_dispatch(line)
+    }
+}
+
 /// Runs the line-delimited JSON-RPC 2.0 stdio server loop until stdin EOF
 /// using the registered pure handlers on `srv`.
 //bsq:future-use gofastercloud/blooddotdemo#5
@@ -353,6 +408,20 @@ pub fn McpServer.run_stdio(mut srv: McpServer) needs { std.sys.Stdio } fails { s
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
     provide { PureRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
+        srv.run_stdio_with_dispatch()?
+    }
+}
+
+/// Runs the line-delimited JSON-RPC 2.0 stdio server loop until stdin EOF
+/// with live host capability dispatch.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn McpServer.run_stdio_host(
+    mut srv: McpServer,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
+    let tools_copy = srv.tools.clone()
+    let res_copy = srv.resources.clone()
+    let prompts_copy = srv.prompts.clone()
+    provide { HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
         srv.run_stdio_with_dispatch()?
     }
 }
