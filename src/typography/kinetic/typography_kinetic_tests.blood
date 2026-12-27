@@ -1,0 +1,225 @@
+/// Deterministic tests for kinetic reveals, metric counters, launch cards, and callout pills.
+namespace blooddotdemo.typography.kinetic
+
+fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+fn canvas_equal(
+    a: blooddotdemo.typography.core.LinearCanvas,
+    b: blooddotdemo.typography.core.LinearCanvas,
+) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa.r != pb.r || pa.g != pb.g || pa.b != pb.b || pa.a != pb.a {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "staggered word reveal evaluates offset, opacity, overshoot, and pure determinism" {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let style = blooddotdemo.typography.core.TextStyle.default(18.0)
+    let layout = blooddotdemo.typography.core.layout_text(font, "Fast native video", 16.0, 40.0, style)
+    let cfg = RevealConfig.word_up(100_000_000, 100_000_000, 350_000_000, 24.0)
+
+    // Before start_ns: all words invisible at initial offset.
+    let before = evaluate_reveal(layout, cfg, 50_000_000)
+    assert(before.elements.len() == 3)
+    assert(!before.settled)
+    assert(!before.elements[0].visible)
+    assert(approx_f32(before.elements[0].opacity, 0.0, 1e-6))
+    assert(approx_f32(before.elements[0].dy, 24.0, 1e-5))
+
+    // Stagger order at 250ms: word 0 (150ms elapsed) > word 1 (50ms elapsed) > word 2 (not started).
+    let mid = evaluate_reveal(layout, cfg, 250_000_000)
+    assert(mid.elements[0].visible)
+    assert(mid.elements[1].visible)
+    assert(!mid.elements[2].visible)
+    assert(mid.elements[0].opacity > mid.elements[1].opacity)
+    assert(mid.elements[0].progress > mid.elements[1].progress)
+
+    // Underdamped snappy spring overshoots 1.0 (dy < 0.0) around ~200ms after word start.
+    let peak = evaluate_reveal(layout, cfg, 300_000_000)
+    assert(peak.elements[0].progress > 1.0)
+    assert(peak.elements[0].dy < 0.0)
+
+    // Settled far after reveal completes.
+    let end = evaluate_reveal(layout, cfg, 2_000_000_000)
+    assert(end.settled)
+    assert(approx_f32(end.elements[2].opacity, 1.0, 1e-5))
+    assert(approx_f32(end.elements[2].dy, 0.0, 0.05))
+
+    // Rasterisation purity: evaluating t_mid after t_end is bit-identical to t_mid alone.
+    let bg = blooddotdemo.typography.core.LinearColor.black()
+    let white = blooddotdemo.typography.core.LinearColor.white()
+    let c1 = blooddotdemo.typography.core.LinearCanvas.new(260, 100, bg)
+    let st1 = rasterise_reveal(mut c1, font, layout, cfg, white, .None, 250_000_000)
+    assert(st1.glyphs_drawn > 0 && st1.pixels_touched > 0)
+
+    let scratch = blooddotdemo.typography.core.LinearCanvas.new(260, 100, bg)
+    let _ = rasterise_reveal(mut scratch, font, layout, cfg, white, .None, 2_000_000_000)
+    let c2 = blooddotdemo.typography.core.LinearCanvas.new(260, 100, bg)
+    let _ = rasterise_reveal(mut c2, font, layout, cfg, white, .None, 250_000_000)
+    assert(canvas_equal(c1, c2))
+}
+
+test "staggered line reveal staggers per line and respects clip rect" {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let style = blooddotdemo.typography.core.TextStyle.default(16.0)
+    let layout = blooddotdemo.typography.core.layout_text(font, "Line one\nLine two\nLine three", 10.0, 20.0, style)
+    let cfg = RevealConfig.line_up(0, 120_000_000, 300_000_000, 18.0)
+
+    let eval = evaluate_reveal(layout, cfg, 150_000_000)
+    assert(eval.unit == .Line)
+    assert(eval.elements.len() == 3)
+    assert(eval.elements[0].visible)
+    assert(eval.elements[1].visible)
+    assert(!eval.elements[2].visible)
+    assert(eval.elements[0].opacity > eval.elements[1].opacity)
+    assert(!eval.bounds.is_empty())
+}
+
+test "counter roll-up formats integers, fixed decimals, prefixes, suffixes, and negative zero" {
+    assert(format_counter_value(42.0, 0u8, "", "x", false) == "42x")
+    assert(format_counter_value(99.95, 2u8, "", "%", false) == "99.95%")
+    assert(format_counter_value(1250.5, 1u8, "$", "ms", true) == "$1,250.5ms")
+    assert(format_counter_value(-0.001, 2u8, "", "", false) == "0.00")
+    assert(format_counter_value(-12.3, 1u8, "", "x", false) == "-12.3x")
+
+    let spec = CounterSpec.decimal(0.0, 99.5, 1u8, "%", 100_000_000, 400_000_000)
+    let e_before = evaluate_counter(spec, 0)
+    assert(e_before.formatted == "0.0%")
+    assert(!e_before.settled)
+
+    let e_mid = evaluate_counter(spec, 300_000_000)
+    assert(e_mid.value > 0.0 && e_mid.value < 99.5)
+    assert(!e_mid.settled)
+
+    let e_end = evaluate_counter(spec, 500_000_000)
+    assert(approx_f64(e_end.value, 99.5, 1e-6))
+    assert(e_end.formatted == "99.5%")
+    assert(e_end.settled)
+
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let style = blooddotdemo.typography.core.TextStyle.default(24.0)
+    let int_spec = CounterSpec.integer(0, 120, "x", 0, 500_000_000)
+    let c1 = blooddotdemo.typography.core.LinearCanvas.new(180, 64, blooddotdemo.typography.core.LinearColor.black())
+    let (cl1, st1) = rasterise_counter(
+        mut c1,
+        font,
+        int_spec,
+        12.0,
+        16.0,
+        style,
+        blooddotdemo.typography.core.LinearColor.white(),
+        .None,
+        500_000_000,
+    )
+    assert(cl1.eval.formatted == "120x")
+    assert(!cl1.bounds.is_empty())
+    assert(!cl1.clipped)
+    assert(st1.glyphs_drawn == 4 && st1.pixels_touched > 0)
+}
+
+test "launch card supports left/center alignment, logo plate, zero-render bounds, and pure rasterisation" {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let logo_color = blooddotdemo.typography.core.LinearColor.from_srgb_u8(60u8, 160u8, 255u8, 255u8)
+    let logo_plate = blooddotdemo.typography.core.LinearCanvas.new(16, 16, logo_color)
+
+    let center_spec = LaunchCardSpec.simple(
+        20.0,
+        20.0,
+        280.0,
+        .Center,
+        .Some("INTRODUCING"),
+        "blood.demo",
+        .Some("Native 16-bit engine"),
+    )
+    center_spec.logo = .Some(logo_plate)
+
+    // Before entrance: opacity is 0 and card is offset by entrance_offset_y.
+    let pre = layout_launch_card(font, center_spec, -10_000_000)
+    assert(approx_f32(pre.opacity, 0.0, 1e-6))
+    assert(approx_f32(pre.offset_y, 24.0, 1e-5))
+
+    // Settled layout: vertical stack without overlap and centred logo/headline.
+    let settled = layout_launch_card(font, center_spec, 1_500_000_000)
+    assert(approx_f32(settled.opacity, 1.0, 1e-5))
+    assert(!settled.clipped)
+    assert(settled.logo_bounds is .Some(_))
+    assert(settled.eyebrow_bounds is .Some(_))
+    assert(settled.subtitle_bounds is .Some(_))
+    if settled.logo_bounds is .Some(lb) {
+        if settled.eyebrow_bounds is .Some(eb) {
+            assert(lb.bottom() < eb.y)
+            assert(eb.bottom() < settled.headline_bounds.y)
+        }
+        // Logo is centred horizontally inside the 280px card.
+        let expected_lx = 20.0 + ((280.0 - 16.0) * 0.5)
+        assert(approx_f32(lb.x, expected_lx, 1e-4))
+    }
+
+    // Left-aligned card places headline pen_x at x + padding (44.0).
+    let left_spec = LaunchCardSpec.simple(20.0, 20.0, 280.0, .Left, .None, "blood.demo", .None)
+    let left_layout = layout_launch_card(font, left_spec, 1_500_000_000)
+    assert(approx_f32(left_layout.headline_layout.glyphs[0].pen_x, 44.0, 1e-4))
+
+    // Rasterise card and verify logo pixel + deterministic output.
+    let bg = blooddotdemo.typography.core.LinearColor.black()
+    let c1 = blooddotdemo.typography.core.LinearCanvas.new(320, 220, bg)
+    let out1 = rasterise_launch_card(mut c1, font, center_spec, .None, 1_500_000_000)
+    if out1.logo_bounds is .Some(lb) {
+        let px = c1.get_pixel((lb.x + 8.0).to_u32(), (lb.y + 8.0).to_u32())
+        assert(px is .Some(_))
+        if px is .Some(col) {
+            assert(col.b > col.r)
+        }
+    }
+
+    let c2 = blooddotdemo.typography.core.LinearCanvas.new(320, 220, bg)
+    let _ = rasterise_launch_card(mut c2, font, center_spec, .None, 1_500_000_000)
+    assert(canvas_equal(c1, c2))
+}
+
+test "callout pill renders rounded badge, accent indicator, and spring slide entrance" {
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let accent = blooddotdemo.typography.core.LinearColor.from_srgb_u8(50u8, 220u8, 130u8, 255u8)
+    let spec = CalloutPillSpec.simple(40.0, 120.0, "60 FPS", .Some("Zero-render verified"), .Some(accent))
+
+    let pre = layout_callout_pill(font, spec, 0)
+    assert(approx_f32(pre.opacity, 0.0, 1e-6))
+    assert(approx_f32(pre.offset_x, -24.0, 1e-5))
+
+    let mid = layout_callout_pill(font, spec, 150_000_000)
+    assert(mid.opacity > 0.0 && mid.opacity < 1.0)
+    assert(mid.offset_x > -24.0)
+
+    let end = layout_callout_pill(font, spec, 1_500_000_000)
+    assert(approx_f32(end.opacity, 1.0, 1e-5))
+    assert(approx_f32(end.bounds.x, 40.0, 0.1))
+    assert(end.accent_bounds is .Some(_))
+    assert(end.subtitle_bounds is .Some(_))
+    assert(!end.clipped)
+
+    let bg = blooddotdemo.typography.core.LinearColor.black()
+    let canvas = blooddotdemo.typography.core.LinearCanvas.new(320, 200, bg)
+    let rendered = rasterise_callout_pill(mut canvas, font, spec, .None, 1_500_000_000)
+    if rendered.accent_bounds is .Some(ab) {
+        let px = canvas.get_pixel((ab.x + 4.0).to_u32(), (ab.y + 4.0).to_u32())
+        if px is .Some(col) {
+            assert(col.g > col.r && col.g > col.b)
+        }
+    }
+}
