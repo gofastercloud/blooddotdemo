@@ -1,0 +1,228 @@
+namespace blooddotdemo
+
+priv fn wav_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn make_mono_wav_with_junk(
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+    format_tag: u16,
+    samples: [i32],
+) -> Vec<u8> {
+    let bytes_per_sample = (bits / 8).to_u64()
+    let data_bytes = samples.len() * bytes_per_sample
+    // Include an odd-sized JUNK chunk (3 bytes + 1 pad byte = 12 bytes total)
+    let junk_total: u64 = 12
+    let riff_size = (4 + junk_total + 24 + 8 + data_bytes).to_u32()
+    let block_align = channels * (bits / 8)
+    let byte_rate = sample_rate * block_align.to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+
+    // Odd-sized JUNK chunk to verify word-alignment skipping.
+    out.push_str("JUNK")
+    out.push_u32_le(3)
+    out.push_byte(1)
+    out.push_byte(2)
+    out.push_byte(3)
+    out.push_byte(0)
+
+    // fmt chunk.
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(format_tag)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits)
+
+    // data chunk.
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+    for i in 0..samples.len() {
+        let v = samples[i]
+        if bits == 16 {
+            let u = if v < 0 { (65_536 + v).to_u16() } else { v.to_u16() }
+            out.push_u16_le(u)
+        } else if bits == 24 {
+            let u = if v < 0 { (16_777_216 + v).to_u32() } else { v.to_u32() }
+            out.push_u24_le(u)
+        } else {
+            out.push_u32_le(v.to_u32())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "sample rate is fixed at 48 kHz and ns_to_sample rounds deterministically" {
+    let sr = SampleRate.Hz48000
+    assert(sample_rate_hz(sr) == 48_000)
+
+    assert(ns_to_sample(0) == 0)
+    assert(ns_to_sample(10_416) == 0)
+    assert(ns_to_sample(10_417) == 1)
+    assert(ns_to_sample(20_833) == 1)
+    assert(ns_to_sample(20_834) == 1)
+    assert(ns_to_sample(500_000_000) == 24_000)
+    assert(ns_to_sample(1_000_000_000) == 48_000)
+    assert(ns_to_sample(60_000_000_000) == 2_880_000)
+
+    // Overflow-free across full u64 range.
+    let max_sample = ns_to_sample(std.u64.MAX)
+    assert(max_sample > 0)
+}
+
+test "buffer caps, f32 interchange, and amplitude/silence helpers" {
+    assert((try { stereo_buffer_silence(MAX_AUDIO_FRAMES + 1)? }) is .Err(.DurationExceedsCap))
+    assert((try { stereo_buffer_from_duration_ns(MAX_AUDIO_DURATION_NS + 1)? }) is .Err(.DurationExceedsCap))
+
+    let silent = stereo_buffer_from_duration_ns(1_000_000)?
+    assert(silent.frames == 48)
+    assert(sample_rate_hz(silent.sample_rate) == 48_000)
+    assert(stereo_buffer_duration_ns(silent) == 1_000_000)
+    assert(stereo_buffer_is_digital_silence(silent))
+    assert(stereo_buffer_peak_amplitude(silent) == 0.0)
+    assert(stereo_buffer_rms_amplitude(silent) == 0.0)
+
+    // Interleaved f32 round-trip and amplitude metrics.
+    let f32_in: Vec<f32> = [0.5, -0.5, 0.5, -0.5]
+    let buf = stereo_buffer_from_interleaved_f32(f32_in)?
+    assert(buf.frames == 2)
+    assert(!stereo_buffer_is_digital_silence(buf))
+    assert(wav_approx_eq(stereo_buffer_peak_amplitude(buf), 0.5, 1.0e-6))
+    assert(wav_approx_eq(stereo_buffer_rms_amplitude(buf), 0.5, 1.0e-6))
+
+    let f32_out = stereo_buffer_to_interleaved_f32(buf)
+    assert(f32_out.len() == 4)
+    assert(wav_approx_eq(f32_out[0].to_f64(), 0.5, 1.0e-6))
+    assert(wav_approx_eq(f32_out[1].to_f64(), -0.5, 1.0e-6))
+
+    // Reject odd f32 slice and non-finite samples.
+    assert((try { stereo_buffer_from_interleaved_f32([0.1, 0.2, 0.3])? }) is .Err(.ChannelCountMismatch))
+    assert((try { stereo_buffer_from_interleaved_f32([std.f32.NAN, 0.0])? }) is .Err(.NonFiniteSample))
+    assert((try { stereo_buffer_from_channels([0.0, std.f64.INFINITY], [0.0, 0.0])? }) is .Err(.NonFiniteSample))
+}
+
+test "16-bit and 24-bit WAV encode/decode round-trip, clamping, and determinism" {
+    let left: Vec<f64> = [0.0, 0.5, -0.25, 1.0, -1.0, 1.75, -2.5]
+    let right: Vec<f64> = [0.0, -0.5, 0.25, -1.0, 1.0, -1.25, 2.0]
+    let buf = stereo_buffer_from_channels(move left, move right)?
+
+    // 16-bit deterministic encoding and decoding within 1 LSB (1 / 32767).
+    let wav16_a = encode_wav(buf, .Pcm16)?
+    let wav16_b = encode_wav(buf, .Pcm16)?
+    assert(wav16_a.len() == 44 + 7 * 4)
+    for i in 0..wav16_a.len() {
+        assert(wav16_a[i] == wav16_b[i])
+    }
+
+    let dec16 = decode_wav(wav16_a)?
+    assert(dec16.frames == 7)
+    assert(dec16.left[0] == 0.0 && dec16.right[0] == 0.0)
+    assert(wav_approx_eq(dec16.left[1], 0.5, 4.0e-5))
+    assert(wav_approx_eq(dec16.right[1], -0.5, 4.0e-5))
+    assert(wav_approx_eq(dec16.left[2], -0.25, 4.0e-5))
+    assert(wav_approx_eq(dec16.left[3], 1.0, 1.0e-12))
+    assert(wav_approx_eq(dec16.left[4], -1.0, 1.0e-12))
+    // Out-of-range samples clamped to [-1.0, 1.0].
+    assert(wav_approx_eq(dec16.left[5], 1.0, 1.0e-12))
+    assert(wav_approx_eq(dec16.left[6], -1.0, 1.0e-12))
+
+    // 24-bit deterministic encoding and decoding within 1 LSB (1 / 8388607).
+    let wav24_a = encode_wav(buf, .Pcm24)?
+    let wav24_b = encode_wav(buf, .Pcm24)?
+    assert(wav24_a.len() == 44 + 7 * 6)
+    for i in 0..wav24_a.len() {
+        assert(wav24_a[i] == wav24_b[i])
+    }
+
+    let dec24 = decode_wav(wav24_a)?
+    assert(dec24.frames == 7)
+    assert(dec24.left[0] == 0.0 && dec24.right[0] == 0.0)
+    assert(wav_approx_eq(dec24.left[1], 0.5, 2.0e-7))
+    assert(wav_approx_eq(dec24.right[1], -0.5, 2.0e-7))
+    assert(wav_approx_eq(dec24.left[2], -0.25, 2.0e-7))
+    assert(wav_approx_eq(dec24.left[5], 1.0, 1.0e-12))
+    assert(wav_approx_eq(dec24.left[6], -1.0, 1.0e-12))
+}
+
+test "digital silence is preserved bit-for-bit across 16-bit and 24-bit WAV" {
+    let silence = stereo_buffer_silence(64)?
+    let wav16 = encode_wav(silence, .Pcm16)?
+    let wav24 = encode_wav(silence, .Pcm24)?
+
+    let dec16 = decode_wav(wav16)?
+    let dec24 = decode_wav(wav24)?
+    assert(stereo_buffer_is_digital_silence(dec16))
+    assert(stereo_buffer_is_digital_silence(dec24))
+    assert(stereo_buffer_peak_amplitude(dec16) == 0.0)
+    assert(stereo_buffer_peak_amplitude(dec24) == 0.0)
+}
+
+test "mono 16-bit and 24-bit WAV upmixes symmetrically to stereo and skips JUNK chunks" {
+    let mono16_bytes = make_mono_wav_with_junk(48_000, 1, 16, 1, [0, 16_384, -32_768])
+    let dec16 = decode_wav(mono16_bytes)?
+    assert(dec16.frames == 3)
+    for i in 0..3 {
+        assert(dec16.left[i] == dec16.right[i])
+    }
+    assert(dec16.left[0] == 0.0)
+    assert(wav_approx_eq(dec16.left[1], 0.5, 4.0e-5))
+    assert(wav_approx_eq(dec16.left[2], -1.0, 1.0e-12))
+
+    let mono24_bytes = make_mono_wav_with_junk(48_000, 1, 24, 1, [0, 4_194_304, -8_388_608])
+    let dec24 = decode_wav(mono24_bytes)?
+    assert(dec24.frames == 3)
+    for i in 0..3 {
+        assert(dec24.left[i] == dec24.right[i])
+    }
+    assert(dec24.left[0] == 0.0)
+    assert(wav_approx_eq(dec24.left[1], 0.5, 2.0e-7))
+    assert(wav_approx_eq(dec24.left[2], -1.0, 1.0e-12))
+}
+
+test "malformed and unsupported WAV inputs fail closed without panicking" {
+    // Truncated header.
+    assert((try { decode_wav([82, 73, 70, 70])? }) is .Err(.TruncatedHeader))
+
+    // Bad RIFF/WAVE magic.
+    let bad_magic = encode_wav(stereo_buffer_silence(4)?, .Pcm16)?
+    bad_magic[0] = 88
+    assert((try { decode_wav(bad_magic)? }) is .Err(.InvalidRiffHeader))
+
+    // Unsupported format tag (IEEE float = 3).
+    let float_fmt = make_mono_wav_with_junk(48_000, 2, 16, 3, [0, 0])
+    assert((try { decode_wav(float_fmt)? }) is .Err(.UnsupportedFormat))
+
+    // Unsupported sample rate (44.1 kHz).
+    let bad_sr = make_mono_wav_with_junk(44_100, 2, 16, 1, [0, 0])
+    assert((try { decode_wav(bad_sr)? }) is .Err(.UnsupportedSampleRate))
+
+    // Unsupported channel count (3 channels).
+    let bad_ch = make_mono_wav_with_junk(48_000, 3, 16, 1, [0, 0, 0])
+    assert((try { decode_wav(bad_ch)? }) is .Err(.UnsupportedChannels))
+
+    // Unsupported bit depth (32-bit).
+    let bad_bits = make_mono_wav_with_junk(48_000, 2, 32, 1, [0, 0])
+    assert((try { decode_wav(bad_bits)? }) is .Err(.UnsupportedBitDepth))
+
+    // Truncated data payload (riff_size exceeds actual buffer length).
+    let truncated = encode_wav(stereo_buffer_silence(8)?, .Pcm16)?
+    let short_slice = truncated.slice(0, truncated.len() - 4)
+    assert((try { decode_wav(short_slice)? }) is .Err(.TruncatedData))
+
+    // Overflowing chunk size inside RIFF container.
+    let bad_chunk = encode_wav(stereo_buffer_silence(4)?, .Pcm16)?
+    // Corrupt data chunk size at offset 40..44 to 0x7FFF_FFFF.
+    bad_chunk[40] = 255
+    bad_chunk[41] = 255
+    bad_chunk[42] = 255
+    bad_chunk[43] = 127
+    assert((try { decode_wav(bad_chunk)? }) is .Err(.InvalidChunkSize))
+}
