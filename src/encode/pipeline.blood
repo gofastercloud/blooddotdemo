@@ -24,6 +24,47 @@ pub struct FrameSpec {
     pub seed: u64 = 0,
 }
 
+priv fn push_packed_rgba8_pixel(
+    mut bytes: Vec<u8>,
+    fmt: RawPixelFormat,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    match fmt {
+        .Rgba8 => {
+            bytes.push(r)
+            bytes.push(g)
+            bytes.push(b)
+            bytes.push(a)
+        }
+        .Rgb24 => {
+            bytes.push(r)
+            bytes.push(g)
+            bytes.push(b)
+        }
+        .Rgba16Le => {
+            bytes.push(r)
+            bytes.push(r)
+            bytes.push(g)
+            bytes.push(g)
+            bytes.push(b)
+            bytes.push(b)
+            bytes.push(a)
+            bytes.push(a)
+        }
+    }
+}
+
+priv fn read_rgba8_pixel(bytes: [u8], base: u64, fmt: RawPixelFormat) -> (u8, u8, u8, u8) {
+    match fmt {
+        .Rgba8 => (bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]),
+        .Rgb24 => (bytes[base], bytes[base + 1], bytes[base + 2], 255),
+        .Rgba16Le => (bytes[base + 1], bytes[base + 3], bytes[base + 5], bytes[base + 7]),
+    }
+}
+
 /// Pure-function deterministic frame evaluator (`(frame_index, t_ns) -> RawFrame`).
 ///
 /// Performs zero wall-clock reads, zero unseeded RNG, and zero cross-frame
@@ -49,29 +90,7 @@ pub fn evaluate_plan_frame(
     let b = ((base_hash / 65536 + 137) % 256).to_u8()
 
     for _ in 0..px_count {
-        match spec.pixel_format {
-            .Rgba8 => {
-                bytes.push(r)
-                bytes.push(g)
-                bytes.push(b)
-                bytes.push(255)
-            }
-            .Rgb24 => {
-                bytes.push(r)
-                bytes.push(g)
-                bytes.push(b)
-            }
-            .Rgba16Le => {
-                bytes.push(0)
-                bytes.push(r)
-                bytes.push(0)
-                bytes.push(g)
-                bytes.push(0)
-                bytes.push(b)
-                bytes.push(255)
-                bytes.push(255)
-            }
-        }
+        push_packed_rgba8_pixel(mut bytes, spec.pixel_format, r, g, b, 255)
     }
 
     .Ok(RawFrame {
@@ -106,6 +125,87 @@ pub fn render_storyboard_raw_frame(
         pixel_format: .Rgba8,
         bytes: graded.pixels,
     })
+}
+
+priv fn rescale_and_pack_raw_frame(move frame: RawFrame, spec: FrameSpec) -> std.Result<RawFrame, str> {
+    if spec.width == 0 || spec.height == 0 {
+        return .Err("frame dimensions must be positive")
+    }
+    let src_w = frame.width.to_u64()
+    let src_h = frame.height.to_u64()
+    if src_w == 0 || src_h == 0 {
+        return .Err("graded canvas dimensions must be positive")
+    }
+    let src_bpp = RawPixelFormat.bytes_per_pixel(frame.pixel_format)
+    let src_px = std.u64.checked_mul(src_w, src_h) catch {
+        std.Overflow => return .Err("graded canvas size overflow"),
+    }
+    let expected_src_bytes = std.u64.checked_mul(src_px, src_bpp) catch {
+        std.Overflow => return .Err("graded canvas size overflow"),
+    }
+    if frame.bytes.len() < expected_src_bytes {
+        return .Err("graded framebuffer is smaller than expected")
+    }
+
+    if frame.width == spec.width && frame.height == spec.height && frame.pixel_format == spec.pixel_format {
+        return .Ok(frame)
+    }
+
+    let dst_w = spec.width.to_u64()
+    let dst_h = spec.height.to_u64()
+    let dst_bpp = RawPixelFormat.bytes_per_pixel(spec.pixel_format)
+    let px_count = std.u64.checked_mul(dst_w, dst_h) catch {
+        std.Overflow => return .Err("target frame dimensions overflow"),
+    }
+    let total_bytes = std.u64.checked_mul(px_count, dst_bpp) catch {
+        std.Overflow => return .Err("target frame byte count overflows"),
+    }
+    let bytes = Vec.with_capacity<u8>(total_bytes)
+
+    let sx_lut = Vec.with_capacity<u64>(dst_w)
+    for dx in 0..dst_w {
+        sx_lut.push((dx * src_w) / dst_w)
+    }
+
+    let src_view = frame.bytes.view_of()
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h
+        let src_row = sy * src_w
+        for dx in 0..dst_w {
+            let src_idx = (src_row + sx_lut[dx]) * src_bpp
+            let (r, g, b, a) = read_rgba8_pixel(src_view, src_idx, frame.pixel_format)
+            push_packed_rgba8_pixel(mut bytes, spec.pixel_format, r, g, b, a)
+        }
+    }
+
+    .Ok(RawFrame {
+        frame_index: frame.frame_index,
+        timestamp_ns: frame.timestamp_ns,
+        width: spec.width,
+        height: spec.height,
+        pixel_format: spec.pixel_format,
+        bytes: bytes,
+    })
+}
+
+/// Renders a single storyboard frame at `(frame_index, t_ns)`, tone-maps it,
+/// and rescales/packs it to match `spec`.
+pub fn render_storyboard_raw_frame_for_spec(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    spec: FrameSpec,
+    frame_index: u64,
+    t_ns: u64,
+    tone_map: blooddotdemo.render.ToneMapMode,
+) -> std.Result<RawFrame, str> {
+    if spec.width == 0 || spec.height == 0 {
+        return .Err("frame dimensions must be positive")
+    }
+    let frame = match render_storyboard_raw_frame(sb, tl, frame_index, t_ns, tone_map) {
+        .Ok(f) => f,
+        .Err(msg) => return .Err(msg),
+    }
+    rescale_and_pack_raw_frame(move frame, spec)
 }
 
 /// Complete, self-contained render and encode plan consumed by `render_poster_png`
@@ -301,32 +401,15 @@ priv fn raw_frame_to_rgba8_scanlines(frame: RawFrame) -> Vec<u8> fails { Pipelin
 
     let stride = w * 4 + 1
     let scanlines = Vec.with_capacity<u8>(stride * h)
+    let src_view = frame.bytes.view_of()
     for y in 0..h {
         // Filter type 0 (None) for deterministic canonical scanline encoding.
         scanlines.push(0)
         for x in 0..w {
             let px_idx = y * w + x
             let base = px_idx * bpp
-            match frame.pixel_format {
-                .Rgba8 => {
-                    scanlines.push(frame.bytes[base])
-                    scanlines.push(frame.bytes[base + 1])
-                    scanlines.push(frame.bytes[base + 2])
-                    scanlines.push(frame.bytes[base + 3])
-                }
-                .Rgb24 => {
-                    scanlines.push(frame.bytes[base])
-                    scanlines.push(frame.bytes[base + 1])
-                    scanlines.push(frame.bytes[base + 2])
-                    scanlines.push(255)
-                }
-                .Rgba16Le => {
-                    scanlines.push(frame.bytes[base + 1])
-                    scanlines.push(frame.bytes[base + 3])
-                    scanlines.push(frame.bytes[base + 5])
-                    scanlines.push(frame.bytes[base + 7])
-                }
-            }
+            let (r, g, b, a) = read_rgba8_pixel(src_view, base, frame.pixel_format)
+            push_packed_rgba8_pixel(mut scanlines, .Rgba8, r, g, b, a)
         }
     }
     scanlines

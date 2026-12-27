@@ -98,9 +98,16 @@ priv fn derive_bundle_name(sb: blooddotdemo.schema.Storyboard, explicit: Option<
     "demo"
 }
 
+priv struct PreparedRender {
+    pub request: blooddotdemo.encode.BundleRequest,
+    pub storyboard: blooddotdemo.schema.Storyboard,
+    pub timeline: blooddotdemo.timeline.Timeline,
+}
+
 /// Builds a `BundleRequest` from a validated `Storyboard` and `CodecPlan`.
 priv fn build_render_bundle_request(
     sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
     codec_plan: blooddotdemo.encode.CodecPlan,
     output_dir: str,
     bundle_name: str,
@@ -110,7 +117,6 @@ priv fn build_render_bundle_request(
     export_srt_opt: Option<bool>,
     overwrite: bool,
 ) -> blooddotdemo.encode.BundleRequest fails { CliFailure } {
-    let (tl, _) = build_storyboard_timeline(sb)
     let spec = codec_plan.spec.clone()
     let total_ns = tl.total_duration_ns()
     let total_frames = std.num.max(
@@ -204,7 +210,7 @@ priv fn prepare_render_request(
     export_srt: Option<bool>,
     overwrite: bool,
     caps: blooddotdemo.encode.EncoderCapabilities,
-) -> blooddotdemo.encode.BundleRequest needs { std.sys.Fs } fails { CliFailure } {
+) -> PreparedRender needs { std.sys.Fs } fails { CliFailure } {
     let sb = load_storyboard_file(path)?
     let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
         e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
@@ -217,9 +223,11 @@ priv fn prepare_render_request(
             message: "no supported video encoder found (install ffmpeg with VideoToolbox or libx264)",
         },
     }
+    let (tl, _) = build_storyboard_timeline(sb)
     let bundle_name = derive_bundle_name(sb, name)
-    build_render_bundle_request(
+    let req = build_render_bundle_request(
         sb,
+        tl,
         codec_plan,
         root.canonical,
         bundle_name,
@@ -229,6 +237,11 @@ priv fn prepare_render_request(
         export_srt,
         overwrite,
     )?
+    PreparedRender {
+        request: req,
+        storyboard: sb,
+        timeline: tl,
+    }
 }
 
 priv fn render_telemetry_output(tel: blooddotdemo.encode.RenderTelemetry, json: bool) -> Output {
@@ -252,7 +265,7 @@ priv fn run_render_with_service(
     json: bool,
     caps: blooddotdemo.encode.EncoderCapabilities,
 ) -> Output needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    let req = prepare_render_request(
+    let prep = prepare_render_request(
         path,
         output_dir,
         name,
@@ -267,7 +280,22 @@ priv fn run_render_with_service(
         e => return cli_err(e.message, json),
     }
 
-    let tel = blooddotdemo.encode.render_bundle_with_service(req) catch {
+    let sb = prep.storyboard
+    let tl = prep.timeline
+    let frame_spec = prep.request.plan.frame_spec
+    let tel = blooddotdemo.encode.render_bundle_with_service_and_fn(
+        prep.request,
+        |frame_index, t_ns| {
+            blooddotdemo.encode.render_storyboard_raw_frame_for_spec(
+                sb,
+                tl,
+                frame_spec,
+                frame_index,
+                t_ns,
+                .Agx,
+            )
+        },
+    ) catch {
         e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
@@ -287,7 +315,7 @@ priv fn run_render(
     json: bool,
 ) -> Output needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let caps = blooddotdemo.encode.probe_encoders()
-    let req = prepare_render_request(
+    let prep = prepare_render_request(
         path,
         output_dir,
         name,
@@ -301,7 +329,22 @@ priv fn run_render(
     ) catch {
         e => return cli_err(e.message, json),
     }
-    let tel = blooddotdemo.encode.render_bundle(req) catch {
+    let sb = prep.storyboard
+    let tl = prep.timeline
+    let frame_spec = prep.request.plan.frame_spec
+    let tel = blooddotdemo.encode.render_bundle_with_fn(
+        prep.request,
+        |frame_index, t_ns| {
+            blooddotdemo.encode.render_storyboard_raw_frame_for_spec(
+                sb,
+                tl,
+                frame_spec,
+                frame_index,
+                t_ns,
+                .Agx,
+            )
+        },
+    ) catch {
         e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
