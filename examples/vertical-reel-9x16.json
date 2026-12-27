@@ -1,0 +1,252 @@
+{
+  "schema": "blood.demo/v2",
+  "title": "Deterministic Motion in 9:16",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 60,
+    "deep": true,
+    "aspect": "9:16"
+  },
+  "theme": "aurora",
+  "beat_grid": {
+    "bpm": 136.0,
+    "time_signature": "4/4"
+  },
+  "export": "social-9x16",
+  "audio": {
+    "foley_kit": "studio-crisp",
+    "lufs_target": -14.0
+  },
+  "captions": {
+    "enabled": true,
+    "style": "bold-pill",
+    "position": "bottom",
+    "burn_in": true,
+    "export_vtt": true,
+    "export_srt": true
+  },
+  "scenes": [
+    {
+      "id": "hook",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "card",
+        "title": "60 FPS Vertical Reels",
+        "subtitle": "Pure Blood motion pipeline",
+        "badge": "9:16",
+        "body": "Optimised for mobile feeds with zero runtime dependencies."
+      },
+      "stage": {
+        "device": "floating_slab",
+        "tilt_x_deg": 2.0,
+        "tilt_y_deg": 0.0,
+        "elevation": 26.0,
+        "corner_radius": 20.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 0.95,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 200.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 1.5,
+          "zoom": 1.04,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 200.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "whip",
+        "duration_beats": 0.5
+      },
+      "narration": "Build crisp vertical reels at sixty frames per second."
+    },
+    {
+      "id": "mobile-preview",
+      "duration_beats": 6.0,
+      "kind": {
+        "type": "browser",
+        "url": "https://blooddemo.local/mobile",
+        "viewport_width": 390,
+        "viewport_height": 844,
+        "scroll_y": 0.0
+      },
+      "stage": {
+        "device": "iphone",
+        "tilt_x_deg": 1.5,
+        "tilt_y_deg": -5.0,
+        "elevation": 30.0,
+        "corner_radius": 24.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 190.0,
+          "damping": 21.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.15,
+          "pan_x": 0.0,
+          "pan_y": -0.04,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 190.0,
+          "damping": 21.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "ring",
+          "x": 0.5,
+          "y": 0.42,
+          "width": 0.5,
+          "height": 0.14,
+          "label": "Centre Focus",
+          "at_beat": 1.5,
+          "duration_beats": 3.0
+        }
+      ],
+      "cursor": [
+        {
+          "at_beat": 1.5,
+          "x": 0.5,
+          "y": 0.42,
+          "action": "click",
+          "duration_beats": 0.5
+        }
+      ],
+      "transition": {
+        "kind": "morph",
+        "duration_beats": 0.5
+      },
+      "narration": "Stage mobile flows inside an iPhone bezel with beat-locked pacing."
+    },
+    {
+      "id": "mobile-terminal",
+      "duration_beats": 6.0,
+      "kind": {
+        "type": "terminal",
+        "command": "blood-demo render examples/vertical-reel-9x16.json --name social-9x16 --preset social-9x16",
+        "lines": [
+          "verify: CLEAN (529 frames, 0 errors, 0 warnings)",
+          "audio: normalised to -14.0 LUFS",
+          "output: social-9x16.mp4"
+        ],
+        "shell": "zsh",
+        "cwd": "~/reel"
+      },
+      "stage": {
+        "device": "floating_slab",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 3.0,
+        "elevation": 24.0,
+        "corner_radius": 18.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.5,
+          "zoom": 1.12,
+          "pan_x": 0.0,
+          "pan_y": 0.03,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "callout",
+          "x": 0.5,
+          "y": 0.6,
+          "width": 0.54,
+          "height": 0.12,
+          "label": "Normalised Audio",
+          "at_beat": 2.0,
+          "duration_beats": 3.0
+        }
+      ],
+      "transition": {
+        "kind": "whip",
+        "duration_beats": 0.5
+      },
+      "narration": "Loudness normalises to minus fourteen LUFS with bottom captions burned in."
+    },
+    {
+      "id": "cta",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "card",
+        "title": "Ready to Publish",
+        "subtitle": "Zero-render verified",
+        "badge": "CLEAN",
+        "body": "Export deterministic 9:16 video in one command."
+      },
+      "stage": {
+        "device": "iphone",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 0.0,
+        "elevation": 24.0,
+        "corner_radius": 24.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.05,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "cut",
+        "duration_beats": 0.0
+      },
+      "narration": "Every frame stays sharp, centred, and ready to publish."
+    }
+  ]
+}
