@@ -58,7 +58,7 @@ priv fn run_still(
         tl.fps,
         .Some(total_frames),
         opts,
-        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+        |frame_index, t_ns| blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns),
     ) catch {
         e => return cli_err(format_stills_error(e), json),
     }
@@ -99,7 +99,7 @@ priv fn run_beats(
         tl,
         .Some(total_frames),
         opts,
-        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+        |frame_index, t_ns| blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns),
     ) catch {
         e => return cli_err(format_stills_error(e), json),
     }
@@ -141,7 +141,7 @@ priv fn run_sheet(
         tl,
         .Some(total_frames),
         cfg,
-        |frame_index, t_ns| render_storyboard_canvas(sb, tl, frame_index, t_ns),
+        |frame_index, t_ns| blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns),
     ) catch {
         e => return cli_err(format_stills_error(e), json),
     }

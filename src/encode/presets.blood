@@ -39,6 +39,28 @@ pub fn DeliveryPreset.from_export_preset(preset: blooddotdemo.schema.ExportPrese
     }
 }
 
+/// Parse a CLI or MCP delivery preset name (`"web"`, `"master"`, `"social-9x16"`, `"prores"`).
+pub fn DeliveryPreset.parse(raw: str) -> DeliveryPreset fails { Error } {
+    match raw {
+        "web" => .Web,
+        "master" => .Master,
+        "social-9x16" => .Social9x16,
+        "prores" => .ProRes,
+        _ => fail .InvalidArgument,
+    }
+}
+
+/// Resolve an optional preset override string against a storyboard's default export preset.
+pub fn DeliveryPreset.resolve(
+    preset_override: Option<str>,
+    fallback: blooddotdemo.schema.ExportPreset,
+) -> DeliveryPreset fails { Error } {
+    match preset_override {
+        .Some(raw) => DeliveryPreset.parse(raw)?,
+        .None => DeliveryPreset.from_export_preset(fallback),
+    }
+}
+
 /// Complete encoding specification for a delivery preset.
 @derive(Eq, std.Json)
 pub struct PresetSpec {

@@ -54,8 +54,7 @@ priv struct RenderDemoArgs {
 }
 
 priv fn parse_preset_arg(raw: str) -> blooddotdemo.encode.DeliveryPreset fails { RpcError } {
-    match raw {
-        "web" => .Web, "master" => .Master, "social-9x16" => .Social9x16, "prores" => .ProRes,
+    blooddotdemo.encode.DeliveryPreset.parse(raw) catch {
         _ => fail invalid_params("unsupported preset '${raw}' (expected web, master, social-9x16, or prores)"),
     }
 }
@@ -147,27 +146,6 @@ priv fn remove_staging_files(paths: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
-priv fn extract_caption_cues(sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline) -> Vec<blooddotdemo.encode.CaptionCue> {
-    let cues: Vec<blooddotdemo.encode.CaptionCue> = []
-    let bpm = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
-    let cursor_ns: u64 = 0
-    for i in 0..sb.scenes.len() {
-        let dur_ns = scene_dur_ns(sb.scenes[i], bpm)
-        if sb.scenes[i].narration is .Some(text) && !text.trim().is_empty() {
-            cues.push(blooddotdemo.encode.CaptionCue { start_ns: cursor_ns, end_ns: cursor_ns + dur_ns, text: text.clone() })
-        }
-        cursor_ns += dur_ns
-    }
-    if cues.is_empty() {
-        if sb.audio.narration is .Some(n) {
-            if n.text is .Some(text) && !text.trim().is_empty() {
-                cues.push(blooddotdemo.encode.CaptionCue { start_ns: 0, end_ns: tl.total_duration_ns(), text: text.clone() })
-            }
-        }
-    }
-    cues
-}
-
 priv fn preflight_no_overwrite(root: OutputRoot, rel_paths: Vec<str>) needs { std.sys.Fs } fails { RpcError } {
     for rel in rel_paths {
         let resolved = root.resolve_file_path(rel) catch { e => fail invalid_params(ConfinementError.message(e)) }
@@ -246,8 +224,7 @@ pub fn handle_render_demo_with_services(
         return .Err(invalid_params("render_demo requires --output-dir confinement to be configured"))
     }
     let sb = match try load_storyboard_source(args.source, .Some(root.clone())) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    let tl = storyboard_to_timeline(sb)
-    let tot = total_frames_for_timeline(tl)
+    let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let preset = args.preset ?? blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export)
     let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, args.include_webm) catch {
         _ => return .Err(invalid_params("no supported video encoder available for preset")),
@@ -286,7 +263,7 @@ pub fn handle_render_demo_with_services(
         let t_ns = blooddotdemo.encode.frame_timestamp_ns(f_idx, codec_plan.spec.fps) catch {
             _ => { remove_staging_files(staged_paths); return .Err(invalid_params("frame timestamp overflow")) }
         }
-        let canvas = match render_storyboard_canvas(sb, tl, t_ns) {
+        let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, f_idx, t_ns) {
             .Ok(c) => c,
             .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
         }
@@ -318,7 +295,8 @@ pub fn handle_render_demo_with_services(
             .Some(sel) => (blooddotdemo.verify.parse_time_selector(sel, tl.fps, .Some(tot)) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid poster_at selector")) } }).t_ns,
             .None => tl.total_duration_ns() / 2,
         }
-        let p_canvas = match render_storyboard_canvas(sb, tl, p_ns) {
+        let p_idx = std.num.min(tot - 1, (p_ns * tl.fps) / NS_PER_SEC_U64)
+        let p_canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, p_idx, p_ns) {
             .Ok(c) => c,
             .Err(m) => { remove_staging_files(staged_paths); return .Err(invalid_params(m)) },
         }
@@ -328,7 +306,7 @@ pub fn handle_render_demo_with_services(
         }
     }
 
-    let cues = extract_caption_cues(sb, tl)
+    let cues = blooddotdemo.encode.extract_caption_cues(sb, tl)
     if vtt_stage is .Some(vs) {
         let vtt = blooddotdemo.encode.format_webvtt(cues) catch { _ => { remove_staging_files(staged_paths); return .Err(invalid_params("invalid caption cue")) } }
         if (try write_staged_sidecar(vs, vtt)) is .Err(e) { remove_staging_files(staged_paths); return .Err(e) }

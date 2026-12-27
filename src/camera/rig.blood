@@ -428,3 +428,38 @@ priv fn screen_to_world(
         y: (sy - vh * 0.5) / s + state.pan_y,
     }
 }
+
+/// Purely evaluates a `schema.CameraKeyframe` sequence at `beat`, returning
+/// `(zoom, pan_x, pan_y, dolly)`.
+pub fn eval_schema_camera_pose(
+    kfs: Vec<blooddotdemo.schema.CameraKeyframe>,
+    beat: f64,
+) -> (f64, f64, f64, f64) {
+    if kfs.is_empty() {
+        return (1.0, 0.0, 0.0, 0.0)
+    }
+    if kfs.len() == 1 || beat <= kfs[0].at_beat {
+        return (clamp_zoom(kfs[0].zoom), kfs[0].pan_x, kfs[0].pan_y, kfs[0].dolly)
+    }
+    let prev = kfs[0]
+    for i in 1..kfs.len() {
+        let curr = kfs[i]
+        if beat <= curr.at_beat {
+            let span = curr.at_beat - prev.at_beat
+            let u = if span <= 0.0 { 1.0 } else { std.f64.clamp((beat - prev.at_beat) / span, 0.0, 1.0) }
+            let t = match curr.motion {
+                .Linear => u,
+                _ => u * u * (3.0 - 2.0 * u),
+            }
+            return (
+                clamp_zoom(prev.zoom + (curr.zoom - prev.zoom) * t),
+                prev.pan_x + (curr.pan_x - prev.pan_x) * t,
+                prev.pan_y + (curr.pan_y - prev.pan_y) * t,
+                prev.dolly + (curr.dolly - prev.dolly) * t,
+            )
+        }
+        prev = curr
+    }
+    let last = kfs[kfs.len() - 1]
+    (clamp_zoom(last.zoom), last.pan_x, last.pan_y, last.dolly)
+}

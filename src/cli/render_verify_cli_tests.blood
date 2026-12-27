@@ -712,11 +712,11 @@ test "evaluate_frame_layout tracks luminance changes across zoom and dissolve tr
     ]
 
     let (tl, _) = build_storyboard_timeline(sb)
-    let (_, _, s_dark) = evaluate_frame_layout(sb, tl, 0, 0)
+    let (_, _, s_dark) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, 0, 0)
     // Mid-dissolve at 1.25s (scene 1 starts at 1.0s, dissolve is 0.5s).
-    let (_, _, s_mid) = evaluate_frame_layout(sb, tl, 12, 1_250_000_000)
+    let (_, _, s_mid) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, 12, 1_250_000_000)
     // Settled in bright scene at 1.7s.
-    let (_, _, s_bright) = evaluate_frame_layout(sb, tl, 17, 1_700_000_000)
+    let (_, _, s_bright) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, 17, 1_700_000_000)
 
     assert(s_dark.luminance < s_mid.luminance)
     assert(s_mid.luminance < s_bright.luminance)

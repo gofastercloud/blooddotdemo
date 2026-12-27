@@ -681,3 +681,77 @@ pub fn render_bundle(
         |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
     )?
 }
+
+/// Extracts timed `CaptionCue` entries from a `Storyboard` and compiled `Timeline`.
+pub fn extract_caption_cues(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+) -> Vec<CaptionCue> {
+    let cues: Vec<CaptionCue> = []
+    let cursor_ns: u64 = 0
+    for i in 0..sb.scenes.len() {
+        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
+        if sb.scenes[i].narration is .Some(text) {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() && dur_ns > 0 {
+                cues.push(CaptionCue {
+                    start_ns: cursor_ns,
+                    end_ns: std.u64.saturating_add(cursor_ns, dur_ns),
+                    text: trimmed,
+                })
+            }
+        }
+        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
+    }
+    if cues.is_empty() {
+        if sb.audio.narration is .Some(n) {
+            if n.text is .Some(text) {
+                let trimmed = text.trim()
+                let total_ns = tl.total_duration_ns()
+                if !trimmed.is_empty() && total_ns > 0 {
+                    cues.push(CaptionCue {
+                        start_ns: 0,
+                        end_ns: total_ns,
+                        text: trimmed,
+                    })
+                }
+            }
+        }
+    }
+    cues
+}
+
+/// Formats a `PublishError` with caller-appropriate overwrite flag wording (e.g. `--force` or `--overwrite`).
+pub fn format_publish_error(e: PublishError, overwrite_flag: str) -> str {
+    match e {
+        .EmptyOutputDir => "output_dir must not be empty",
+        .InvalidPath { path, reason } => "invalid path \"${path}\": ${reason}",
+        .PathTraversal { path } => "path traversal rejected: \"${path}\"",
+        .AbsoluteEscape { path } => "out-of-root absolute path rejected: \"${path}\"",
+        .SymlinkEscape { path, resolved } => "symlink escape rejected for \"${path}\" -> \"${resolved}\"",
+        .DuplicateTarget { path } => "duplicate target path: \"${path}\"",
+        .TargetCollision { target_path, .. } => {
+            "refusing to overwrite existing output without ${overwrite_flag}: \"${target_path}\""
+        },
+        .MissingStagedFile { path } => "missing staged file: \"${path}\"",
+        .IoFailure { operation, path, message } => {
+            "I/O failure during ${operation} on \"${path}\": ${message}"
+        },
+    }
+}
+
+/// Formats a `PipelineError` with caller-appropriate overwrite flag wording (e.g. `--force` or `--overwrite`).
+pub fn format_pipeline_error(e: PipelineError, overwrite_flag: str) -> str {
+    match e {
+        .InvalidConfig { reason } => "invalid render configuration: ${reason}",
+        .InvalidCaptionCue { index, reason } => "invalid caption cue ${index}: ${reason}",
+        .FrameRenderFailed { frame_index, message } => "frame f${frame_index} failed: ${message}",
+        .InvalidFrame { reason } => "invalid frame: ${reason}",
+        .Raster(_) => "parallel frame rasterisation failed",
+        .Mux(_) => "media muxing failed",
+        .Publish(pe) => format_publish_error(pe, overwrite_flag),
+        .IoFailure { operation, path, message } => {
+            "I/O failure during ${operation} on \"${path}\": ${message}"
+        },
+    }
+}

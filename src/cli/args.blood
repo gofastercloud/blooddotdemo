@@ -77,6 +77,12 @@ pub enum Command {
         force: bool,
         json: bool,
     },
+    Demo {
+        out_path: str,
+        preset: Option<str>,
+        force: bool,
+        json: bool,
+    },
     Mcp(McpOptions),
 }
 
@@ -88,7 +94,7 @@ pub struct ParseArgsError {
 
 /// Returns the canonical `blood-demo` CLI usage text.
 pub fn format_usage() -> str {
-    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo doctor [--json]\n  blood-demo presets [--json]\n  blood-demo validate <storyboard.json> [--json]\n  blood-demo verify <storyboard.json> [--json]\n  blood-demo inspect <storyboard.json> [--at <selector>] [--pick <x,y>] [--json]\n  blood-demo still <storyboard.json> [--output-dir <dir>] [--at <selector>] [--out <path>] [--overwrite] [--json]\n  blood-demo beats <storyboard.json> [--output-dir <dir>] [--out-dir <subdir>] [--overwrite] [--json]\n  blood-demo sheet <storyboard.json> [--output-dir <dir>] [--out <path>] [--columns <n>] [--overwrite] [--json]\n  blood-demo plan-media <storyboard.json> [--output-dir <dir>] [--out <path>] [--overwrite] [--json]\n  blood-demo render <storyboard.json> [--output-dir <dir>] [--name <bundle>] [--preset <preset>] [--poster-at <selector>] [--no-poster] [--no-vtt] [--no-srt] [--overwrite] [--json]\n  blood-demo scaffold <template> [--out <path>] [--force] [--json]\n  blood-demo mcp [--output-dir <dir>] [--allow-window <id>]... [--allow-app <bundle>]...\n  blood-demo --version | -V | version\n  blood-demo help | --help | -h\n\nTemplates:\n  launch-teaser, saas-walkthrough, cli-showcase, vertical-reel\n"
+    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo doctor [--json]\n  blood-demo presets [--json]\n  blood-demo validate <storyboard.json> [--json]\n  blood-demo verify <storyboard.json> [--json]\n  blood-demo inspect <storyboard.json> [--at <selector>] [--pick <x,y>] [--json]\n  blood-demo still <storyboard.json> [--output-dir <dir>] [--at <selector>] [--out <path>] [--overwrite] [--json]\n  blood-demo beats <storyboard.json> [--output-dir <dir>] [--out-dir <subdir>] [--overwrite] [--json]\n  blood-demo sheet <storyboard.json> [--output-dir <dir>] [--out <path>] [--columns <n>] [--overwrite] [--json]\n  blood-demo plan-media <storyboard.json> [--output-dir <dir>] [--out <path>] [--overwrite] [--json]\n  blood-demo render <storyboard.json> [--output-dir <dir>] [--name <bundle>] [--preset <preset>] [--poster-at <selector>] [--no-poster] [--no-vtt] [--no-srt] [--overwrite] [--json]\n  blood-demo scaffold <template> [--out <path>] [--force] [--json]\n  blood-demo demo [--out <path>] [--preset <name>] [--force] [--json]\n  blood-demo mcp [--output-dir <dir>] [--allow-window <id>]... [--allow-app <bundle>]...\n  blood-demo --version | -V | version\n  blood-demo help | --help | -h\n\nTemplates:\n  launch-teaser, saas-walkthrough, cli-showcase, vertical-reel\n"
 }
 
 priv fn usage_error(reason: str) -> ParseArgsError {
@@ -402,8 +408,8 @@ priv fn parse_render_args(args: Vec<str>) -> Command fails { ParseArgsError } {
             i += 2
         } else if arg == "--preset" {
             let p = require_flag_value(args, i, "--preset")?
-            if p != "web" && p != "master" && p != "social-9x16" && p != "prores" {
-                fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)")
+            let _ = blooddotdemo.encode.DeliveryPreset.parse(p) catch {
+                _ => fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)"),
             }
             preset = .Some(p)
             i += 2
@@ -484,6 +490,44 @@ priv fn parse_scaffold_args(args: Vec<str>) -> Command fails { ParseArgsError } 
     .Scaffold {
         template: template,
         out_path: out_path,
+        force: force,
+        json: json,
+    }
+}
+
+priv fn parse_demo_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let out_path = "blood-demo-launch.mp4"
+    let preset: Option<str> = .None
+    let force = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" {
+            out_path = require_flag_value(args, i, "--out")?
+            i += 2
+        } else if arg == "--preset" {
+            let p = require_flag_value(args, i, "--preset")?
+            let _ = blooddotdemo.encode.DeliveryPreset.parse(p) catch {
+                _ => fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)"),
+            }
+            preset = .Some(p)
+            i += 2
+        } else if arg == "--force" {
+            force = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for demo: ${arg}")
+        } else {
+            fail usage_error("demo accepts no positional arguments, got: ${arg}")
+        }
+    }
+    .Demo {
+        out_path: out_path,
+        preset: preset,
         force: force,
         json: json,
     }
@@ -597,6 +641,9 @@ pub fn parse_args(args: Vec<str>) -> Command fails { ParseArgsError } {
     }
     if cmd == "scaffold" {
         return parse_scaffold_args(args)?
+    }
+    if cmd == "demo" {
+        return parse_demo_args(args)?
     }
     if cmd == "mcp" {
         return parse_mcp_args(args)?

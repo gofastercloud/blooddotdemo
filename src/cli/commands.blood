@@ -352,6 +352,15 @@ pub fn execute_command(
             )
         },
         .Scaffold { template, out_path, force, json } => run_scaffold(template, out_path, force, json),
+        .Demo { out_path, preset, force, json } => {
+            let (code, stdout, stderr) = blooddotdemo.run_demo_cli(blooddotdemo.DemoOptions {
+                out_path: out_path.clone(),
+                preset: preset.clone(),
+                force: force,
+                json: json,
+            })
+            Output { exit_code: code, stdout: stdout, stderr: stderr }
+        },
         .Mcp(options) => run_mcp(options),
     }
 }
