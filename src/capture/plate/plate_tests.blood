@@ -1,0 +1,347 @@
+/// Offline unit tests for PNG decoding, sRGB-to-linear premultiplication,
+/// filesystem/sequence loading, and deterministic `TimedPlateStore` lookups.
+namespace blooddotdemo
+
+priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_eq_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, chunk_type: str, data: [u8]) {
+    let ct = std.bytes.of_str(chunk_type)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(ct.view_of())
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    let crc = std.hash.crc32_from(std.hash.crc32(ct.view_of()), data)
+    out.push_u32_be(crc)
+}
+
+priv fn build_ihdr(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    colour_type: u8,
+    interlace: u8,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13)
+    b.push_u32_be(width)
+    b.push_u32_be(height)
+    b.push_byte(bit_depth)
+    b.push_byte(colour_type)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(interlace)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_png_from_raw(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    colour_type: u8,
+    interlace: u8,
+    plte: [u8],
+    trns: [u8],
+    raw_scanlines: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+
+    let ihdr = build_ihdr(width, height, bit_depth, colour_type, interlace)
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+
+    if plte.len() > 0 {
+        push_chunk(mut out, "PLTE", plte)
+    }
+    if trns.len() > 0 {
+        push_chunk(mut out, "tRNS", trns)
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(raw_scanlines)
+    push_chunk(mut out, "IDAT", compressed.view_of())
+    push_chunk(mut out, "IEND", [])
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_filter_byte(
+    filter_type: u8,
+    raw: u8,
+    left: u8,
+    up: u8,
+    up_left: u8,
+) -> u8 {
+    let pred: u8 = match filter_type {
+        0 => 0,
+        1 => left,
+        2 => up,
+        3 => avg_u8(left, up),
+        _ => paeth_predictor(left, up, up_left),
+    }
+    sub_wrap_u8(raw, pred)
+}
+
+@overflow(wrap)
+priv fn sub_wrap_u8(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+priv fn build_filtered_rgba_png(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+    row_filters: [u8],
+) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * 4
+    let raw = Vec.with_capacity<u8>(h * (row_bytes + 1))
+
+    for y in 0..h {
+        let f = row_filters[y % row_filters.len()]
+        raw.push(f)
+        for i in 0..row_bytes {
+            let cur = pixels[y * row_bytes + i]
+            let left: u8 = if i >= 4 { pixels[y * row_bytes + i - 4] } else { 0 }
+            let up: u8 = if y > 0 { pixels[(y - 1) * row_bytes + i] } else { 0 }
+            let up_left: u8 = if y > 0 && i >= 4 { pixels[(y - 1) * row_bytes + i - 4] } else { 0 }
+            raw.push(encode_filter_byte(f, cur, left, up, up_left))
+        }
+    }
+
+    build_png_from_raw(width, height, 8, 6, 0, [], [], raw.view_of())
+}
+
+test "png decode unfilters all 5 scanline filters and premultiplies srgb to linear" {
+    // 3x5 RGBA image exercising filters 0, 1, 2, 3, 4 on successive rows.
+    let pixels: [u8; 60] = [
+        255, 0, 0, 255,     128, 64, 32, 128,    10, 20, 30, 255,
+        200, 100, 50, 255,  12, 240, 180, 64,    0, 0, 0, 0,
+        90, 180, 250, 200,  40, 80, 120, 255,    255, 255, 255, 255,
+        15, 30, 45, 255,    210, 140, 70, 192,   60, 120, 180, 128,
+        5, 10, 15, 255,     100, 150, 200, 255,  250, 200, 150, 100,
+    ]
+    let filters: [u8; 5] = [0, 1, 2, 3, 4]
+    let png = build_filtered_rgba_png(3, 5, pixels, filters)
+
+    let canvas = decode_png(png.view_of(), PlateLimits.default())?
+    assert(canvas.width == 3)
+    assert(canvas.height == 5)
+    assert(canvas.pixels.len() == 15)
+
+    // Pixel (0, 0): opaque red -> linear (1.0, 0.0, 0.0, 1.0)
+    assert(approx_eq_f32(canvas.pixels[0].r, 1.0, 1e-6))
+    assert(approx_eq_f32(canvas.pixels[0].g, 0.0, 1e-6))
+    assert(approx_eq_f32(canvas.pixels[0].a, 1.0, 1e-6))
+
+    // Pixel (1, 0): (128, 64, 32, 128) -> IEC 61966-2-1 sRGB-to-linear premultiplied by 128/255
+    let a1 = 128.0 / 255.0
+    let exp_r = srgb_to_linear(128.0 / 255.0) * a1
+    let exp_g = srgb_to_linear(64.0 / 255.0) * a1
+    let exp_b = srgb_to_linear(32.0 / 255.0) * a1
+    assert(approx_eq_f32(canvas.pixels[1].r, exp_r, 1e-5))
+    assert(approx_eq_f32(canvas.pixels[1].g, exp_g, 1e-5))
+    assert(approx_eq_f32(canvas.pixels[1].b, exp_b, 1e-5))
+    assert(approx_eq_f32(canvas.pixels[1].a, a1, 1e-5))
+
+    // Pixel (2, 0): (10, 20, 30, 255) -> low sRGB segment (<= 0.04045 -> x / 12.92)
+    assert(approx_eq_f32(canvas.pixels[2].r, (10.0 / 255.0) / 12.92, 1e-5))
+
+    // Pixel (2, 4) on Paeth-filtered row 4: (250, 200, 150, 100)
+    let a_last = 100.0 / 255.0
+    assert(approx_eq_f32(canvas.pixels[14].r, srgb_to_linear(250.0 / 255.0) * a_last, 1e-5))
+    assert(approx_eq_f32(canvas.pixels[14].a, a_last, 1e-5))
+}
+
+test "png decode supports greyscale, rgb, indexed plte+trns, greyscale+alpha, and 16-bit" {
+    // Colour type 0: 2x1 8-bit greyscale with tRNS key = 0
+    let raw_g: [u8; 3] = [0, 0, 255]
+    let trns_g: [u8; 2] = [0, 0]
+    let png_g = build_png_from_raw(2, 1, 8, 0, 0, [], trns_g, raw_g)
+    let c_g = decode_png(png_g.view_of(), PlateLimits.default())?
+    assert(approx_eq_f32(c_g.pixels[0].a, 0.0, 1e-6))
+    assert(approx_eq_f32(c_g.pixels[1].r, 1.0, 1e-6))
+    assert(approx_eq_f32(c_g.pixels[1].a, 1.0, 1e-6))
+
+    // Colour type 2: 2x1 8-bit RGB with tRNS key = (1, 2, 3)
+    let raw_rgb: [u8; 7] = [0, 1, 2, 3, 255, 0, 128]
+    let trns_rgb: [u8; 6] = [0, 1, 0, 2, 0, 3]
+    let png_rgb = build_png_from_raw(2, 1, 8, 2, 0, [], trns_rgb, raw_rgb)
+    let c_rgb = decode_png(png_rgb.view_of(), PlateLimits.default())?
+    assert(approx_eq_f32(c_rgb.pixels[0].a, 0.0, 1e-6))
+    assert(approx_eq_f32(c_rgb.pixels[1].r, 1.0, 1e-6))
+    assert(approx_eq_f32(c_rgb.pixels[1].g, 0.0, 1e-6))
+
+    // Colour type 3: 2x1 8-bit indexed PLTE + tRNS
+    let plte: [u8; 6] = [255, 0, 0, 0, 255, 0]
+    let trns_idx: [u8; 1] = [128]
+    let raw_idx: [u8; 3] = [0, 0, 1]
+    let png_idx = build_png_from_raw(2, 1, 8, 3, 0, plte, trns_idx, raw_idx)
+    let c_idx = decode_png(png_idx.view_of(), PlateLimits.default())?
+    assert(approx_eq_f32(c_idx.pixels[0].r, 128.0 / 255.0, 1e-5))
+    assert(approx_eq_f32(c_idx.pixels[0].a, 128.0 / 255.0, 1e-5))
+    assert(approx_eq_f32(c_idx.pixels[1].g, 1.0, 1e-6))
+    assert(approx_eq_f32(c_idx.pixels[1].a, 1.0, 1e-6))
+
+    // Colour type 4: 1x1 8-bit greyscale + alpha
+    let raw_ga: [u8; 3] = [0, 255, 128]
+    let png_ga = build_png_from_raw(1, 1, 8, 4, 0, [], [], raw_ga)
+    let c_ga = decode_png(png_ga.view_of(), PlateLimits.default())?
+    assert(approx_eq_f32(c_ga.pixels[0].r, 128.0 / 255.0, 1e-5))
+    assert(approx_eq_f32(c_ga.pixels[0].a, 128.0 / 255.0, 1e-5))
+
+    // Colour type 6: 1x1 16-bit RGBA
+    let raw_16: [u8; 9] = [0, 255, 255, 0, 0, 0, 0, 255, 255]
+    let png_16 = build_png_from_raw(1, 1, 16, 6, 0, [], [], raw_16)
+    let c_16 = decode_png(png_16.view_of(), PlateLimits.default())?
+    assert(approx_eq_f32(c_16.pixels[0].r, 1.0, 1e-5))
+    assert(approx_eq_f32(c_16.pixels[0].g, 0.0, 1e-5))
+    assert(approx_eq_f32(c_16.pixels[0].a, 1.0, 1e-5))
+}
+
+test "timed plate store arbitrary-order sample_at and bracket_at scrubbing" {
+    let p0 = build_filtered_rgba_png(1, 1, [255, 0, 0, 255], [0])
+    let p1 = build_filtered_rgba_png(1, 1, [0, 255, 0, 255], [0])
+    let p2 = build_filtered_rgba_png(1, 1, [0, 0, 255, 255], [0])
+
+    let bufs = Vec.new<Vec<u8>>()
+    bufs.push(move p0)
+    bufs.push(move p1)
+    bufs.push(move p2)
+
+    let ts: [u64; 3] = [100, 200, 400]
+    let store = load_sequence_bytes_timed(bufs, ts, 2.0, PlateLimits.default())?
+    assert(TimedPlateStore.len(store) == 3)
+    assert(TimedPlateStore.duration_ns(store) == 300)
+
+    // Scrub backwards and forwards arbitrarily; results must be identical and pure.
+    let b_after = TimedPlateStore.bracket_at(store, 999)?
+    assert(b_after.prev_index == 2 && b_after.next_index == 2 && b_after.alpha == 0.0)
+    let s_after = TimedPlateStore.sample_at(store, 999)?
+    assert(s_after.t_ns == 400 && approx_eq_f32(s_after.canvas.pixels[0].b, 1.0, 1e-6))
+
+    let b_before = TimedPlateStore.bracket_at(store, 0)?
+    assert(b_before.prev_index == 0 && b_before.next_index == 0 && b_before.alpha == 0.0)
+    let s_before = TimedPlateStore.sample_at(store, 0)?
+    assert(s_before.t_ns == 100 && approx_eq_f32(s_before.canvas.pixels[0].r, 1.0, 1e-6))
+
+    // Tie at midpoint 150 between 100 and 200 breaks deterministically to earlier frame (100).
+    let b_mid = TimedPlateStore.bracket_at(store, 150)?
+    assert(b_mid.prev_index == 0 && b_mid.next_index == 1 && approx_eq_f64(b_mid.alpha, 0.5, 1e-9))
+    let s_mid = TimedPlateStore.sample_at(store, 150)?
+    assert(s_mid.t_ns == 100)
+
+    // Closer to next frame: 350 is 150 away from 200, 50 away from 400.
+    let b_hi = TimedPlateStore.bracket_at(store, 350)?
+    assert(b_hi.prev_index == 1 && b_hi.next_index == 2 && approx_eq_f64(b_hi.alpha, 0.75, 1e-9))
+    let s_hi = TimedPlateStore.sample_at(store, 350)?
+    assert(s_hi.t_ns == 400)
+}
+
+test "memfs loader reads static logo and sorts sequence paths onto fps schedule" {
+    provide { std.sys.MemFs() } {
+        let logo = build_filtered_rgba_png(1, 1, [255, 255, 255, 255], [0])
+        let f1 = build_filtered_rgba_png(1, 1, [255, 0, 0, 255], [0])
+        let f2 = build_filtered_rgba_png(1, 1, [0, 255, 0, 255], [0])
+        let f3 = build_filtered_rgba_png(1, 1, [0, 0, 255, 255], [0])
+
+        std.sys.Fs.make_dir_all("plates/seq")?
+        std.sys.Fs.write("plates/logo.png", logo)?
+        std.sys.Fs.write("plates/seq/002.png", f2)?
+        std.sys.Fs.write("plates/seq/001.png", f1)?
+        std.sys.Fs.write("plates/seq/003.png", f3)?
+
+        let static_store = load_static_file("plates/logo.png", 2.0, PlateLimits.default())?
+        assert(TimedPlateStore.len(static_store) == 1)
+        let sf = TimedPlateStore.sample_at(static_store, 123_456)?
+        assert(sf.dpr == 2.0 && approx_eq_f32(sf.canvas.pixels[0].r, 1.0, 1e-6))
+
+        // Unsorted input paths must be sorted lexicographically (001, 002, 003).
+        let paths: Vec<str> = ["plates/seq/003.png", "plates/seq/001.png", "plates/seq/002.png"]
+        let seq_store = load_sequence_files_fps(paths, 1.0, 10.0, PlateLimits.default())?
+        assert(TimedPlateStore.len(seq_store) == 3)
+        let frame0 = TimedPlateStore.frame_at(seq_store, 0)?
+        let frame1 = TimedPlateStore.frame_at(seq_store, 1)?
+        let frame2 = TimedPlateStore.frame_at(seq_store, 2)?
+        assert(frame0.t_ns == 0 && approx_eq_f32(frame0.canvas.pixels[0].r, 1.0, 1e-6))
+        assert(frame1.t_ns == 100_000_000 && approx_eq_f32(frame1.canvas.pixels[0].g, 1.0, 1e-6))
+        assert(frame2.t_ns == 200_000_000 && approx_eq_f32(frame2.canvas.pixels[0].b, 1.0, 1e-6))
+    }
+}
+
+test "fail-closed rejection of traversal paths, bad inputs, crc, bombs, and caps" {
+    let valid = build_filtered_rgba_png(2, 2, [
+        255, 0, 0, 255,  0, 255, 0, 255,
+        0, 0, 255, 255,  255, 255, 255, 255,
+    ], [0])
+
+    // Path validation
+    assert(try { validate_plate_path("")?; false } catch { err => err == PlateError.EmptyPath })
+    assert(try { validate_plate_path("../secret.png")?; false } catch { err => err == PlateError.PathTraversal })
+    assert(try { validate_plate_path("a/b/../c.png")?; false } catch { err => err == PlateError.PathTraversal })
+    assert(try { validate_plate_path("a\\..\\c.png")?; false } catch { err => err == PlateError.PathTraversal })
+    assert(try { validate_plate_path("bad\0.png")?; false } catch { err => err == PlateError.NulByteInPath })
+
+    // Non-positive DPR / FPS
+    assert(try { load_png_bytes(valid.view_of(), 0.0, 0, PlateLimits.default())?; false } catch { err => err == PlateError.InvalidDpr })
+    assert(try { load_png_bytes(valid.view_of(), -1.0, 0, PlateLimits.default())?; false } catch { err => err == PlateError.InvalidDpr })
+    let bufs_fps = Vec.new<Vec<u8>>()
+    bufs_fps.push(valid.clone())
+    assert(try { load_sequence_bytes_fps(bufs_fps, 1.0, 0.0, PlateLimits.default())?; false } catch { err => err == PlateError.InvalidFps })
+
+    // Oversized dimensions and decoded byte budget caps
+    let tight_dim = PlateLimits {
+        max_width: 1,
+        max_height: 1,
+        max_frames: 10,
+        max_compressed_bytes: 1024,
+        max_decoded_bytes: 1024,
+    }
+    assert(try { decode_png(valid.view_of(), tight_dim)?; false } catch { err => err == PlateError.ExceedsLimits })
+
+    let tight_mem = PlateLimits {
+        max_width: 16,
+        max_height: 16,
+        max_frames: 10,
+        max_compressed_bytes: 4096,
+        max_decoded_bytes: 32,
+    }
+    assert(try { decode_png(valid.view_of(), tight_mem)?; false } catch { err => err == PlateError.ExceedsLimits })
+
+    // Decompression bomb: valid 1x1 IHDR expects 5 raw bytes, but IDAT inflates to 2000 bytes
+    let bomb_raw = Vec.filled<u8>(2000, 0)
+    let bomb_png = build_png_from_raw(1, 1, 8, 6, 0, [], [], bomb_raw.view_of())
+    assert(try { decode_png(bomb_png.view_of(), PlateLimits.default())?; false } catch { err => err == PlateError.DecompressionBomb })
+
+    // Bad CRC
+    let bad_crc = valid.clone()
+    bad_crc[bad_crc.len() - 1] = bad_crc[bad_crc.len() - 1] ^ 0xFF
+    assert(try { decode_png(bad_crc.view_of(), PlateLimits.default())?; false } catch { err => err == PlateError.BadCrc })
+
+    // Bad signature and truncated data
+    let bad_sig = valid.clone()
+    bad_sig[0] = 0
+    assert(try { decode_png(bad_sig.view_of(), PlateLimits.default())?; false } catch { err => err == PlateError.InvalidSignature })
+    assert(try { decode_png(valid.view_of()[0..12], PlateLimits.default())?; false } catch { err => err == PlateError.TruncatedData })
+
+    // Interlaced PNG rejected
+    let interlaced = build_png_from_raw(1, 1, 8, 6, 1, [], [], [0, 0, 0, 0, 255])
+    assert(try { decode_png(interlaced.view_of(), PlateLimits.default())?; false } catch { err => err == PlateError.InterlacedUnsupported })
+
+    // Missing palette for colour type 3
+    let missing_plte = build_png_from_raw(1, 1, 8, 3, 0, [], [], [0, 0])
+    assert(try { decode_png(missing_plte.view_of(), PlateLimits.default())?; false } catch { err => err == PlateError.MissingPalette })
+
+    // Non-monotonic timestamps rejected
+    let seq_bad = Vec.new<Vec<u8>>()
+    seq_bad.push(valid.clone())
+    seq_bad.push(valid.clone())
+    let bad_ts: [u64; 2] = [100, 100]
+    assert(try { load_sequence_bytes_timed(seq_bad, bad_ts, 1.0, PlateLimits.default())?; false } catch { err => err == PlateError.NonMonotonicTimestamp })
+}

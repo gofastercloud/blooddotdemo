@@ -1,0 +1,239 @@
+/// Local PNG/logo and deterministic image-sequence ingestion into `TimedPlateStore`.
+///
+/// Validates paths, DPR, FPS, and `PlateLimits` fail-closed before reading
+/// regular files via `std.sys.Fs.read_regular_bounded` or decoding PNG byte
+/// slices.
+namespace blooddotdemo
+
+/// Validates a filesystem plate path fail-closed, rejecting empty strings,
+/// embedded NUL bytes, and `..` path-traversal segments.
+pub fn validate_plate_path(path: str) fails { PlateError } {
+    if path.is_empty() {
+        fail .EmptyPath
+    }
+    let raw = std.bytes.of_str(path)
+    let len = raw.len()
+    let seg_start: u64 = 0
+    for i in 0..=len {
+        if i < len && raw[i] == 0 {
+            fail .NulByteInPath
+        }
+        let is_sep = i == len || raw[i] == 47 || raw[i] == 92
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && raw[seg_start] == 46 && raw[seg_start + 1] == 46 {
+                fail .PathTraversal
+            }
+            seg_start = i + 1
+        }
+    }
+}
+
+priv fn validate_dpr(dpr: f32) fails { PlateError } {
+    if !std.f32.is_finite(dpr) || dpr <= 0.0 {
+        fail .InvalidDpr
+    }
+}
+
+priv fn validate_fps(fps: f64) fails { PlateError } {
+    if !std.f64.is_finite(fps) || fps <= 0.0 {
+        fail .InvalidFps
+    }
+}
+
+priv fn frame_timestamp_ns(index: u64, fps: f64) -> u64 fails { PlateError } {
+    validate_fps(fps)?
+    if index == 0 {
+        return 0
+    }
+    let ns_f = (index.to_f64() * 1_000_000_000.0) / fps
+    if !std.f64.is_finite(ns_f) || ns_f < 0.0 || ns_f > 18_446_744_073_709_551_615.0 {
+        fail .InvalidFps
+    }
+    std.f64.round(ns_f).to_u64()
+}
+
+priv fn build_fps_timestamps(count: u64, fps: f64) -> Vec<u64> fails { PlateError } {
+    validate_fps(fps)?
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let t_ns = frame_timestamp_ns(i, fps)?
+        if i > 0 && t_ns <= out[i - 1] {
+            fail .NonMonotonicTimestamp
+        }
+        out.push(t_ns)
+    }
+    out
+}
+
+priv fn validate_timestamps(timestamps_ns: [u64], expected_len: u64) fails { PlateError } {
+    if timestamps_ns.len() != expected_len {
+        fail .InvalidDimensions
+    }
+    for i in 1..timestamps_ns.len() {
+        if timestamps_ns[i] <= timestamps_ns[i - 1] {
+            fail .NonMonotonicTimestamp
+        }
+    }
+}
+
+priv fn read_plate_bytes(
+    path: str,
+    limits: PlateLimits,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { PlateError } {
+    validate_plate_path(path)?
+    PlateLimits.validate(limits)?
+    try {
+        std.sys.Fs.read_regular_bounded(path, limits.max_compressed_bytes)?
+    } catch {
+        err => fail .IoFailed(std.text.show(err)),
+    }
+}
+
+/// Decodes an in-memory PNG byte slice into a validated `PlateFrame`.
+pub fn load_png_bytes(
+    bytes: [u8],
+    dpr: f32,
+    t_ns: u64,
+    limits: PlateLimits,
+) -> PlateFrame fails { PlateError } {
+    validate_dpr(dpr)?
+    let canvas = decode_png(bytes, limits)?
+    PlateFrame.new(move canvas, dpr, t_ns)?
+}
+
+/// Loads a single-frame static PNG plate (e.g. logo or still) from memory
+/// into an immutable `TimedPlateStore` at `t_ns = 0`.
+pub fn load_static_bytes(
+    bytes: [u8],
+    dpr: f32,
+    limits: PlateLimits,
+) -> TimedPlateStore fails { PlateError } {
+    let frame = load_png_bytes(bytes, dpr, 0, limits)?
+    let frames = Vec.with_capacity<PlateFrame>(1)
+    frames.push(move frame)
+    TimedPlateStore.from_frames(move frames, limits)?
+}
+
+/// Loads an ordered sequence of in-memory PNG byte buffers onto a fixed
+/// frame-rate schedule (`fps > 0`).
+pub fn load_sequence_bytes_fps(
+    frames_bytes: Vec<Vec<u8>>,
+    dpr: f32,
+    fps: f64,
+    limits: PlateLimits,
+) -> TimedPlateStore fails { PlateError } {
+    let timestamps = build_fps_timestamps(frames_bytes.len(), fps)?
+    load_sequence_bytes_timed(frames_bytes, timestamps.view_of(), dpr, limits)?
+}
+
+/// Loads an ordered sequence of in-memory PNG byte buffers using explicit
+/// strictly monotonic `timestamps_ns`.
+pub fn load_sequence_bytes_timed(
+    frames_bytes: Vec<Vec<u8>>,
+    timestamps_ns: [u64],
+    dpr: f32,
+    limits: PlateLimits,
+) -> TimedPlateStore fails { PlateError } {
+    PlateLimits.validate(limits)?
+    validate_dpr(dpr)?
+    if frames_bytes.is_empty() {
+        fail .EmptyStore
+    }
+    if frames_bytes.len() > limits.max_frames {
+        fail .ExceedsLimits
+    }
+    validate_timestamps(timestamps_ns, frames_bytes.len())?
+
+    let frames = Vec.with_capacity<PlateFrame>(frames_bytes.len())
+    let total_decoded: u64 = 0
+    for i in 0..frames_bytes.len() {
+        let frame = load_png_bytes(frames_bytes[i].view_of(), dpr, timestamps_ns[i], limits)?
+        let frame_bytes = PlateFrame.decoded_bytes(frame)?
+        if frame_bytes > limits.max_decoded_bytes - total_decoded {
+            fail .ExceedsLimits
+        }
+        total_decoded += frame_bytes
+        frames.push(move frame)
+    }
+    TimedPlateStore.from_frames(move frames, limits)?
+}
+
+/// Reads and decodes a single PNG file via `std.sys.Fs` into a `PlateFrame`.
+pub fn load_png_file(
+    path: str,
+    dpr: f32,
+    t_ns: u64,
+    limits: PlateLimits,
+) -> PlateFrame needs { std.sys.Fs } fails { PlateError } {
+    validate_dpr(dpr)?
+    let bytes = read_plate_bytes(path, limits)?
+    load_png_bytes(bytes.view_of(), dpr, t_ns, limits)?
+}
+
+/// Reads and decodes a single static PNG plate (logo/still) via `std.sys.Fs`
+/// into an immutable `TimedPlateStore` at `t_ns = 0`.
+pub fn load_static_file(
+    path: str,
+    dpr: f32,
+    limits: PlateLimits,
+) -> TimedPlateStore needs { std.sys.Fs } fails { PlateError } {
+    let frame = load_png_file(path, dpr, 0, limits)?
+    let frames = Vec.with_capacity<PlateFrame>(1)
+    frames.push(move frame)
+    TimedPlateStore.from_frames(move frames, limits)?
+}
+
+/// Sorts `paths` lexicographically, reads each PNG via `std.sys.Fs`, and maps
+/// the sequence onto a fixed frame-rate schedule (`fps > 0`).
+pub fn load_sequence_files_fps(
+    paths: Vec<str>,
+    dpr: f32,
+    fps: f64,
+    limits: PlateLimits,
+) -> TimedPlateStore needs { std.sys.Fs } fails { PlateError } {
+    PlateLimits.validate(limits)?
+    validate_dpr(dpr)?
+    if paths.is_empty() {
+        fail .EmptyStore
+    }
+    if paths.len() > limits.max_frames {
+        fail .ExceedsLimits
+    }
+    let sorted = paths.clone()
+    sorted.sort()
+    let timestamps = build_fps_timestamps(sorted.len(), fps)?
+    load_sequence_files_timed(sorted, timestamps.view_of(), dpr, limits)?
+}
+
+/// Reads each PNG in `paths` via `std.sys.Fs` and pairs them 1-to-1 with
+/// explicit strictly monotonic `timestamps_ns` into an immutable `TimedPlateStore`.
+pub fn load_sequence_files_timed(
+    paths: Vec<str>,
+    timestamps_ns: [u64],
+    dpr: f32,
+    limits: PlateLimits,
+) -> TimedPlateStore needs { std.sys.Fs } fails { PlateError } {
+    PlateLimits.validate(limits)?
+    validate_dpr(dpr)?
+    if paths.is_empty() {
+        fail .EmptyStore
+    }
+    if paths.len() > limits.max_frames {
+        fail .ExceedsLimits
+    }
+    validate_timestamps(timestamps_ns, paths.len())?
+
+    let frames = Vec.with_capacity<PlateFrame>(paths.len())
+    let total_decoded: u64 = 0
+    for i in 0..paths.len() {
+        let frame = load_png_file(paths[i], dpr, timestamps_ns[i], limits)?
+        let frame_bytes = PlateFrame.decoded_bytes(frame)?
+        if frame_bytes > limits.max_decoded_bytes - total_decoded {
+            fail .ExceedsLimits
+        }
+        total_decoded += frame_bytes
+        frames.push(move frame)
+    }
+    TimedPlateStore.from_frames(move frames, limits)?
+}
