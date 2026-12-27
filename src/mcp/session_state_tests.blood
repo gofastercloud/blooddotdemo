@@ -1,0 +1,251 @@
+/// Unit tests for `DemoSession` store, typed dotted-path mutator, bounded
+/// undo stack, deterministic LRU eviction, and confined `open_from_root`.
+namespace blooddotdemo.mcp
+
+priv fn card_storyboard_json(title: str) -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"${title}\",\"scenes\":[{\"kind\":{\"type\":\"card\",\"title\":\"Intro\",\"subtitle\":\"Sub\",\"badge\":\"v1\",\"body\":\"Hello\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0}]}]}"
+}
+
+priv fn multi_kind_storyboard_json() -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Multi\",\"scenes\":[{\"kind\":{\"type\":\"card\",\"title\":\"Intro\",\"subtitle\":\"S\",\"badge\":\"B\",\"body\":\"Body\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0},{\"at_beat\":2.0,\"zoom\":1.5}]},{\"kind\":{\"type\":\"browser\",\"url\":\"https://example.com\"},\"duration_beats\":4.0},{\"kind\":{\"type\":\"terminal\",\"command\":\"blood test\"},\"duration_beats\":4.0}]}"
+}
+
+priv fn assert_sorted(items: Vec<str>) {
+    for i in 1..items.len() {
+        assert(items[i - 1] <= items[i])
+    }
+}
+
+priv fn tiny_png_bytes() -> Vec<u8> {
+    let frame = blooddotdemo.render.SrgbFrame {
+        width: 2,
+        height: 2,
+        pixels: [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    }
+    blooddotdemo.render.encode_png(frame)
+}
+
+test "open_inline and typed dotted-path set_field across root, scene, stage, camera, and kind fields" {
+    let store = SessionStore.default()
+    assert(store.limits.max_concurrent_sessions == 8)
+    assert(store.limits.max_session_memory_bytes == 67_108_864)
+    assert(store.limits.max_undo_depth == 64)
+
+    let sid = store.open_inline(multi_kind_storyboard_json())?
+    assert(store.len() == 1)
+
+    // Root mutations
+    store.set_field(sid, "theme", "\"catppuccin\"")?
+    store.set_field(sid, "title", "\"Updated\"")?
+    store.set_field(sid, "export", "\"master\"")?
+    store.set_field(sid, "canvas.width", "1280")?
+    store.set_field(sid, "canvas.height", "720")?
+    store.set_field(sid, "canvas.fps", "30")?
+    store.set_field(sid, "beat_grid.bpm", "140.0")?
+
+    // Both scene[i] and scenes[i] aliases, stage.*, camera.*, camera[k].*, and active SceneKind fields
+    store.set_field(sid, "scene[0].duration_beats", "6.0")?
+    store.set_field(sid, "scenes[0].stage.device", "\"macbook_pro\"")?
+    store.set_field(sid, "scene[0].stage.elevation", "32.0")?
+    store.set_field(sid, "scenes[0].camera.zoom", "1.25")?
+    store.set_field(sid, "scene[0].camera[1].pan_x", "0.25")?
+    store.set_field(sid, "scene[0].title", "\"New Intro\"")?
+    store.set_field(sid, "scenes[0].subtitle", "\"New Sub\"")?
+    store.set_field(sid, "scene[0].badge", "null")?
+    store.set_field(sid, "scene[0].body", "\"Updated body\"")?
+    store.set_field(sid, "scenes[1].url", "\"https://blood-lang.org\"")?
+    store.set_field(sid, "scene[2].command", "\"blood check\"")?
+
+    let s = store.get(sid)?
+    assert(s.revision == 19)
+    assert(s.storyboard.theme == .Catppuccin)
+    assert(s.storyboard.title == .Some("Updated"))
+    assert(s.storyboard.export == .Master)
+    assert(s.storyboard.canvas.width == 1280)
+    assert(s.storyboard.canvas.height == 720)
+    assert(s.storyboard.canvas.fps == 30)
+    assert(s.storyboard.beat_grid.bpm == 140.0)
+    assert(s.storyboard.scenes[0].duration_beats == 6.0)
+    assert(s.storyboard.scenes[0].stage.device == .MacbookPro)
+    assert(s.storyboard.scenes[0].stage.elevation == 32.0)
+    assert(s.storyboard.scenes[0].camera[0].zoom == 1.25)
+    assert(s.storyboard.scenes[0].camera[1].pan_x == 0.25)
+    assert(s.storyboard.scenes[0].kind is .Card { title: "New Intro", subtitle: .Some("New Sub"), badge: .None, body: .Some("Updated body") })
+    assert(s.storyboard.scenes[1].kind is .Browser { url: "https://blood-lang.org", .. })
+    assert(s.storyboard.scenes[2].kind is .Terminal { command: .Some("blood check"), .. })
+}
+
+test "InvalidField returns lexicographically sorted valid_fields and preserves atomicity" {
+    let store = SessionStore.default()
+    let sid = store.open_inline(multi_kind_storyboard_json())?
+    let before_rev = store.get(sid)?.revision
+    let before_sb = store.get(sid)?.storyboard.clone()
+
+    // Unknown root field
+    let r_root = try store.set_field(sid, "nonexistent", "\"x\"")
+    assert(r_root is .Err(.InvalidField { .. }))
+    if r_root is .Err(.InvalidField { path: _, reason: _, valid_fields }) {
+        assert(!valid_fields.is_empty())
+        assert_sorted(valid_fields)
+    }
+
+    // Inactive SceneKind field (url on Card scene 0)
+    let r_kind = try store.set_field(sid, "scene[0].url", "\"https://nope\"")
+    assert(r_kind is .Err(.InvalidField { .. }))
+    if r_kind is .Err(.InvalidField { path: _, reason: _, valid_fields }) {
+        assert(valid_fields.contains("title"))
+        assert(!valid_fields.contains("url"))
+        assert_sorted(valid_fields)
+    }
+
+    // Unknown stage and camera subfields
+    let r_stage = try store.set_field(sid, "scene[0].stage.bogus", "1")
+    assert(r_stage is .Err(.InvalidField { .. }))
+    if r_stage is .Err(.InvalidField { path: _, reason: _, valid_fields }) {
+        assert_sorted(valid_fields)
+    }
+
+    let r_cam = try store.set_field(sid, "scene[0].camera[0].bogus", "1")
+    assert(r_cam is .Err(.InvalidField { .. }))
+    if r_cam is .Err(.InvalidField { path: _, reason: _, valid_fields }) {
+        assert_sorted(valid_fields)
+    }
+
+    // Out-of-bounds index, type mismatch, and validation failure leave state untouched
+    assert((try store.set_field(sid, "scene[99].title", "\"x\"")) is .Err(.InvalidValue { .. }))
+    assert((try store.set_field(sid, "canvas.width", "\"not_a_number\"")) is .Err(.InvalidValue { .. }))
+    assert((try store.set_field(sid, "canvas.width", "99999")) is .Err(.ValidationFailed { .. }))
+
+    let after = store.get(sid)?
+    assert(after.revision == before_rev)
+    assert(after.undo_stack.is_empty())
+    assert(after.storyboard == before_sb)
+}
+
+test "undo stack respects max_undo_depth = 64 and fails closed with NothingToUndo" {
+    let store = SessionStore.default()
+    let sid = store.open_inline(card_storyboard_json("Init"))?
+    assert((try store.undo(sid)) is .Err(.NothingToUndo { .. }))
+
+    // Push 70 edits; stack should cap at 64 (snapshots 6..69).
+    for i in 1..=70 {
+        store.set_field(sid, "title", "\"Step ${i}\"")?
+    }
+    assert(store.get(sid)?.undo_stack.len() == 64)
+    assert(store.get(sid)?.storyboard.title == .Some("Step 70"))
+
+    // Undo all 64 available steps -> lands on Step 6, then fails with NothingToUndo.
+    for _ in 0..64 {
+        store.undo(sid)?
+    }
+    assert(store.get(sid)?.storyboard.title == .Some("Step 6"))
+    assert(store.get(sid)?.undo_stack.is_empty())
+    assert((try store.undo(sid)) is .Err(.NothingToUndo { .. }))
+}
+
+test "LRU eviction enforces max_concurrent_sessions = 8 and touch updates recency" {
+    let store = SessionStore.default()
+    let ids: Vec<str> = []
+    for i in 0..8 {
+        ids.push(store.open_inline(card_storyboard_json("S${i}"))?)
+    }
+    assert(store.len() == 8)
+
+    // Touch session 0 so session 1 becomes the least-recently-used.
+    store.touch(ids[0])?
+
+    let s8 = store.open_inline(card_storyboard_json("S8"))?
+    assert(store.len() == 8)
+    assert((try store.get(ids[0])) is .Ok(_))
+    assert((try store.get(ids[1])) is .Err(.SessionNotFound { .. }))
+    assert((try store.get(s8)) is .Ok(_))
+
+    // Explicit close removes session.
+    store.close(s8)?
+    assert(store.len() == 7)
+    assert((try store.get(s8)) is .Err(.SessionNotFound { .. }))
+}
+
+test "LRU eviction enforces byte budget and rejects oversized single session" {
+    let probe = SessionStore.default()
+    let probe_id = probe.open_inline(card_storyboard_json("Probe"))?
+    let one_size = probe.get(probe_id)?.memory_bytes
+
+    // Budget fits 2 sessions, forces eviction on 3rd.
+    let limits = SessionLimits {
+        max_concurrent_sessions: 8,
+        max_session_memory_bytes: one_size * 2 + 10,
+        max_undo_depth: 64,
+    }
+    let store = SessionStore.new(limits)?
+    let a = store.open_inline(card_storyboard_json("A"))?
+    let b = store.open_inline(card_storyboard_json("B"))?
+    assert(store.len() == 2)
+    let c = store.open_inline(card_storyboard_json("C"))?
+    assert(store.len() == 2)
+    assert((try store.get(a)) is .Err(.SessionNotFound { .. }))
+    assert((try store.get(b)) is .Ok(_))
+    assert((try store.get(c)) is .Ok(_))
+    assert(store.total_memory_bytes() <= limits.max_session_memory_bytes)
+
+    // Single session exceeding total budget fails closed without evicting b or c.
+    let tiny = SessionLimits {
+        max_concurrent_sessions: 8,
+        max_session_memory_bytes: 64,
+        max_undo_depth: 64,
+    }
+    let tiny_store = SessionStore.new(tiny)?
+    assert((try tiny_store.open_inline(card_storyboard_json("TooBig"))) is .Err(.MemoryBudgetExceeded { .. }))
+    assert(tiny_store.len() == 0)
+}
+
+priv fn check_open_from_root_and_confinement(root_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, ConfinementError, SessionError } {
+    let out_dir = "${root_dir}/out"
+    let outside_dir = "${root_dir}/outside"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+
+    let png = tiny_png_bytes()
+    std.sys.Fs.write_atomic("${outside_dir}/secret.png", png.view_of())?
+    std.sys.Fs.write_atomic("${outside_dir}/secret.json", std.bytes.of_str(card_storyboard_json("Secret")).view_of())?
+    std.sys.Fs.symlink("${outside_dir}/secret.json", "${out_dir}/escape.json")?
+    std.sys.Fs.symlink("${outside_dir}/secret.png", "${out_dir}/escape_plate.png")?
+
+    let root = OutputRoot.new(out_dir)?
+    let _ = root.write_file_atomic("plates/hero.png", png.view_of(), false)?
+    let sb_ok = "{\"schema\":\"blood.demo/v2\",\"title\":\"WithPlate\",\"scenes\":[{\"kind\":{\"type\":\"plate\",\"path\":\"plates/hero.png\"},\"duration_beats\":4.0}]}"
+    let _ = root.write_text_atomic("demo.json", sb_ok, false)?
+
+    let sb_trav_plate = "{\"schema\":\"blood.demo/v2\",\"scenes\":[{\"kind\":{\"type\":\"plate\",\"path\":\"../outside/secret.png\"},\"duration_beats\":4.0}]}"
+    let _ = root.write_text_atomic("trav_plate.json", sb_trav_plate, false)?
+
+    let sb_sym_plate = "{\"schema\":\"blood.demo/v2\",\"scenes\":[{\"kind\":{\"type\":\"plate\",\"path\":\"escape_plate.png\"},\"duration_beats\":4.0}]}"
+    let _ = root.write_text_atomic("sym_plate.json", sb_sym_plate, false)?
+
+    let store = SessionStore.default()
+    let sid = store.open_from_root(root, "demo.json")?
+    let s = store.get(sid)?
+    assert(s.source_path == .Some("demo.json"))
+    assert(s.plates.len() == 1)
+    assert(s.plates[0].store.len() == 1)
+
+    // Reject storyboard path traversal & symlink escape
+    assert((try store.open_from_root(root, "../outside/secret.json")) is .Err(.ConfinementFailed { error: .PathTraversal { .. } }))
+    assert((try store.open_from_root(root, "escape.json")) is .Err(.ConfinementFailed { error: .SymlinkEscape { .. } }))
+
+    // Reject plate path traversal & symlink escape inside storyboard
+    assert((try store.open_from_root(root, "trav_plate.json")) is .Err(.ConfinementFailed { error: .PathTraversal { .. } }))
+    assert((try store.open_from_root(root, "sym_plate.json")) is .Err(.ConfinementFailed { error: .SymlinkEscape { .. } }))
+}
+
+test "open_from_root loads confined plates and rejects traversal and symlink escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-sess-")?
+        let res: Option<()> = try check_open_from_root_and_confinement(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
