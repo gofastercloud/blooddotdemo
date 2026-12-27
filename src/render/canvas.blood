@@ -108,6 +108,18 @@ priv fn rgba_sanitise(c: LinearRgba) -> LinearRgba {
     rgba_new(c.r, c.g, c.b, c.a)
 }
 
+/// Linearly interpolates between premultiplied `a` and `b` by `t` clamped to `[0.0, 1.0]`.
+priv fn rgba_lerp(a: LinearRgba, b: LinearRgba, t: f32) -> LinearRgba {
+    let k = clamp_unit(t)
+    let inv_k = 1.0 - k
+    rgba_new(
+        a.r * inv_k + b.r * k,
+        a.g * inv_k + b.g * k,
+        a.b * inv_k + b.b * k,
+        a.a * inv_k + b.a * k,
+    )
+}
+
 /// Scales all premultiplied channels by a coverage factor clamped to `[0.0, 1.0]`.
 priv fn rgba_scale(c: LinearRgba, factor: f32) -> LinearRgba {
     let k = clamp_unit(factor)
@@ -197,16 +209,34 @@ priv fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> Linear
     }
 }
 
-/// Allocates a `width x height` linear canvas initialised to transparent black.
-priv fn canvas_new(width: u64, height: u64) -> LinearCanvas {
-    if width == 0 || height == 0 {
-        return LinearCanvas {
-            width: 0,
-            height: 0,
-            pixels: Vec.new<LinearRgba>(),
-        }
+priv const MAX_CANVAS_DIM: u64 = 65536
+priv const MAX_CANVAS_PIXELS: u64 = 268435456
+
+priv fn empty_canvas() -> LinearCanvas {
+    LinearCanvas {
+        width: 0,
+        height: 0,
+        pixels: Vec.new<LinearRgba>(),
     }
-    let total = width * height
+}
+
+/// Allocates a `width x height` linear canvas initialised to transparent black.
+///
+/// Returns an empty `0 x 0` canvas when either dimension is zero, exceeds
+/// `MAX_CANVAS_DIM` (or `i64` range), or `width * height` overflows / exceeds
+/// `MAX_CANVAS_PIXELS`.
+priv fn canvas_new(width: u64, height: u64) -> LinearCanvas {
+    if width == 0 || height == 0 ||
+       width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM ||
+       width > std.i64.MAX.to_u64() || height > std.i64.MAX.to_u64() {
+        return empty_canvas()
+    }
+    let total = std.u64.checked_mul(width, height) catch {
+        std.Overflow { .. } => return empty_canvas()
+    }
+    if total > MAX_CANVAS_PIXELS {
+        return empty_canvas()
+    }
     let pixels = Vec.filled<LinearRgba>(total, rgba_transparent())
     LinearCanvas { width, height, pixels }
 }
@@ -275,10 +305,15 @@ priv fn clip_rect(c: LinearCanvas, x: i64, y: i64, w: i64, h: i64) -> (i64, i64,
     if w <= 0 || h <= 0 || c.width == 0 || c.height == 0 {
         return (0, 0, 0, 0)
     }
+    let cw = c.width.to_i64()
+    let ch = c.height.to_i64()
+    if x >= cw || y >= ch {
+        return (0, 0, 0, 0)
+    }
     let x0 = std.num.max(x, 0)
     let y0 = std.num.max(y, 0)
-    let x1 = std.num.min(x + w, c.width.to_i64())
-    let y1 = std.num.min(y + h, c.height.to_i64())
+    let x1 = if x >= 0 && w > cw - x { cw } else { std.num.min(x + w, cw) }
+    let y1 = if y >= 0 && h > ch - y { ch } else { std.num.min(y + h, ch) }
     if x0 >= x1 || y0 >= y1 {
         return (0, 0, 0, 0)
     }

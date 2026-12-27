@@ -92,10 +92,12 @@ priv fn composite_rounded_rect(
     }
     let cw = canvas.width.to_i64()
     let ch = canvas.height.to_i64()
-    let x0 = std.num.max(std.f32.floor(x - 1.0).to_i64(), 0)
-    let y0 = std.num.max(std.f32.floor(y - 1.0).to_i64(), 0)
-    let x1 = std.num.min(std.f32.ceil(x + w + 1.0).to_i64(), cw)
-    let y1 = std.num.min(std.f32.ceil(y + h + 1.0).to_i64(), ch)
+    let cw_f = cw.to_f32()
+    let ch_f = ch.to_f32()
+    let x0 = std.num.clamp(std.f32.clamp(std.f32.floor(x - 1.0), 0.0, cw_f).to_i64(), 0, cw)
+    let y0 = std.num.clamp(std.f32.clamp(std.f32.floor(y - 1.0), 0.0, ch_f).to_i64(), 0, ch)
+    let x1 = std.num.clamp(std.f32.clamp(std.f32.ceil(x + w + 1.0), 0.0, cw_f).to_i64(), 0, cw)
+    let y1 = std.num.clamp(std.f32.clamp(std.f32.ceil(y + h + 1.0), 0.0, ch_f).to_i64(), 0, ch)
     if x0 >= x1 || y0 >= y1 {
         return
     }
@@ -114,10 +116,10 @@ priv fn composite_rounded_rect(
             let dist = rounded_rect_sdf(sx, sy, cx, cy, half_w, half_h, radius)
             let cov = sdf_coverage(dist, 1.0)
             if cov > 0.0 {
-                let src = rgba_scale(base_colour, cov)
                 let idx = row_base + px.to_u64()
                 let dst = canvas.pixels[idx]
-                canvas.pixels[idx] = blend_pixel(src, dst, mode)
+                let blended = blend_pixel(base_colour, dst, mode)
+                canvas.pixels[idx] = rgba_lerp(dst, blended, cov)
             }
         }
     }

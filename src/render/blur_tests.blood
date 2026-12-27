@@ -103,3 +103,24 @@ test "blur handles non-positive sigma and produces bit-identical deterministic o
     let run2 = blur_canvas(src, 2.2)
     assert(canvas_bits_equal(run1, run2))
 }
+
+test "blur handles sub-threshold positive sigma without NaN and clips extreme region bounds" {
+    // Sigma = 1e-25 is positive, but 2.0 * sigma * sigma underflows f32 to 0.0
+    let kernel = build_gaussian_kernel(1e-25, 2)
+    assert(kernel.len() == 5)
+    for w in kernel {
+        assert(std.f32.is_finite(w))
+    }
+    assert(kernel[0] == 0.0 && kernel[1] == 0.0 && kernel[2] == 1.0 && kernel[3] == 0.0 && kernel[4] == 0.0)
+
+    let src = canvas_new(8, 8)
+    canvas_clear(mut src, rgba_new(0.3, 0.6, 0.9, 1.0))
+    let subnormal_blurred = blur_canvas(src, 1e-25)
+    assert(canvas_bits_equal(src, subnormal_blurred))
+
+    // Extreme i64 region bounds must clip safely without overflow
+    let region_test = canvas_new(8, 8)
+    canvas_clear(mut region_test, rgba_new(0.5, 0.5, 0.5, 1.0))
+    blur_region(mut region_test, 2, 2, std.i64.MAX, std.i64.MAX, 1.5)
+    assert(std.f32.abs(canvas_get_linear(region_test, 4, 4).r - 0.5) < 1e-5)
+}

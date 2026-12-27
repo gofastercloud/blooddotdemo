@@ -166,3 +166,67 @@ test "fill_rounded_rect renders symmetric antialiased corners deterministically"
     assert(canvas_get_linear(mask_dst, 5, 8).r > 0.99)
     assert(canvas_get_linear(mask_dst, 10, 8).a == 0.0)
 }
+
+test "composite_rounded_rect In and Out are continuous over opaque destinations" {
+    let dst_colour = rgba_new(0.2, 0.4, 0.8, 1.0)
+    let src_colour = rgba_new(0.9, 0.1, 0.2, 1.0)
+
+    // Test BlendMode.In over an opaque canvas with large corner radius so (2, 2) has cov == 0.0
+    let c_in = canvas_new(20, 20)
+    canvas_clear(mut c_in, dst_colour)
+    composite_rounded_rect(mut c_in, 2.0, 2.0, 16.0, 16.0, 6.0, src_colour, .In)
+
+    // Corner cutout pixel inside [x0, x1) x [y0, y1) has cov == 0.0 and remains dst_colour
+    let corner_cov = rounded_rect_coverage(2.5, 2.5, 2.0, 2.0, 16.0, 16.0, 6.0)
+    assert(corner_cov == 0.0)
+    assert(rgba_bits_eq(canvas_get_linear(c_in, 2, 2), dst_colour))
+
+    // Interior pixel has cov == 1.0 and equals blend_pixel(src_colour, dst_colour, .In)
+    assert(rgba_approx_eq(canvas_get_linear(c_in, 10, 10), blend_pixel(src_colour, dst_colour, .In), 1e-6))
+
+    // Every pixel in the bounding box must stay opaque (alpha == 1.0) with no alpha ring
+    for py in 2..18 {
+        for px in 2..18 {
+            let p = canvas_get_linear(c_in, px.to_i64(), py.to_i64())
+            assert(approx_eq(p.a, 1.0, 1e-5))
+        }
+    }
+
+    // Test BlendMode.Out over an opaque canvas (blend_pixel(src, opaque, .Out) == transparent)
+    let c_out = canvas_new(20, 20)
+    canvas_clear(mut c_out, dst_colour)
+    composite_rounded_rect(mut c_out, 2.0, 2.0, 16.0, 16.0, 6.0, src_colour, .Out)
+
+    // Corner cutout (cov == 0.0) remains dst_colour; interior (cov == 1.0) becomes transparent
+    assert(rgba_bits_eq(canvas_get_linear(c_out, 2, 2), dst_colour))
+    assert(rgba_approx_eq(canvas_get_linear(c_out, 10, 10), rgba_transparent(), 1e-6))
+
+    // AA fringe pixel near the rounded corner (3, 3) smoothly interpolates between dst and transparent
+    let fringe_cov = rounded_rect_coverage(3.5, 3.5, 2.0, 2.0, 16.0, 16.0, 6.0)
+    assert(fringe_cov > 0.0 && fringe_cov < 1.0)
+    let expected_fringe = rgba_lerp(dst_colour, blend_pixel(src_colour, dst_colour, .Out), fringe_cov)
+    assert(rgba_approx_eq(canvas_get_linear(c_out, 3, 3), expected_fringe, 1e-6))
+}
+
+test "canvas_new rejects overflowing or oversized dimensions and clip_rect handles extreme bounds" {
+    // 2^32 * 2^32 would wrap to 0 in unchecked u64 multiplication
+    let wrap_mul = canvas_new(4294967296, 4294967296)
+    assert(wrap_mul.width == 0 && wrap_mul.height == 0 && wrap_mul.pixels.is_empty())
+
+    let over_i64 = canvas_new(std.i64.MAX.to_u64() + 1, 1)
+    assert(over_i64.width == 0 && over_i64.height == 0 && over_i64.pixels.is_empty())
+
+    let over_pixels = canvas_new(65536, 65536)
+    assert(over_pixels.width == 0 && over_pixels.height == 0 && over_pixels.pixels.is_empty())
+
+    let max_u64 = canvas_new(std.u64.MAX, 2)
+    assert(max_u64.width == 0 && max_u64.height == 0 && max_u64.pixels.is_empty())
+
+    // Extreme i64 width/height in clip_rect / canvas_fill_rect must not overflow
+    let c = canvas_new(4, 4)
+    let red = rgba_new(1.0, 0.0, 0.0, 1.0)
+    canvas_fill_rect(mut c, 2, 1, std.i64.MAX, std.i64.MAX, red)
+    assert(rgba_bits_eq(canvas_get_linear(c, 2, 1), red))
+    assert(rgba_bits_eq(canvas_get_linear(c, 3, 3), red))
+    assert(rgba_bits_eq(canvas_get_linear(c, 1, 1), rgba_transparent()))
+}

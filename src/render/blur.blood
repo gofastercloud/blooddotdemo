@@ -7,15 +7,31 @@ namespace blooddotdemo.render
 
 priv const MAX_BLUR_RADIUS: i64 = 128
 
+priv fn identity_kernel(radius: i64) -> Vec<f32> {
+    let r = std.num.max(radius, 0)
+    let len = (r * 2 + 1).to_u64()
+    let weights = Vec.filled<f32>(len, 0.0)
+    weights[r.to_u64()] = 1.0
+    weights
+}
+
 /// Builds a normalised 1D Gaussian kernel of length `2 * radius + 1`.
 priv fn build_gaussian_kernel(sigma: f32, radius: i64) -> Vec<f32> {
-    let len = (radius * 2 + 1).to_u64()
-    let weights = Vec.with_capacity<f32>(len)
+    let r = std.num.max(radius, 0)
+    if !std.f32.is_finite(sigma) || sigma <= 0.0 {
+        return identity_kernel(r)
+    }
     let two_sigma_sq = 2.0 * sigma * sigma
+    if !std.f32.is_finite(two_sigma_sq) || two_sigma_sq <= 0.0 {
+        return identity_kernel(r)
+    }
+
+    let len = (r * 2 + 1).to_u64()
+    let weights = Vec.with_capacity<f32>(len)
     let sum: f32 = 0.0
 
     for i in 0..len {
-        let d = (i.to_i64() - radius).to_f32()
+        let d = (i.to_i64() - r).to_f32()
         let w = std.f32.exp(-(d * d) / two_sigma_sq)
         weights.push(w)
         sum += w
@@ -25,8 +41,9 @@ priv fn build_gaussian_kernel(sigma: f32, radius: i64) -> Vec<f32> {
         for w in mut weights {
             w = w / sum
         }
+        return weights
     }
-    weights
+    identity_kernel(r)
 }
 
 /// Applies a separable Gaussian blur with standard deviation `sigma` to the
@@ -46,12 +63,19 @@ priv fn blur_region(
        w <= 0 || h <= 0 || canvas.width == 0 || canvas.height == 0 {
         return
     }
+    let two_sigma_sq = 2.0 * sigma * sigma
+    if !std.f32.is_finite(two_sigma_sq) || two_sigma_sq <= 0.0 {
+        return
+    }
     let cw = canvas.width.to_i64()
     let ch = canvas.height.to_i64()
+    if x >= cw || y >= ch {
+        return
+    }
     let x0 = std.num.max(x, 0)
     let y0 = std.num.max(y, 0)
-    let x1 = std.num.min(x + w, cw)
-    let y1 = std.num.min(y + h, ch)
+    let x1 = if x >= 0 && w > cw - x { cw } else { std.num.min(x + w, cw) }
+    let y1 = if y >= 0 && h > ch - y { ch } else { std.num.min(y + h, ch) }
     if x0 >= x1 || y0 >= y1 {
         return
     }
