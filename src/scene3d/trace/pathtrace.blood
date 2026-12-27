@@ -1,0 +1,499 @@
+/// Pure-function Monte Carlo path tracer with BVH acceleration, NEE + MIS,
+/// Russian roulette, linear-light RGBA + AOVs, and `std.tasks.par_map` tiles.
+///
+/// Every frame `t_ns` is a pure function `render_scene3d(scene, t_ns, config)`
+/// producing bit-identical output regardless of tile order or thread count.
+namespace blooddotdemo.scene3d.trace
+
+priv const RAY_EPS: f64 = 1.0e-4
+priv const PDF_EPS: f64 = 1.0e-12
+priv const COS_EPS: f64 = 1.0e-7
+
+/// Scene primitive with optional linear TRS motion segment for shutter blur.
+@derive(Eq)
+pub struct ScenePrimitive {
+    pub primitive: blooddotdemo.scene3d.geom.Primitive,
+    pub motion: Option<MotionTrs>,
+}
+
+/// Complete 3D scene description for a single render call.
+pub struct Scene3d {
+    pub camera: AnimatedCamera,
+    pub primitives: Vec<ScenePrimitive>,
+    pub materials: Vec<blooddotdemo.scene3d.material.Material>,
+    pub light_indices: Vec<u64>,
+    pub use_studio_sky: bool,
+    pub sky_intensity: f64,
+}
+
+/// Path tracer configuration parameters.
+@derive(Eq)
+pub struct RenderConfig {
+    pub width: u64,
+    pub height: u64,
+    pub samples_per_pixel: u64,
+    pub max_bounces: u64,
+    pub shutter_ns: u64,
+    pub frame_seed: u64,
+    pub tile_size: u64,
+    pub rr_start_bounce: u64,
+    pub parallel: bool,
+}
+
+/// Linear-light premultiplied RGBA pixel matching `render.LinearRgba` layout.
+@derive(Copy)
+pub struct HdrPixel {
+    pub r: f32, pub g: f32, pub b: f32, pub a: f32,
+}
+
+/// Auxiliary AOV pixel (albedo, world normal, linear primary depth).
+@derive(Copy)
+pub struct AovPixel {
+    pub albedo_r: f32, pub albedo_g: f32, pub albedo_b: f32,
+    pub normal_x: f32, pub normal_y: f32, pub normal_z: f32,
+    pub depth: f32,
+}
+
+/// Rendered HDR framebuffer and auxiliary AOV buffers in row-major order.
+pub struct HdrFrame {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<HdrPixel>,
+    pub aovs: Vec<AovPixel>,
+}
+
+priv struct TraceContext {
+    pub scene: Scene3d,
+    pub bvh: blooddotdemo.scene3d.geom.Bvh,
+    pub moving_indices: Vec<u64>,
+    pub t_ns: u64,
+    pub config: RenderConfig,
+}
+
+priv struct TileJob {
+    pub x0: u64, pub y0: u64, pub w: u64, pub h: u64,
+    pub ctx: TraceContext,
+}
+
+priv struct TileResult {
+    pub x0: u64, pub y0: u64, pub w: u64, pub h: u64,
+    pub pixels: Vec<HdrPixel>,
+    pub aovs: Vec<AovPixel>,
+}
+
+/// Wraps a static `Primitive` as a `ScenePrimitive`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn scene_primitive_static(prim: blooddotdemo.scene3d.geom.Primitive) -> ScenePrimitive {
+    ScenePrimitive { primitive: prim.clone(), motion: .None }
+}
+
+/// Wraps a `Primitive` with a `MotionTrs` segment for 180-degree shutter blur.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn scene_primitive_moving(prim: blooddotdemo.scene3d.geom.Primitive, motion: MotionTrs) -> ScenePrimitive {
+    ScenePrimitive { primitive: prim.clone(), motion: .Some(motion.clone()) }
+}
+
+/// Constructs a `Scene3d` and automatically indexes emissive area-light primitives.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn scene3d_new(
+    camera: AnimatedCamera,
+    primitives: Vec<ScenePrimitive>,
+    materials: Vec<blooddotdemo.scene3d.material.Material>,
+    use_studio_sky: bool,
+    sky_intensity: f64,
+) -> Scene3d {
+    let lights: Vec<u64> = []
+    for i in 0..primitives.len() {
+        let p = primitives[i].primitive.clone()
+        let is_light_shape = match p.kind {
+            .RectLight { .. } => true,
+            .DiscLight { .. } => true,
+            .Sphere { .. } => true,
+            _ => false,
+        }
+        if is_light_shape && p.material_id < materials.len() {
+            let le = blooddotdemo.scene3d.material.emitted_radiance(materials[p.material_id])
+            if blooddotdemo.scene3d.geom.vec3_length_sq(le) > 0.0 { lights.push(i) }
+        }
+    }
+    Scene3d {
+        camera: camera.clone(),
+        primitives: primitives.clone(),
+        materials: materials.clone(),
+        light_indices: lights,
+        use_studio_sky: use_studio_sky,
+        sky_intensity: if std.f64.is_finite(sky_intensity) && sky_intensity >= 0.0 { sky_intensity } else { 1.0 },
+    }
+}
+
+/// Returns a sensible default `RenderConfig` with 180-degree shutter (`shutter_ns`).
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn render_config_default(width: u64, height: u64, spp: u64, shutter_ns: u64, frame_seed: u64) -> RenderConfig {
+    RenderConfig {
+        width: width, height: height,
+        samples_per_pixel: if spp > 0 { spp } else { 1 },
+        max_bounces: 6, shutter_ns: shutter_ns, frame_seed: frame_seed,
+        tile_size: 16, rr_start_bounce: 3, parallel: true,
+    }
+}
+
+priv fn sanitise_nonneg_f64(x: f64) -> f64 { if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 } }
+priv fn sanitise_vec3_nonneg(v: blooddotdemo.scene3d.geom.Vec3) -> blooddotdemo.scene3d.geom.Vec3 {
+    blooddotdemo.scene3d.geom.vec3(sanitise_nonneg_f64(v.x), sanitise_nonneg_f64(v.y), sanitise_nonneg_f64(v.z))
+}
+priv fn mis_power2(pdf_a: f64, pdf_b: f64) -> f64 {
+    let a2 = pdf_a * pdf_a
+    let denom = a2 + pdf_b * pdf_b
+    if denom <= PDF_EPS { 0.0 } else { a2 / denom }
+}
+
+priv fn eval_primitive_at(sp: ScenePrimitive, t_ns: u64) -> blooddotdemo.scene3d.geom.Primitive {
+    match sp.motion {
+        .None => sp.primitive.clone(),
+        .Some(m) => {
+            let p = sp.primitive.clone()
+            p.transform = motion_eval_transform(m, t_ns)
+            p
+        },
+    }
+}
+
+priv fn primitive_area(prim: blooddotdemo.scene3d.geom.Primitive) -> f64 {
+    match prim.kind {
+        .RectLight { half_width, half_height, two_sided } => {
+            let _ = two_sided
+            if half_width > 0.0 && half_height > 0.0 { 4.0 * half_width * half_height } else { 0.0 }
+        },
+        .DiscLight { radius, two_sided } => {
+            let _ = two_sided
+            if radius > 0.0 { std.f64.PI * radius * radius } else { 0.0 }
+        },
+        .Sphere { centre, radius } => {
+            let _ = centre
+            if radius > 0.0 { 4.0 * std.f64.PI * radius * radius } else { 0.0 }
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn material_at(scene: Scene3d, material_id: u64) -> blooddotdemo.scene3d.material.Material {
+    if material_id < scene.materials.len() { scene.materials[material_id] }
+    else { blooddotdemo.scene3d.material.material_matte_studio_paint(blooddotdemo.scene3d.geom.vec3(0.5, 0.5, 0.5)) }
+}
+
+priv fn material_albedo(mat: blooddotdemo.scene3d.material.Material) -> blooddotdemo.scene3d.geom.Vec3 {
+    match mat {
+        .CoatedPaint { base_colour, .. } => sanitise_vec3_nonneg(base_colour),
+        .AnisotropicMetal { f0, .. } => sanitise_vec3_nonneg(f0),
+        .DielectricGlass { tint, .. } => sanitise_vec3_nonneg(tint),
+        .Emissive { radiance } => blooddotdemo.scene3d.geom.vec3(
+            std.f64.clamp(sanitise_nonneg_f64(radiance.x), 0.0, 1.0),
+            std.f64.clamp(sanitise_nonneg_f64(radiance.y), 0.0, 1.0),
+            std.f64.clamp(sanitise_nonneg_f64(radiance.z), 0.0, 1.0),
+        ),
+    }
+}
+
+priv fn material_is_delta(mat: blooddotdemo.scene3d.material.Material) -> bool {
+    match mat {
+        .DielectricGlass { roughness, .. } => roughness <= 1.0e-4,
+        _ => false,
+    }
+}
+
+priv fn offset_ray_origin(pos: blooddotdemo.scene3d.geom.Vec3, geo_n: blooddotdemo.scene3d.geom.Vec3, dir: blooddotdemo.scene3d.geom.Vec3) -> blooddotdemo.scene3d.geom.Vec3 {
+    let sign = if blooddotdemo.scene3d.geom.vec3_dot(dir, geo_n) >= 0.0 { 1.0 } else { -1.0 }
+    blooddotdemo.scene3d.geom.vec3_add(pos, blooddotdemo.scene3d.geom.vec3_scale(geo_n, sign * RAY_EPS))
+}
+
+priv fn trace_scene(
+    scene: Scene3d,
+    bvh: blooddotdemo.scene3d.geom.Bvh,
+    moving_indices: [u64],
+    ray: blooddotdemo.scene3d.geom.Ray,
+    subframe_t_ns: u64,
+) -> Option<(blooddotdemo.scene3d.geom.HitRecord, f64)> {
+    let best_hit: Option<blooddotdemo.scene3d.geom.HitRecord> = blooddotdemo.scene3d.geom.bvh_intersect(bvh, ray)
+    let best_t = match best_hit { .Some(h) => h.t, .None => ray.t_max }
+    let best_area: f64 = 0.0
+    if best_hit is .Some(h) && h.primitive_id < scene.primitives.len() {
+        best_area = primitive_area(scene.primitives[h.primitive_id].primitive)
+    }
+    for i in 0..moving_indices.len() {
+        let prim = eval_primitive_at(scene.primitives[moving_indices[i]], subframe_t_ns)
+        if blooddotdemo.scene3d.geom.primitive_intersect(prim, ray, best_t) is .Some(h) {
+            if h.t < best_t || best_hit.is_none() {
+                best_t = h.t; best_hit = .Some(h); best_area = primitive_area(prim)
+            }
+        }
+    }
+    match best_hit { .Some(h) => .Some((h, best_area)), .None => .None }
+}
+
+priv fn trace_occluded(
+    scene: Scene3d,
+    bvh: blooddotdemo.scene3d.geom.Bvh,
+    moving_indices: [u64],
+    ray: blooddotdemo.scene3d.geom.Ray,
+    subframe_t_ns: u64,
+) -> bool {
+    if blooddotdemo.scene3d.geom.bvh_occluded(bvh, ray) { return true }
+    for i in 0..moving_indices.len() {
+        let prim = eval_primitive_at(scene.primitives[moving_indices[i]], subframe_t_ns)
+        if blooddotdemo.scene3d.geom.primitive_intersect(prim, ray, ray.t_max).is_some() { return true }
+    }
+    false
+}
+
+priv fn sample_direct_light(
+    ctx: TraceContext,
+    hit: blooddotdemo.scene3d.geom.HitRecord,
+    mat: blooddotdemo.scene3d.material.Material,
+    wo: blooddotdemo.scene3d.geom.Vec3,
+    subframe_t_ns: u64,
+    mut rng: PcgRng,
+) -> blooddotdemo.scene3d.geom.Vec3 {
+    let n_lights = ctx.scene.light_indices.len()
+    if n_lights == 0 { return blooddotdemo.scene3d.geom.vec3_zero() }
+    let sp_idx = ctx.scene.light_indices[pcg_next_u64(mut rng) % n_lights]
+    let light_prim = eval_primitive_at(ctx.scene.primitives[sp_idx], subframe_t_ns)
+    let le = blooddotdemo.scene3d.material.emitted_radiance(material_at(ctx.scene, light_prim.material_id))
+    if blooddotdemo.scene3d.geom.vec3_length_sq(le) <= 0.0 { return blooddotdemo.scene3d.geom.vec3_zero() }
+    let .Some(ls) = blooddotdemo.scene3d.geom.sample_light_surface(light_prim, pcg_next_f64(mut rng), pcg_next_f64(mut rng)) else {
+        return blooddotdemo.scene3d.geom.vec3_zero()
+    }
+    let delta = blooddotdemo.scene3d.geom.vec3_sub(ls.position, hit.position)
+    let dist_sq = blooddotdemo.scene3d.geom.vec3_length_sq(delta)
+    if dist_sq <= 1.0e-12 { return blooddotdemo.scene3d.geom.vec3_zero() }
+    let dist = std.f64.sqrt(dist_sq)
+    let wi = blooddotdemo.scene3d.geom.vec3_scale(delta, 1.0 / dist)
+    let cos_l = std.f64.abs(blooddotdemo.scene3d.geom.vec3_dot(ls.normal, blooddotdemo.scene3d.geom.vec3_neg(wi)))
+    let cos_s = std.f64.abs(blooddotdemo.scene3d.geom.vec3_dot(hit.shading_normal, wi))
+    if cos_l <= COS_EPS || cos_s <= COS_EPS { return blooddotdemo.scene3d.geom.vec3_zero() }
+    let shadow_ray = blooddotdemo.scene3d.geom.ray_new(
+        offset_ray_origin(hit.position, hit.geo_normal, wi),
+        wi,
+        RAY_EPS,
+        std.f64.max(RAY_EPS, dist - 2.0 * RAY_EPS),
+    )
+    if trace_occluded(ctx.scene, ctx.bvh, ctx.moving_indices.view_of(), shadow_ray, subframe_t_ns) {
+        return blooddotdemo.scene3d.geom.vec3_zero()
+    }
+    let pdf_light_w = (ls.pdf / n_lights.to_f64()) * dist_sq / cos_l
+    if pdf_light_w <= PDF_EPS { return blooddotdemo.scene3d.geom.vec3_zero() }
+    let f = blooddotdemo.scene3d.material.eval_bsdf(mat, hit.tangent_basis, wo, wi)
+    let pdf_b = blooddotdemo.scene3d.material.pdf_bsdf(mat, hit.tangent_basis, wo, wi)
+    let w_nee = mis_power2(pdf_light_w, pdf_b)
+    blooddotdemo.scene3d.geom.vec3_scale(blooddotdemo.scene3d.geom.vec3_mul(f, le), cos_s * w_nee / pdf_light_w)
+}
+
+priv fn trace_sample(
+    ctx: TraceContext,
+    px: u64,
+    py: u64,
+    sample_idx: u64,
+    bn_shift: (f64, f64),
+) -> (blooddotdemo.scene3d.geom.Vec3, blooddotdemo.scene3d.geom.Vec3, blooddotdemo.scene3d.geom.Vec3, f64, f64) {
+    let rng = pcg_init(seed_for(ctx.config.frame_seed, px, py, sample_idx))
+    let (u_px, u_py) = r2_sample(sample_idx, bn_shift)
+    let u_lens1 = pcg_next_f64(mut rng)
+    let u_lens2 = pcg_next_f64(mut rng)
+    let u_time = (sample_idx.to_f64() + pcg_next_f64(mut rng)) / ctx.config.samples_per_pixel.to_f64()
+    let cam_sample = camera_sample_ray(
+        ctx.scene.camera, ctx.t_ns, ctx.config.shutter_ns,
+        px, py, ctx.config.width, ctx.config.height,
+        u_px, u_py, u_lens1, u_lens2, u_time,
+    )
+    let ray = cam_sample.ray
+    let sub_t = cam_sample.subframe_t_ns
+
+    let throughput = blooddotdemo.scene3d.geom.vec3_one()
+    let radiance = blooddotdemo.scene3d.geom.vec3_zero()
+    let aov_albedo = blooddotdemo.scene3d.geom.vec3_zero()
+    let aov_normal = blooddotdemo.scene3d.geom.vec3_zero()
+    let aov_depth: f64 = 0.0
+    let aov_alpha: f64 = 0.0
+    let prev_bsdf_pdf: f64 = 0.0
+    let prev_was_delta = true
+
+    for bounce in 0..ctx.config.max_bounces {
+        let .Some((hit, hit_area)) = trace_scene(ctx.scene, ctx.bvh, ctx.moving_indices.view_of(), ray, sub_t) else {
+            if ctx.scene.use_studio_sky {
+                let sky = blooddotdemo.scene3d.geom.vec3_scale(
+                    blooddotdemo.scene3d.geom.eval_studio_sky(ray.dir), ctx.scene.sky_intensity,
+                )
+                radiance = blooddotdemo.scene3d.geom.vec3_add(radiance, blooddotdemo.scene3d.geom.vec3_mul(throughput, sky))
+                if bounce == 0 { aov_albedo = sky; aov_alpha = 1.0 }
+            }
+            break
+        }
+        let mat = material_at(ctx.scene, hit.material_id)
+        if bounce == 0 {
+            aov_albedo = material_albedo(mat)
+            aov_normal = hit.shading_normal
+            aov_depth = sanitise_nonneg_f64(hit.t)
+            aov_alpha = 1.0
+        }
+        if !hit.front_face && (mat is .DielectricGlass { absorption, .. }) {
+            throughput = blooddotdemo.scene3d.geom.vec3_mul(
+                throughput, blooddotdemo.scene3d.material.beer_lambert_transmittance(absorption, hit.t),
+            )
+        }
+        let le = blooddotdemo.scene3d.material.emitted_radiance(mat)
+        if blooddotdemo.scene3d.geom.vec3_length_sq(le) > 0.0 {
+            let w_mis = if prev_was_delta || hit_area <= 0.0 || ctx.scene.light_indices.is_empty() {
+                1.0
+            } else {
+                let cos_l = std.f64.abs(blooddotdemo.scene3d.geom.vec3_dot(hit.geo_normal, blooddotdemo.scene3d.geom.vec3_neg(ray.dir)))
+                if cos_l > COS_EPS {
+                    mis_power2(prev_bsdf_pdf, (hit.t * hit.t) / (ctx.scene.light_indices.len().to_f64() * hit_area * cos_l))
+                } else { 0.0 }
+            }
+            radiance = blooddotdemo.scene3d.geom.vec3_add(
+                radiance, blooddotdemo.scene3d.geom.vec3_scale(blooddotdemo.scene3d.geom.vec3_mul(throughput, le), w_mis),
+            )
+            break
+        }
+        let wo = blooddotdemo.scene3d.geom.vec3_neg(ray.dir)
+        if !material_is_delta(mat) && !ctx.scene.light_indices.is_empty() {
+            let direct = sample_direct_light(ctx, hit, mat, wo, sub_t, mut rng)
+            radiance = blooddotdemo.scene3d.geom.vec3_add(radiance, blooddotdemo.scene3d.geom.vec3_mul(throughput, direct))
+        }
+        let bs = blooddotdemo.scene3d.material.sample_bsdf(
+            mat, hit.tangent_basis, wo, pcg_next_f64(mut rng), pcg_next_f64(mut rng),
+        )
+        if bs.pdf <= PDF_EPS { break }
+        let cos_i = std.f64.abs(blooddotdemo.scene3d.geom.vec3_dot(bs.wi, hit.shading_normal))
+        throughput = sanitise_vec3_nonneg(blooddotdemo.scene3d.geom.vec3_mul(
+            throughput, blooddotdemo.scene3d.geom.vec3_scale(bs.f, cos_i / bs.pdf),
+        ))
+        prev_bsdf_pdf = bs.pdf
+        prev_was_delta = bs.is_delta
+        if bounce + 1 >= ctx.config.rr_start_bounce {
+            let max_c = std.f64.max(throughput.x, std.f64.max(throughput.y, throughput.z))
+            let p_survive = std.f64.clamp(max_c, 0.05, 0.95)
+            if pcg_next_f64(mut rng) >= p_survive { break }
+            throughput = blooddotdemo.scene3d.geom.vec3_scale(throughput, 1.0 / p_survive)
+        }
+        ray = blooddotdemo.scene3d.geom.ray_new(
+            offset_ray_origin(hit.position, hit.geo_normal, bs.wi), bs.wi, RAY_EPS, 1.0e12,
+        )
+    }
+    (sanitise_vec3_nonneg(radiance), aov_albedo, aov_normal, aov_depth, aov_alpha)
+}
+
+priv fn render_tile(ctx: TraceContext, x0: u64, y0: u64, w: u64, h: u64) -> TileResult {
+    let n = w * h
+    let pixels: Vec<HdrPixel> = Vec.with_capacity<HdrPixel>(n)
+    let aovs: Vec<AovPixel> = Vec.with_capacity<AovPixel>(n)
+    let spp = ctx.config.samples_per_pixel
+    let inv_spp = 1.0 / spp.to_f64()
+
+    for dy in 0..h {
+        let py = y0 + dy
+        for dx in 0..w {
+            let px = x0 + dx
+            let bn_shift = blue_noise_shift(ctx.config.frame_seed, px, py)
+            let sum_rad = blooddotdemo.scene3d.geom.vec3_zero()
+            let sum_alb = blooddotdemo.scene3d.geom.vec3_zero()
+            let sum_nrm = blooddotdemo.scene3d.geom.vec3_zero()
+            let sum_dep: f64 = 0.0
+            let sum_alp: f64 = 0.0
+            for s in 0..spp {
+                let (rad, alb, nrm, dep, alp) = trace_sample(ctx, px, py, s, bn_shift)
+                sum_rad = blooddotdemo.scene3d.geom.vec3_add(sum_rad, rad)
+                sum_alb = blooddotdemo.scene3d.geom.vec3_add(sum_alb, alb)
+                sum_nrm = blooddotdemo.scene3d.geom.vec3_add(sum_nrm, nrm)
+                sum_dep += dep
+                sum_alp += alp
+            }
+            pixels.push(HdrPixel {
+                r: sanitise_nonneg_f64(sum_rad.x * inv_spp).to_f32(),
+                g: sanitise_nonneg_f64(sum_rad.y * inv_spp).to_f32(),
+                b: sanitise_nonneg_f64(sum_rad.z * inv_spp).to_f32(),
+                a: std.f64.clamp(sanitise_nonneg_f64(sum_alp * inv_spp), 0.0, 1.0).to_f32(),
+            })
+            let nx = if std.f64.is_finite(sum_nrm.x) { sum_nrm.x * inv_spp } else { 0.0 }
+            let ny = if std.f64.is_finite(sum_nrm.y) { sum_nrm.y * inv_spp } else { 0.0 }
+            let nz = if std.f64.is_finite(sum_nrm.z) { sum_nrm.z * inv_spp } else { 0.0 }
+            aovs.push(AovPixel {
+                albedo_r: sanitise_nonneg_f64(sum_alb.x * inv_spp).to_f32(),
+                albedo_g: sanitise_nonneg_f64(sum_alb.y * inv_spp).to_f32(),
+                albedo_b: sanitise_nonneg_f64(sum_alb.z * inv_spp).to_f32(),
+                normal_x: nx.to_f32(), normal_y: ny.to_f32(), normal_z: nz.to_f32(),
+                depth: sanitise_nonneg_f64(sum_dep * inv_spp).to_f32(),
+            })
+        }
+    }
+    TileResult { x0: x0, y0: y0, w: w, h: h, pixels: pixels, aovs: aovs }
+}
+
+/// Pure-function path tracer rendering `scene` at timestamp `t_ns`.
+///
+/// Parallelises tiles across CPU cores via `std.tasks.par_map` when
+/// `config.parallel` is `true`, producing bit-identical output to serial execution.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn render_scene3d(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFrame needs { std.tasks.Tasks } {
+    let w = config.width
+    let h = config.height
+    if w == 0 || h == 0 { return HdrFrame { width: w, height: h, pixels: [], aovs: [] } }
+
+    let static_prims: Vec<blooddotdemo.scene3d.geom.Primitive> = []
+    let moving_indices: Vec<u64> = []
+    for i in 0..scene.primitives.len() {
+        if scene.primitives[i].motion.is_some() {
+            moving_indices.push(i)
+        } else {
+            let p = scene.primitives[i].primitive.clone()
+            p.primitive_id = i
+            static_prims.push(p)
+        }
+    }
+    let bvh = blooddotdemo.scene3d.geom.bvh_build(static_prims)
+    let base_ctx = TraceContext {
+        scene: scene.clone(), bvh: bvh, moving_indices: moving_indices, t_ns: t_ns, config: config.clone(),
+    }
+    let ts = if config.tile_size > 0 { config.tile_size } else { 16 }
+    let jobs: Vec<TileJob> = []
+    let ty: u64 = 0
+    while ty < h {
+        let th = std.num.min(ts, h - ty)
+        let tx: u64 = 0
+        while tx < w {
+            let tw = std.num.min(ts, w - tx)
+            jobs.push(TileJob { x0: tx, y0: ty, w: tw, h: th, ctx: base_ctx.clone() })
+            tx += ts
+        }
+        ty += ts
+    }
+
+    let results: Vec<TileResult> = if config.parallel {
+        std.tasks.par_map(jobs.view_of(), |job| render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
+    } else {
+        let out: Vec<TileResult> = Vec.with_capacity<TileResult>(jobs.len())
+        for i in 0..jobs.len() {
+            let job = jobs[i]
+            out.push(render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
+        }
+        out
+    }
+
+    let total = w * h
+    let out_pixels: Vec<HdrPixel> = Vec.filled<HdrPixel>(total, HdrPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    let out_aovs: Vec<AovPixel> = Vec.filled<AovPixel>(
+        total,
+        AovPixel { albedo_r: 0.0, albedo_g: 0.0, albedo_b: 0.0, normal_x: 0.0, normal_y: 0.0, normal_z: 0.0, depth: 0.0 },
+    )
+    for r_idx in 0..results.len() {
+        let tile = results[r_idx]
+        for dy in 0..tile.h {
+            let dst_row = (tile.y0 + dy) * w + tile.x0
+            let src_row = dy * tile.w
+            for dx in 0..tile.w {
+                out_pixels[dst_row + dx] = tile.pixels[src_row + dx]
+                out_aovs[dst_row + dx] = tile.aovs[src_row + dx]
+            }
+        }
+    }
+    HdrFrame { width: w, height: h, pixels: out_pixels, aovs: out_aovs }
+}

@@ -1,0 +1,217 @@
+/// Deterministic unit tests for `blooddotdemo.scene3d.trace`.
+///
+/// Verifies bit-identical determinism, thin-lens depth-of-field blur off the
+/// focal plane vs sharpness at `focus_dist`, 180-degree shutter motion blur,
+/// and parallel vs serial pixel identity.
+namespace blooddotdemo.scene3d.trace
+
+fn pixel_bits_eq(a: HdrPixel, b: HdrPixel) -> bool {
+    a.r.to_bits() == b.r.to_bits() &&
+    a.g.to_bits() == b.g.to_bits() &&
+    a.b.to_bits() == b.b.to_bits() &&
+    a.a.to_bits() == b.a.to_bits()
+}
+
+fn aov_bits_eq(a: AovPixel, b: AovPixel) -> bool {
+    a.albedo_r.to_bits() == b.albedo_r.to_bits() &&
+    a.albedo_g.to_bits() == b.albedo_g.to_bits() &&
+    a.albedo_b.to_bits() == b.albedo_b.to_bits() &&
+    a.normal_x.to_bits() == b.normal_x.to_bits() &&
+    a.normal_y.to_bits() == b.normal_y.to_bits() &&
+    a.normal_z.to_bits() == b.normal_z.to_bits() &&
+    a.depth.to_bits() == b.depth.to_bits()
+}
+
+fn assert_frame_finite_nonneg(frame: HdrFrame) {
+    assert(frame.pixels.len() == frame.width * frame.height)
+    assert(frame.aovs.len() == frame.width * frame.height)
+    for i in 0..frame.pixels.len() {
+        let p = frame.pixels[i]
+        assert(std.f32.is_finite(p.r) && p.r >= 0.0)
+        assert(std.f32.is_finite(p.g) && p.g >= 0.0)
+        assert(std.f32.is_finite(p.b) && p.b >= 0.0)
+        assert(std.f32.is_finite(p.a) && p.a >= 0.0 && p.a <= 1.0)
+        let a = frame.aovs[i]
+        assert(std.f32.is_finite(a.albedo_r) && a.albedo_r >= 0.0)
+        assert(std.f32.is_finite(a.albedo_g) && a.albedo_g >= 0.0)
+        assert(std.f32.is_finite(a.albedo_b) && a.albedo_b >= 0.0)
+        assert(std.f32.is_finite(a.normal_x))
+        assert(std.f32.is_finite(a.normal_y))
+        assert(std.f32.is_finite(a.normal_z))
+        assert(std.f32.is_finite(a.depth) && a.depth >= 0.0)
+    }
+}
+
+fn assert_frames_bit_identical(a: HdrFrame, b: HdrFrame) {
+    assert(a.width == b.width)
+    assert(a.height == b.height)
+    assert(a.pixels.len() == b.pixels.len())
+    assert(a.aovs.len() == b.aovs.len())
+    for i in 0..a.pixels.len() {
+        assert(pixel_bits_eq(a.pixels[i], b.pixels[i]))
+        assert(aov_bits_eq(a.aovs[i], b.aovs[i]))
+    }
+}
+
+fn new_studio_test_scene(aperture: f64, focus_dist: f64) -> Scene3d {
+    let cam = camera_new(
+        blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 4.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.5, 0.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0),
+        45.0,
+        1.0,
+        aperture,
+        focus_dist,
+    )
+    let mats: Vec<blooddotdemo.scene3d.material.Material> = [
+        blooddotdemo.scene3d.material.material_matte_studio_paint(blooddotdemo.scene3d.geom.vec3(0.65, 0.65, 0.68)),
+        blooddotdemo.scene3d.material.material_crimson_glass(),
+        blooddotdemo.scene3d.material.material_brushed_titanium(),
+        blooddotdemo.scene3d.material.Material.Emissive {
+            radiance: blooddotdemo.scene3d.geom.vec3(12.0, 11.5, 10.5),
+        },
+    ]
+    let prims: Vec<ScenePrimitive> = [
+        scene_primitive_static(blooddotdemo.scene3d.geom.primitive_new(
+            blooddotdemo.scene3d.geom.PrimitiveKind.StudioPlane { half_width: 6.0, half_depth: 6.0 },
+            blooddotdemo.scene3d.geom.transform_identity(),
+            0,
+            0,
+        )),
+        scene_primitive_static(blooddotdemo.scene3d.geom.primitive_new(
+            blooddotdemo.scene3d.geom.PrimitiveKind.Sphere { centre: blooddotdemo.scene3d.geom.vec3(-0.6, 0.6, 0.0), radius: 0.6 },
+            blooddotdemo.scene3d.geom.transform_identity(),
+            1,
+            1,
+        )),
+        scene_primitive_static(blooddotdemo.scene3d.geom.primitive_new(
+            blooddotdemo.scene3d.geom.PrimitiveKind.RoundedBox {
+                half_extents: blooddotdemo.scene3d.geom.vec3(0.45, 0.45, 0.45),
+                radius: 0.08,
+            },
+            blooddotdemo.scene3d.geom.transform_translate(blooddotdemo.scene3d.geom.vec3(0.7, 0.45, 0.0)),
+            2,
+            2,
+        )),
+        scene_primitive_static(blooddotdemo.scene3d.geom.primitive_new(
+            blooddotdemo.scene3d.geom.PrimitiveKind.RectLight { half_width: 1.0, half_height: 1.0, two_sided: true },
+            blooddotdemo.scene3d.geom.transform_from_trs(
+                blooddotdemo.scene3d.geom.vec3(0.0, 3.2, 1.0),
+                blooddotdemo.scene3d.geom.vec3(std.f64.PI * 0.5, 0.0, 0.0),
+                blooddotdemo.scene3d.geom.vec3_one(),
+            ),
+            3,
+            3,
+        )),
+    ]
+    scene3d_new(camera_static(cam), prims, mats, true, 1.0)
+}
+
+test "repeated renders are bit-identical and parallel matches serial" {
+    provide { std.tasks.PoolTasks } {
+        let cfg_par = render_config_default(24, 24, 4, 0, 42)
+        let cfg_ser = cfg_par.clone()
+        cfg_ser.parallel = false
+
+        let frame_a = render_scene3d(new_studio_test_scene(0.05, 4.0), 1000, cfg_par)
+        let frame_b = render_scene3d(new_studio_test_scene(0.05, 4.0), 1000, cfg_par)
+        let frame_s = render_scene3d(new_studio_test_scene(0.05, 4.0), 1000, cfg_ser)
+
+        assert_frame_finite_nonneg(frame_a)
+        assert_frames_bit_identical(frame_a, frame_b)
+        assert_frames_bit_identical(frame_a, frame_s)
+    }
+}
+
+fn new_dof_target_scene(aperture: f64, focus_dist: f64) -> Scene3d {
+    let cam = camera_new(
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 4.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 0.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0),
+        40.0,
+        1.0,
+        aperture,
+        focus_dist,
+    )
+    let mats: Vec<blooddotdemo.scene3d.material.Material> = [
+        blooddotdemo.scene3d.material.Material.Emissive {
+            radiance: blooddotdemo.scene3d.geom.vec3(10.0, 0.0, 0.0),
+        },
+    ]
+    let prims: Vec<ScenePrimitive> = [
+        scene_primitive_static(blooddotdemo.scene3d.geom.primitive_new(
+            blooddotdemo.scene3d.geom.PrimitiveKind.Sphere { centre: blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 0.0), radius: 0.45 },
+            blooddotdemo.scene3d.geom.transform_identity(),
+            0,
+            0,
+        )),
+    ]
+    scene3d_new(camera_static(cam), prims, mats, false, 0.0)
+}
+
+test "thin-lens DoF is sharp at focus_dist and blurs off the focal plane" {
+    provide { std.tasks.PoolTasks } {
+        let cfg = render_config_default(32, 32, 16, 0, 7)
+        let sharp = render_scene3d(new_dof_target_scene(0.7, 4.0), 0, cfg)
+        let blurred = render_scene3d(new_dof_target_scene(0.7, 1.4), 0, cfg)
+
+        assert_frame_finite_nonneg(sharp)
+        assert_frame_finite_nonneg(blurred)
+
+        // Pixel (23, 16) is just outside the sphere silhouette on the right:
+        // sharp at focus_dist=4.0 (near-zero red), blurred at focus_dist=1.4 (> 0.5 red).
+        let idx = 16 * 32 + 23
+        assert(sharp.pixels[idx].r < 0.05)
+        assert(blurred.pixels[idx].r > 0.5)
+    }
+}
+
+fn new_moving_sphere_scene() -> Scene3d {
+    let cam = camera_new(
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 4.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 0.0),
+        blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0),
+        45.0,
+        1.0,
+        0.0,
+        4.0,
+    )
+    let mats: Vec<blooddotdemo.scene3d.material.Material> = [
+        blooddotdemo.scene3d.material.Material.Emissive {
+            radiance: blooddotdemo.scene3d.geom.vec3(0.0, 8.0, 2.0),
+        },
+    ]
+    let prim = blooddotdemo.scene3d.geom.primitive_new(
+        blooddotdemo.scene3d.geom.PrimitiveKind.Sphere { centre: blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 0.0), radius: 0.35 },
+        blooddotdemo.scene3d.geom.transform_identity(),
+        0,
+        0,
+    )
+    let motion = motion_trs_linear(
+        0,
+        16_666_666,
+        blooddotdemo.scene3d.geom.vec3(-1.0, 0.0, 0.0),
+        blooddotdemo.scene3d.geom.vec3(1.0, 0.0, 0.0),
+    )
+    let prims: Vec<ScenePrimitive> = [scene_primitive_moving(prim, motion)]
+    scene3d_new(camera_static(cam), prims, mats, false, 0.0)
+}
+
+test "180-degree shutter smears a moving primitive across sub-frame timestamps" {
+    provide { std.tasks.PoolTasks } {
+        let cfg_frozen = render_config_default(32, 32, 24, 0, 99)
+        let cfg_shutter = render_config_default(32, 32, 24, 8_333_333, 99)
+
+        let frozen = render_scene3d(new_moving_sphere_scene(), 0, cfg_frozen)
+        let smeared = render_scene3d(new_moving_sphere_scene(), 0, cfg_shutter)
+
+        assert_frame_finite_nonneg(frozen)
+        assert_frame_finite_nonneg(smeared)
+
+        // At t=0 the sphere starts at x=-1.0; with 180-degree shutter (8.33ms) it
+        // sweeps through x=-0.35 (pixel x=13, y=16), smearing green radiance there.
+        let trail_idx = 16 * 32 + 13
+        assert(frozen.pixels[trail_idx].g < 0.01)
+        assert(smeared.pixels[trail_idx].g > 0.5)
+    }
+}
