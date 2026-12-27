@@ -261,18 +261,14 @@ pub struct McpSetupError {
 pub fn prepare_mcp_server(
     options: McpOptions,
 ) -> blooddotdemo.mcp.McpServer needs { std.sys.Fs } fails { McpSetupError } {
-    for i in 0..options.allow_windows.len() {
-        let _ = blooddotdemo.validate_scope(.WindowId(options.allow_windows[i])) catch {
-            _ => fail McpSetupError { message: "invalid --allow-window id: ${options.allow_windows[i]}" },
-        }
-    }
-    for i in 0..options.allow_apps.len() {
-        let _ = blooddotdemo.validate_scope(.AppBundle(options.allow_apps[i].clone())) catch {
-            e => match e {
-                .InvalidScope(msg) => fail McpSetupError { message: "invalid --allow-app bundle: ${msg}" },
-                _ => fail McpSetupError { message: "invalid --allow-app bundle" },
-            },
-        }
+    let allowlist = blooddotdemo.mcp.CaptureAllowlist.new(
+        options.allow_windows,
+        options.allow_apps,
+    ) catch {
+        e => match e {
+            .InvalidScope(msg) => fail McpSetupError { message: "invalid capture scope allowlist: ${msg}" },
+            _ => fail McpSetupError { message: "invalid capture scope allowlist" },
+        },
     }
     let output_root: Option<blooddotdemo.mcp.OutputRoot> = match options.output_dir {
         .Some(dir) => {
@@ -288,7 +284,7 @@ pub fn prepare_mcp_server(
         version: blooddotdemo.mcp.ENGINE_VERSION,
         instructions: "blood.demo native MCP server (scoped capture & confined output)",
     }
-    blooddotdemo.mcp.McpServer.new(info, output_root)
+    blooddotdemo.mcp.McpServer.new(info, output_root, allowlist)
 }
 
 /// Runs `blood-demo mcp` over stdio with fail-closed `--output-dir` and

@@ -283,6 +283,11 @@ test "mcp wiring forwards confined output-dir and scoped allowlists fail-closed"
             allow_apps: [],
         })?
         assert(unscoped.output_root.is_none())
+        assert(unscoped.capture_allowlist.allow_windows.is_empty())
+        assert(unscoped.capture_allowlist.allow_apps.is_empty())
+        assert(!unscoped.allows_capture_scope(.WindowId(42)))
+        assert(!unscoped.allows_capture_scope(.AppBundle("com.apple.Terminal")))
+        assert((try unscoped.require_capture_scope(.WindowId(42))) is .Err(_))
 
         let scoped = prepare_mcp_server(McpOptions {
             output_dir: .Some(tmp.path()),
@@ -290,6 +295,38 @@ test "mcp wiring forwards confined output-dir and scoped allowlists fail-closed"
             allow_apps: ["com.apple.Terminal"],
         })?
         assert(scoped.output_root.is_some())
+        assert(scoped.capture_allowlist.allow_windows == [42])
+        assert(scoped.capture_allowlist.allow_apps == ["com.apple.Terminal"])
+        assert(scoped.allows_capture_scope(.WindowId(42)))
+        assert(scoped.allows_capture_scope(.AppBundle("com.apple.Terminal")))
+        assert((try scoped.require_capture_scope(.WindowId(42))) is .Ok(_))
+        assert((try scoped.require_capture_scope(.AppBundle("com.apple.Terminal"))) is .Ok(_))
+        assert(!scoped.allows_capture_scope(.WindowId(99)))
+        assert(!scoped.allows_capture_scope(.AppBundle("com.apple.Safari")))
+        assert(!scoped.allows_capture_scope(.WindowId(0)))
+        assert((try scoped.require_capture_scope(.WindowId(99))) is .Err(_))
+        assert((try scoped.require_capture_scope(.AppBundle("com.apple.Safari"))) is .Err(_))
+
+        let invalid_window = try prepare_mcp_server(McpOptions {
+            output_dir: .None,
+            allow_windows: [0],
+            allow_apps: [],
+        })
+        assert(invalid_window is .Err(_))
+
+        let invalid_app = try prepare_mcp_server(McpOptions {
+            output_dir: .None,
+            allow_windows: [],
+            allow_apps: [""],
+        })
+        assert(invalid_app is .Err(_))
+
+        let whitespace_app = try prepare_mcp_server(McpOptions {
+            output_dir: .None,
+            allow_windows: [],
+            allow_apps: ["   "],
+        })
+        assert(whitespace_app is .Err(_))
 
         let traversal = try prepare_mcp_server(McpOptions {
             output_dir: .Some("${tmp.path()}/../escape"),

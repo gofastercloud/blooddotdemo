@@ -11,6 +11,7 @@ priv fn make_storyboard_test_server(out_root: Option<OutputRoot>) -> McpServer {
             instructions: "Test MCP server for storyboard tools",
         },
         out_root,
+        CaptureAllowlist.empty(),
     )
 }
 

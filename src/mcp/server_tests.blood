@@ -103,7 +103,7 @@ priv fn pure_failing_prompt_handler(args_json: str) -> std.Result<PromptResult, 
 }
 
 priv fn make_configured_server(out_root: Option<OutputRoot>) -> McpServer {
-    let srv = McpServer.new(test_server_info(), out_root)
+    let srv = McpServer.new(test_server_info(), out_root, CaptureAllowlist.empty())
     srv.register_tool(
         echo_confined_spec(),
         pure_echo_handler,
