@@ -1,0 +1,177 @@
+/// Deterministic small-resolution unit tests for `storyboard_cards.blood`.
+namespace blooddotdemo.cli
+
+priv fn buffers_bit_identical(a: blooddotdemo.LinearBuffer, b: blooddotdemo.LinearBuffer) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa.r != pb.r || pa.g != pb.g || pa.b != pb.b || pa.a != pb.a {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_test_storyboard_with_narration(
+    enabled: bool,
+    burn_in: bool,
+    scene_narration: Option<str>,
+    audio_narration: Option<str>,
+) -> (blooddotdemo.schema.Storyboard, blooddotdemo.timeline.Timeline) {
+    let sb = blooddotdemo.schema.Storyboard.default()
+    sb.captions.enabled = enabled
+    sb.captions.burn_in = burn_in
+    sb.scenes.push(blooddotdemo.schema.Scene {
+        id: .Some("intro"),
+        kind: .Card {
+            title: "blood.demo",
+            subtitle: .Some("Deterministic engine"),
+            badge: .Some("v2"),
+            body: .None,
+        },
+        duration_beats: 4.0,
+        stage: blooddotdemo.schema.StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: blooddotdemo.schema.Transition.default(),
+        pip: .None,
+        narration: scene_narration.clone(),
+    })
+    if audio_narration is .Some(text) {
+        sb.audio.narration = .Some(blooddotdemo.schema.NarrationConfig {
+            path: .None,
+            text: .Some(text.clone()),
+            voice: .None,
+            gain_db: 0.0,
+        })
+    }
+    let tl = blooddotdemo.timeline.Timeline {
+        fps: 60,
+        bpm: 120,
+        scenes: [
+            blooddotdemo.timeline.SceneEntry {
+                id: "intro",
+                duration_ns: 2_000_000_000,
+                hold_duration_ns: 0,
+                transition_in_kind: .Cut,
+                transition_in_ns: 0,
+            },
+        ],
+        beat_markers: [],
+        cues: [],
+    }
+    (sb, tl)
+}
+
+test "studio_preset_for_theme maps all variants and render_studio_backdrop_buffer is deterministic" {
+    assert(studio_preset_for_theme(.Blood) == .Blood)
+    assert(studio_preset_for_theme(.Catppuccin) == .Catppuccin)
+    assert(studio_preset_for_theme(.Midnight) == .Midnight)
+    assert(studio_preset_for_theme(.Sunset) == .Sunset)
+    assert(studio_preset_for_theme(.Aurora) == .Aurora)
+    assert(studio_preset_for_theme(.Minimal) == .Minimal)
+
+    let a1 = render_studio_backdrop_buffer(64, 36, .Midnight)?
+    let a2 = render_studio_backdrop_buffer(64, 36, .Midnight)?
+    let b = render_studio_backdrop_buffer(64, 36, .Blood)?
+    assert(a1.width == 64 && a1.height == 36 && a1.pixels.len() == 64 * 36)
+    assert(buffers_bit_identical(a1, a2))
+    assert(!buffers_bit_identical(a1, b))
+}
+
+test "render_studio_backdrop_buffer rejects zero and overflowing dimensions fail-closed" {
+    let zero_w = try render_studio_backdrop_buffer(0, 36, .Midnight)
+    assert(zero_w is .Err(.InvalidDimensions))
+
+    let zero_h = try render_studio_backdrop_buffer(64, 0, .Midnight)
+    assert(zero_h is .Err(.InvalidDimensions))
+
+    let overflow = try render_studio_backdrop_buffer(std.u64.MAX, 2, .Midnight)
+    assert(overflow is .Err(.InvalidDimensions))
+}
+
+test "render_card_scene_buffer composites deterministically and animates across local_ns" {
+    let bg = render_studio_backdrop_buffer(128, 72, .Catppuccin)?
+    let early = render_card_scene_buffer(
+        bg,
+        "blood.demo",
+        .Some("Native linear light"),
+        .Some("LAUNCH"),
+        .Some("Zero-render verified"),
+        0,
+    )?
+    let settled1 = render_card_scene_buffer(
+        bg,
+        "blood.demo",
+        .Some("Native linear light"),
+        .Some("LAUNCH"),
+        .Some("Zero-render verified"),
+        1_000_000_000,
+    )?
+    let settled2 = render_card_scene_buffer(
+        bg,
+        "blood.demo",
+        .Some("Native linear light"),
+        .Some("LAUNCH"),
+        .Some("Zero-render verified"),
+        1_000_000_000,
+    )?
+
+    assert(!buffers_bit_identical(bg, settled1))
+    assert(!buffers_bit_identical(early, settled1))
+    assert(buffers_bit_identical(settled1, settled2))
+
+    let bad = blooddotdemo.LinearBuffer { width: 0, height: 0, pixels: [] }
+    let bad_res = try render_card_scene_buffer(bad, "x", .None, .None, .None, 0)
+    assert(bad_res is .Err(.InvalidDimensions))
+}
+
+test "render_codediff_scene_buffer composites deterministically and animates across local_ns" {
+    let bg = render_studio_backdrop_buffer(128, 72, .Aurora)?
+    let before = "fn f() -> u64 {\n  1\n}"
+    let after = "fn f() -> u64 {\n  42\n  // ok\n}"
+
+    let early = render_codediff_scene_buffer(bg, before, after, 0)?
+    let settled1 = render_codediff_scene_buffer(bg, before, after, 1_500_000_000)?
+    let settled2 = render_codediff_scene_buffer(bg, before, after, 1_500_000_000)?
+
+    assert(!buffers_bit_identical(bg, settled1))
+    assert(!buffers_bit_identical(early, settled1))
+    assert(buffers_bit_identical(settled1, settled2))
+
+    let bad = blooddotdemo.LinearBuffer { width: 64, height: 36, pixels: [] }
+    let bad_res = try render_codediff_scene_buffer(bad, before, after, 0)
+    assert(bad_res is .Err(.InvalidDimensions))
+}
+
+test "apply_storyboard_captions_buffer handles disabled, inactive, active, and audio fallback cues" {
+    let bg = render_studio_backdrop_buffer(128, 72, .Minimal)?
+
+    let (sb_disabled, tl_disabled) = make_test_storyboard_with_narration(true, false, .Some("Hello world"), .None)
+    let out_disabled = apply_storyboard_captions_buffer(bg, sb_disabled, tl_disabled, 500_000_000)?
+    assert(buffers_bit_identical(bg, out_disabled))
+
+    let (sb_off, tl_off) = make_test_storyboard_with_narration(false, true, .Some("Hello world"), .None)
+    let out_off = apply_storyboard_captions_buffer(bg, sb_off, tl_off, 500_000_000)?
+    assert(buffers_bit_identical(bg, out_off))
+
+    let (sb_on, tl_on) = make_test_storyboard_with_narration(true, true, .Some("Hello world"), .None)
+    let out_inactive = apply_storyboard_captions_buffer(bg, sb_on, tl_on, 5_000_000_000)?
+    assert(buffers_bit_identical(bg, out_inactive))
+
+    let out_active1 = apply_storyboard_captions_buffer(bg, sb_on, tl_on, 500_000_000)?
+    let out_active2 = apply_storyboard_captions_buffer(bg, sb_on, tl_on, 500_000_000)?
+    assert(!buffers_bit_identical(bg, out_active1))
+    assert(buffers_bit_identical(out_active1, out_active2))
+
+    let (sb_fallback, tl_fallback) = make_test_storyboard_with_narration(true, true, .None, .Some("Fallback narration"))
+    let cues = build_storyboard_caption_cues(sb_fallback, tl_fallback)?
+    assert(cues.len() == 1)
+    let out_fb = apply_storyboard_captions_buffer(bg, sb_fallback, tl_fallback, 500_000_000)?
+    assert(!buffers_bit_identical(bg, out_fb))
+}
