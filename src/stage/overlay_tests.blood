@@ -1,0 +1,238 @@
+/// Deterministic unit tests for `src/stage/overlay.blood`.
+namespace blooddotdemo
+
+priv fn make_overlay_buf(width: u64, height: u64, px: LinearPixel) -> LinearBuffer {
+    linear_buffer_filled(width, height, px) catch {
+        _ => {
+            assert(false)
+            LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+}
+
+test "spotlight dimming preserves focus interior and scales surround in linear light" {
+    let base = LinearPixel { r: 0.8, g: 0.4, b: 0.2, a: 0.9 }
+    let fb = make_overlay_buf(120, 100, base)
+    let mask = SpotlightMask {
+        rects: [
+            FocusRect { x: 30.0, y: 25.0, width: 60.0, height: 50.0, corner_radius: 8.0 },
+        ],
+        dim_opacity: 0.75,
+        feather_px: 10.0,
+    }
+
+    apply_spotlight_dimming(mut fb, mask) catch {
+        _ => assert(false)
+    }
+
+    // Centre of focus rect (60, 50) must be completely un-dimmed.
+    let inside = fb.pixels[50 * 120 + 60]
+    assert(approx_eq(inside.r, 0.8, 1.0e-9))
+    assert(approx_eq(inside.g, 0.4, 1.0e-9))
+    assert(approx_eq(inside.b, 0.2, 1.0e-9))
+    assert(approx_eq(inside.a, 0.9, 1.0e-9))
+
+    // Far surround pixel (5, 5) must be dimmed to 25% linear brightness (1.0 - 0.75).
+    let outside = fb.pixels[5 * 120 + 5]
+    assert(approx_eq(outside.r, 0.2, 1.0e-6))
+    assert(approx_eq(outside.g, 0.1, 1.0e-6))
+    assert(approx_eq(outside.b, 0.05, 1.0e-6))
+    assert(approx_eq(outside.a, 0.9, 1.0e-9))
+
+    // Feathered transition at (25, 50) is 5px outside left edge (x=30) -> strictly between inside and outside.
+    let edge = fb.pixels[50 * 120 + 25]
+    assert(edge.r > outside.r && edge.r < inside.r)
+}
+
+test "spotlight dimming supports multiple focus rectangles and fails closed on invalid mask" {
+    let base = LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let fb = make_overlay_buf(100, 60, base)
+    let mask = SpotlightMask {
+        rects: [
+            FocusRect { x: 10.0, y: 15.0, width: 25.0, height: 30.0, corner_radius: 4.0 },
+            FocusRect { x: 65.0, y: 15.0, width: 25.0, height: 30.0, corner_radius: 4.0 },
+        ],
+        dim_opacity: 0.8,
+        feather_px: 0.0,
+    }
+
+    apply_spotlight_dimming(mut fb, mask) catch {
+        _ => assert(false)
+    }
+
+    // Both focus centres remain at 1.0; gap between them (50, 30) dims to 0.2.
+    assert(approx_eq(fb.pixels[30 * 100 + 22].r, 1.0, 1.0e-6))
+    assert(approx_eq(fb.pixels[30 * 100 + 77].r, 1.0, 1.0e-6))
+    assert(approx_eq(fb.pixels[30 * 100 + 50].r, 0.2, 1.0e-6))
+
+    let empty_mask = SpotlightMask { rects: [], dim_opacity: 0.5, feather_px: 4.0 }
+    let bad = try apply_spotlight_dimming(mut fb, empty_mask)
+    assert(bad.is_err())
+}
+
+test "callout box renders anti-aliased border, drop shadow, and accurate bounds" {
+    let bg = LinearPixel { r: 0.4, g: 0.4, b: 0.4, a: 1.0 }
+    let fb = make_overlay_buf(160, 120, bg)
+    let callout = CalloutBox {
+        x: 30.0,
+        y: 20.0,
+        width: 100.0,
+        height: 60.0,
+        corner_radius: 10.0,
+        border_thickness: 3.0,
+        border_color: LinearPixel { r: 1.0, g: 0.8, b: 0.1, a: 1.0 },
+        fill_color: LinearPixel { r: 0.05, g: 0.05, b: 0.08, a: 0.8 },
+        shadow_opacity: 0.6,
+        shadow_offset_y: 8.0,
+        shadow_spread_near: 4.0,
+        shadow_spread_far: 16.0,
+        opacity: 1.0,
+    }
+
+    let res = render_callout(mut fb, callout) catch {
+        _ => {
+            assert(false)
+            OverlayRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+
+    assert(approx_eq(res.bounds.min_x, 30.0, 1.0e-9))
+    assert(approx_eq(res.bounds.min_y, 20.0, 1.0e-9))
+    assert(approx_eq(res.bounds.max_x, 130.0, 1.0e-9))
+    assert(approx_eq(res.bounds.max_y, 80.0, 1.0e-9))
+    assert(res.peak_luminance > 0.7)
+
+    // Top border pixel at (80, 21) shows yellow-gold highlight border.
+    let border_px = fb.pixels[21 * 160 + 80]
+    assert(border_px.r > 0.8 && border_px.g > 0.6 && border_px.b < 0.2)
+
+    // Interior pixel at (80, 50) reflects dark translucent fill over grey bg.
+    let inner_px = fb.pixels[50 * 160 + 80]
+    assert(inner_px.r < 0.2)
+
+    // Drop shadow below bottom edge at (80, 86) darkens background (0.4).
+    let shadow_px = fb.pixels[86 * 160 + 80]
+    assert(shadow_px.r < 0.35)
+}
+
+test "pip overlay enforces rounded clipping, border, and screen edge clipping" {
+    let bg = LinearPixel { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }
+    let fb = make_overlay_buf(140, 120, bg)
+    let src = make_overlay_buf(32, 32, LinearPixel { r: 0.2, g: 0.9, b: 0.3, a: 1.0 })
+    let pip = PipOverlay {
+        x: 20.0,
+        y: 20.0,
+        width: 80.0,
+        height: 80.0,
+        corner_radius: 24.0,
+        border_thickness: 2.0,
+        border_color: LinearPixel { r: 0.95, g: 0.95, b: 1.0, a: 1.0 },
+        shadow_opacity: 0.5,
+        shadow_offset_y: 6.0,
+        shadow_spread_near: 3.0,
+        shadow_spread_far: 12.0,
+        opacity: 1.0,
+    }
+
+    let res = render_pip(mut fb, src, pip) catch {
+        _ => {
+            assert(false)
+            OverlayRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    assert(res.peak_luminance > 0.6)
+
+    // Centre of PiP (60, 60) samples green source plate.
+    let center_px = fb.pixels[60 * 140 + 60]
+    assert(center_px.g > 0.8 && center_px.r < 0.3)
+
+    // Outer corner of bounding box (21, 21) is outside corner_radius=24, so source green must NOT leak.
+    let corner_px = fb.pixels[21 * 140 + 21]
+    assert(corner_px.g < 0.2)
+
+    // Partially off-screen PiP clips cleanly without panic.
+    let clipped_pip = PipOverlay {
+        x: 110.0,
+        y: 90.0,
+        width: 60.0,
+        height: 60.0,
+        corner_radius: 12.0,
+        border_thickness: 2.0,
+        border_color: LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+        shadow_opacity: 0.4,
+        shadow_offset_y: 4.0,
+        shadow_spread_near: 2.0,
+        shadow_spread_far: 8.0,
+        opacity: 1.0,
+    }
+    let clipped_res = render_pip(mut fb, src, clipped_pip) catch {
+        _ => {
+            assert(false)
+            OverlayRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    assert(approx_eq(clipped_res.bounds.max_x, 170.0, 1.0e-9))
+}
+
+test "overlay compositing is bit-identical across repeated runs" {
+    let bg = LinearPixel { r: 0.3, g: 0.35, b: 0.4, a: 1.0 }
+    let fb_a = make_overlay_buf(96, 80, bg)
+    let fb_b = make_overlay_buf(96, 80, bg)
+    let mask = SpotlightMask {
+        rects: [FocusRect { x: 20.0, y: 15.0, width: 56.0, height: 50.0, corner_radius: 8.0 }],
+        dim_opacity: 0.65,
+        feather_px: 8.0,
+    }
+    let callout = CalloutBox {
+        x: 20.0,
+        y: 15.0,
+        width: 56.0,
+        height: 50.0,
+        corner_radius: 8.0,
+        border_thickness: 2.0,
+        border_color: LinearPixel { r: 0.9, g: 0.95, b: 1.0, a: 1.0 },
+        fill_color: LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+        shadow_opacity: 0.4,
+        shadow_offset_y: 5.0,
+        shadow_spread_near: 2.0,
+        shadow_spread_far: 10.0,
+        opacity: 1.0,
+    }
+
+    apply_spotlight_dimming(mut fb_a, mask) catch { _ => assert(false) }
+    apply_spotlight_dimming(mut fb_b, mask) catch { _ => assert(false) }
+    let _ra = render_callout(mut fb_a, callout) catch {
+        _ => {
+            assert(false)
+            OverlayRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    let _rb = render_callout(mut fb_b, callout) catch {
+        _ => {
+            assert(false)
+            OverlayRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+
+    for i in 0..fb_a.pixels.len() {
+        assert(fb_a.pixels[i].r.to_bits() == fb_b.pixels[i].r.to_bits())
+        assert(fb_a.pixels[i].g.to_bits() == fb_b.pixels[i].g.to_bits())
+        assert(fb_a.pixels[i].b.to_bits() == fb_b.pixels[i].b.to_bits())
+        assert(fb_a.pixels[i].a.to_bits() == fb_b.pixels[i].a.to_bits())
+    }
+}
