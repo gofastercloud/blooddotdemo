@@ -1,0 +1,262 @@
+namespace blooddotdemo.scene3d.geom
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn vec3_approx_eq(a: Vec3, b: Vec3, tol: f64) -> bool {
+    approx_eq(a.x, b.x, tol) && approx_eq(a.y, b.y, tol) && approx_eq(a.z, b.z, tol)
+}
+
+priv fn check_orthonormal(basis: OrthonormalBasis) {
+    assert(approx_eq(vec3_length(basis.tangent), 1.0, 1.0e-12))
+    assert(approx_eq(vec3_length(basis.bitangent), 1.0, 1.0e-12))
+    assert(approx_eq(vec3_length(basis.normal), 1.0, 1.0e-12))
+    assert(approx_eq(vec3_dot(basis.tangent, basis.bitangent), 0.0, 1.0e-12))
+    assert(approx_eq(vec3_dot(basis.tangent, basis.normal), 0.0, 1.0e-12))
+    assert(approx_eq(vec3_dot(basis.bitangent, basis.normal), 0.0, 1.0e-12))
+    let cross_tb = vec3_cross(basis.tangent, basis.bitangent)
+    assert(vec3_approx_eq(cross_tb, basis.normal, 1.0e-12))
+}
+
+test "tangent frame is orthonormal across axes and -Z singularity" {
+    let normals: Vec<Vec3> = [
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        vec3(0.3, -0.7, 0.64),
+        vec3(-0.5, 0.2, -0.84),
+        vec3_zero(),
+    ]
+    for i in 0..normals.len() {
+        let basis = onb_from_normal(normals[i])
+        check_orthonormal(basis)
+        let local = vec3(0.4, -1.2, 0.8)
+        let world = onb_to_world(basis, local)
+        let back = onb_to_local(basis, world)
+        assert(vec3_approx_eq(back, local, 1.0e-11))
+    }
+}
+
+test "vector and transform round-trips handle degenerate and TRS cases" {
+    let z = vec3_normalise(vec3_zero())
+    assert(vec3_approx_eq(z, vec3_zero(), 1.0e-12))
+    let n_nan = vec3_normalise(vec3(std.f64.NAN, 1.0, 0.0))
+    assert(vec3_is_finite(n_nan))
+
+    let trs = transform_from_trs(
+        vec3(2.0, -1.0, 3.0),
+        vec3(0.3, -0.5, 0.8),
+        vec3(1.5, 0.5, 2.0),
+    )
+    let p = vec3(1.0, 2.0, -0.5)
+    let wp = transform_point(trs, p)
+    let local_ray = transform_ray_to_local(trs, ray_new(wp, vec3(0.0, 1.0, 0.0), 0.0, 10.0))
+    assert(vec3_approx_eq(local_ray.origin, p, 1.0e-10))
+
+    // Non-uniform scale normal must remain perpendicular to transformed tangent.
+    let local_t = vec3(1.0, 0.0, 0.0)
+    let local_n = vec3(0.0, 1.0, 0.0)
+    let wt = transform_vector(trs, local_t)
+    let wn = transform_normal(trs, local_n)
+    assert(approx_eq(vec3_dot(wt, wn), 0.0, 1.0e-11))
+    assert(approx_eq(vec3_length(wn), 1.0, 1.0e-11))
+}
+
+test "aabb handles axis-aligned rays, zero rays, and degenerate bounds safely" {
+    let empty = aabb_empty()
+    assert(aabb_is_empty(empty))
+    assert(approx_eq(aabb_surface_area(empty), 0.0, 1.0e-12))
+
+    let box_b = aabb_new(vec3(-1.0, -2.0, -3.0), vec3(1.0, 2.0, 3.0))
+    assert(aabb_longest_axis(box_b) == 2)
+    assert(approx_eq(aabb_surface_area(box_b), 88.0, 1.0e-12))
+
+    // Grazing/axis-aligned ray along X with dir.y == 0 and dir.z == 0.
+    let axis_ray = ray_new(vec3(-5.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), 0.001, 100.0)
+    let hit = aabb_intersect(box_b, axis_ray, 100.0)
+    assert(hit is .Some(t) && approx_eq(t, 4.0, 1.0e-12))
+
+    // Ray on boundary plane y == -2.0 with dir.y == 0 must not produce NaN.
+    let edge_ray = ray_new(vec3(-5.0, -2.0, 0.0), vec3(1.0, 0.0, 0.0), 0.001, 100.0)
+    assert(aabb_intersect(box_b, edge_ray, 100.0).is_some())
+
+    // Zero-length ray fails closed.
+    let zero_ray = ray_new(vec3_zero(), vec3_zero(), 0.001, 100.0)
+    assert(aabb_intersect(box_b, zero_ray, 100.0).is_none())
+}
+
+test "area light surface sampling produces points on light with exact pdf" {
+    let rect = primitive_new(
+        .RectLight { half_width: 2.0, half_height: 1.5, two_sided: false },
+        transform_translate(vec3(0.0, 4.0, 0.0)),
+        10,
+        100,
+    )
+    let rs = sample_light_surface(rect, 0.25, 0.75)
+    assert(rs is .Some(s) && approx_eq(s.area, 12.0, 1.0e-12) && approx_eq(s.pdf, 1.0 / 12.0, 1.0e-12))
+    if rs is .Some(s) {
+        assert(approx_eq(s.position.z, 0.0, 1.0e-12))
+        assert(std.f64.abs(s.position.x) <= 2.0 + 1.0e-12)
+        assert(std.f64.abs(s.position.y - 4.0) <= 1.5 + 1.0e-12)
+    }
+
+    let disc = primitive_new(
+        .DiscLight { radius: 2.0, two_sided: true },
+        transform_identity(),
+        11,
+        101,
+    )
+    let ds = sample_light_surface(disc, 0.5, 0.25)
+    assert(ds is .Some(s) && approx_eq(s.area, 4.0 * std.f64.PI, 1.0e-12))
+    if ds is .Some(s) {
+        assert(s.position.x * s.position.x + s.position.y * s.position.y <= 4.0 + 1.0e-10)
+    }
+}
+
+test "procedural studio sky is finite, non-negative, and deterministic" {
+    let dirs: Vec<Vec3> = [
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, -1.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        vec3(0.55, 0.72, 0.42),
+        vec3(-0.65, 0.50, -0.57),
+        vec3_zero(),
+        vec3(std.f64.NAN, std.f64.INFINITY, -1.0),
+    ]
+    for i in 0..dirs.len() {
+        let c1 = eval_studio_sky(dirs[i])
+        let c2 = eval_studio_sky(dirs[i])
+        assert(vec3_is_finite(c1))
+        assert(c1.x >= 0.0 && c1.y >= 0.0 && c1.z >= 0.0)
+        assert(std.f64.to_bits(c1.x) == std.f64.to_bits(c2.x))
+        assert(std.f64.to_bits(c1.y) == std.f64.to_bits(c2.y))
+        assert(std.f64.to_bits(c1.z) == std.f64.to_bits(c2.z))
+    }
+}
+
+priv fn build_hero_studio_scene() -> Vec<Primitive> {
+    [
+        primitive_new(
+            .Sphere { centre: vec3_zero(), radius: 0.75 },
+            transform_translate(vec3(-2.0, 0.75, 0.0)),
+            1,
+            1,
+        ),
+        primitive_new(
+            .RoundedBox { half_extents: vec3(0.6, 0.8, 0.5), radius: 0.12 },
+            transform_from_trs(vec3(0.0, 0.8, 0.0), vec3(0.0, 0.4, 0.0), vec3_one()),
+            2,
+            2,
+        ),
+        primitive_new(
+            .BevelledFin {
+                half_width: 0.65,
+                half_height: 0.9,
+                half_depth: 0.15,
+                bevel: 0.06,
+                top_taper: 0.45,
+            },
+            transform_translate(vec3(2.2, 0.96, -0.3)),
+            3,
+            3,
+        ),
+        primitive_new(
+            .StudioPlane { half_width: 0.0, half_depth: 0.0 },
+            transform_identity(),
+            4,
+            4,
+        ),
+        primitive_new(
+            .StudioPlane { half_width: 3.0, half_depth: 2.0 },
+            transform_from_trs(vec3(0.0, 2.0, -4.0), vec3(std.f64.HALF_PI, 0.0, 0.0), vec3_one()),
+            5,
+            5,
+        ),
+        primitive_new(
+            .RectLight { half_width: 1.5, half_height: 1.0, two_sided: true },
+            transform_from_trs(vec3(0.0, 4.0, 1.0), vec3(std.f64.HALF_PI, 0.0, 0.0), vec3_one()),
+            6,
+            6,
+        ),
+        primitive_new(
+            .DiscLight { radius: 0.8, two_sided: true },
+            transform_translate(vec3(-2.5, 3.0, -2.5)),
+            7,
+            7,
+        ),
+    ]
+}
+
+test "empty bvh and invalid rays fail closed without panics" {
+    let empty_prims: Vec<Primitive> = []
+    let bvh = bvh_build(empty_prims)
+    let r = ray_new(vec3(0.0, 1.0, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0)
+    assert(bvh_intersect(bvh, r).is_none())
+    assert(!bvh_occluded(bvh, r))
+
+    let bad_ray = ray_new(vec3_zero(), vec3_zero(), 0.001, 100.0)
+    assert(bvh_intersect(bvh, bad_ray).is_none())
+    assert(!bvh_occluded(bvh, bad_ray))
+}
+
+test "bvh build is deterministic and matches brute force across all primitives" {
+    let scene_a = build_hero_studio_scene()
+    let scene_b = build_hero_studio_scene()
+    let bvh_a = bvh_build(scene_a)
+    let bvh_b = bvh_build(scene_b)
+
+    assert(bvh_a.nodes.len() == bvh_b.nodes.len())
+    assert(bvh_a.prim_indices.len() == bvh_b.prim_indices.len())
+    for i in 0..bvh_a.nodes.len() {
+        assert(bvh_a.nodes[i] == bvh_b.nodes[i])
+    }
+
+    let rays: Vec<Ray> = [
+        // Hit sphere
+        ray_new(vec3(-2.0, 0.75, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+        // Hit rounded box
+        ray_new(vec3(0.0, 0.8, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+        // Hit bevelled fin
+        ray_new(vec3(2.2, 0.9, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+        // Hit bounded studio plane backwall
+        ray_new(vec3(0.0, 2.0, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+        // Hit infinite studio floor
+        ray_new(vec3(10.0, 2.0, 10.0), vec3(0.0, -1.0, 0.0), 0.001, 100.0),
+        // Hit rect light
+        ray_new(vec3(0.0, 1.0, 1.0), vec3(0.0, 1.0, 0.0), 0.001, 100.0),
+        // Hit disc light
+        ray_new(vec3(-2.5, 3.0, 2.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+        // Miss into sky
+        ray_new(vec3(0.0, 2.0, 5.0), vec3(0.0, 1.0, 0.0), 0.001, 100.0),
+        // Inside sphere (front_face == false)
+        ray_new(vec3(-2.0, 0.75, 0.0), vec3(0.0, 0.0, -1.0), 0.001, 100.0),
+    ]
+
+    for i in 0..rays.len() {
+        let r = rays[i]
+        let bf = brute_force_intersect(bvh_a.primitives.view_of(), r)
+        let bv = bvh_intersect(bvh_a, r)
+        let occ = bvh_occluded(bvh_a, r)
+        match (bf, bv) {
+            (.Some(h1), .Some(h2)) => {
+                assert(occ)
+                assert(h1.primitive_id == h2.primitive_id)
+                assert(h1.material_id == h2.material_id)
+                assert(h1.front_face == h2.front_face)
+                assert(approx_eq(h1.t, h2.t, 1.0e-9))
+                check_orthonormal(h2.tangent_basis)
+            },
+            (.None, .None) => {
+                assert(!occ)
+            },
+            (.Some(_), .None) => {
+                assert(false)
+            },
+            (.None, .Some(_)) => {
+                assert(false)
+            },
+        }
+    }
+}

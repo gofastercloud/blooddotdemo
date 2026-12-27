@@ -1,0 +1,438 @@
+/// Deterministic Surface Area Heuristic (SAH) Bounding Volume Hierarchy.
+///
+/// Uses 12-bin SAH splits, flat cache-friendly node storage, and iterative
+/// stack-based closest-hit and shadow-occlusion traversal.
+namespace blooddotdemo.scene3d.geom
+
+priv const NUM_BINS: u64 = 12
+priv const MAX_DEPTH: u64 = 64
+
+/// Flat BVH node storing either internal child indices or a leaf primitive slice.
+@derive(Eq)
+pub struct BvhNode {
+    pub bounds: Aabb,
+    pub left_or_first: u64,
+    pub right_or_count: u64,
+    pub is_leaf: bool,
+}
+
+/// Binned SAH BVH over bounded primitives, plus a side list of unbounded planes.
+pub struct Bvh {
+    pub nodes: Vec<BvhNode>,
+    pub prim_indices: Vec<u64>,
+    pub primitives: Vec<Primitive>,
+    pub unbounded_indices: Vec<u64>,
+}
+
+priv fn bin_index(coord: f64, c_min: f64, inv_span: f64) -> u64 {
+    let scaled = (coord - c_min) * inv_span * NUM_BINS.to_f64()
+    let idx = std.f64.floor(scaled).to_i64()
+    if idx < 0 {
+        0
+    } else if idx >= NUM_BINS.to_i64() {
+        NUM_BINS - 1
+    } else {
+        idx.to_u64()
+    }
+}
+
+priv fn partition_range(
+    mut prim_indices: Vec<u64>,
+    prim_centroids: [Vec3],
+    start: u64,
+    end: u64,
+    axis: u64,
+    c_min: f64,
+    inv_span: f64,
+    split_bin: u64,
+) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let idx = prim_indices[lo]
+        let b = bin_index(vec3_axis(prim_centroids[idx], axis), c_min, inv_span)
+        if b <= split_bin {
+            lo += 1
+        } else {
+            hi -= 1
+            let tmp = prim_indices[lo]
+            prim_indices[lo] = prim_indices[hi]
+            prim_indices[hi] = tmp
+        }
+    }
+    lo
+}
+
+priv fn find_best_sah_split(
+    prim_indices: [u64],
+    prim_bounds: [Aabb],
+    prim_centroids: [Vec3],
+    start: u64,
+    end: u64,
+    parent_area: f64,
+    centroid_bounds: Aabb,
+) -> (u64, u64, f64, f64, f64) {
+    let best_axis: u64 = 3
+    let best_bin: u64 = 0
+    let best_cost: f64 = 1.0e30
+    let best_cmin: f64 = 0.0
+    let best_inv_span: f64 = 0.0
+
+    let bin_bounds: Vec<Aabb> = Vec.filled<Aabb>(NUM_BINS, aabb_empty())
+    let bin_counts: Vec<u64> = Vec.filled<u64>(NUM_BINS, 0)
+    let left_areas: Vec<f64> = Vec.filled<f64>(NUM_BINS - 1, 0.0)
+    let left_counts: Vec<u64> = Vec.filled<u64>(NUM_BINS - 1, 0)
+
+    for axis in 0..3 {
+        let c_min = vec3_axis(centroid_bounds.min, axis)
+        let c_max = vec3_axis(centroid_bounds.max, axis)
+        let span = c_max - c_min
+        if span <= 1.0e-12 {
+            continue
+        }
+        let inv_span = 1.0 / span
+
+        for i in 0..NUM_BINS {
+            bin_bounds[i] = aabb_empty()
+            bin_counts[i] = 0
+        }
+        for i in start..end {
+            let pid = prim_indices[i]
+            let b = bin_index(vec3_axis(prim_centroids[pid], axis), c_min, inv_span)
+            bin_bounds[b] = aabb_union(bin_bounds[b], prim_bounds[pid])
+            bin_counts[b] += 1
+        }
+
+        let acc_b = aabb_empty()
+        let acc_c: u64 = 0
+        for i in 0..(NUM_BINS - 1) {
+            acc_b = aabb_union(acc_b, bin_bounds[i])
+            acc_c += bin_counts[i]
+            left_areas[i] = aabb_surface_area(acc_b)
+            left_counts[i] = acc_c
+        }
+
+        let right_b = aabb_empty()
+        let right_c: u64 = 0
+        let inv_parent = if parent_area > 1.0e-20 { 1.0 / parent_area } else { 0.0 }
+        let s_idx = NUM_BINS - 1
+        while s_idx > 0 {
+            let split = s_idx - 1
+            right_b = aabb_union(right_b, bin_bounds[split + 1])
+            right_c += bin_counts[split + 1]
+            let lc = left_counts[split]
+            if lc > 0 && right_c > 0 {
+                let sah = if inv_parent > 0.0 {
+                    0.125 + (lc.to_f64() * left_areas[split] + right_c.to_f64() * aabb_surface_area(right_b)) * inv_parent
+                } else {
+                    (lc + right_c).to_f64()
+                }
+                if sah < best_cost {
+                    best_cost = sah
+                    best_axis = axis
+                    best_bin = split
+                    best_cmin = c_min
+                    best_inv_span = inv_span
+                }
+            }
+            s_idx -= 1
+        }
+    }
+
+    (best_axis, best_bin, best_cost, best_cmin, best_inv_span)
+}
+
+priv fn build_recursive(
+    mut nodes: Vec<BvhNode>,
+    mut prim_indices: Vec<u64>,
+    prim_bounds: [Aabb],
+    prim_centroids: [Vec3],
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> u64 {
+    let node_idx = nodes.len()
+    nodes.push(BvhNode {
+        bounds: aabb_empty(),
+        left_or_first: 0,
+        right_or_count: 0,
+        is_leaf: true,
+    })
+
+    let node_bounds = aabb_empty()
+    let centroid_bounds = aabb_empty()
+    for i in start..end {
+        let pid = prim_indices[i]
+        node_bounds = aabb_union(node_bounds, prim_bounds[pid])
+        centroid_bounds = aabb_expand_point(centroid_bounds, prim_centroids[pid])
+    }
+
+    let count = end - start
+    if count <= 2 || depth >= MAX_DEPTH {
+        nodes[node_idx] = BvhNode {
+            bounds: node_bounds,
+            left_or_first: start,
+            right_or_count: count,
+            is_leaf: true,
+        }
+        return node_idx
+    }
+
+    let parent_area = aabb_surface_area(node_bounds)
+    let (best_axis, best_bin, best_cost, best_cmin, best_inv_span) = find_best_sah_split(
+        prim_indices.view_of(),
+        prim_bounds,
+        prim_centroids,
+        start,
+        end,
+        parent_area,
+        centroid_bounds,
+    )
+
+    let mid = start + count / 2
+    if best_axis < 3 {
+        if best_cost >= count.to_f64() && count <= 4 {
+            nodes[node_idx] = BvhNode {
+                bounds: node_bounds,
+                left_or_first: start,
+                right_or_count: count,
+                is_leaf: true,
+            }
+            return node_idx
+        }
+        let split_mid = partition_range(
+            mut prim_indices,
+            prim_centroids,
+            start,
+            end,
+            best_axis,
+            best_cmin,
+            best_inv_span,
+            best_bin,
+        )
+        if split_mid > start && split_mid < end {
+            mid = split_mid
+        }
+    } else if count <= 4 {
+        nodes[node_idx] = BvhNode {
+            bounds: node_bounds,
+            left_or_first: start,
+            right_or_count: count,
+            is_leaf: true,
+        }
+        return node_idx
+    }
+
+    let left = build_recursive(
+        mut nodes,
+        mut prim_indices,
+        prim_bounds,
+        prim_centroids,
+        start,
+        mid,
+        depth + 1,
+    )
+    let right = build_recursive(
+        mut nodes,
+        mut prim_indices,
+        prim_bounds,
+        prim_centroids,
+        mid,
+        end,
+        depth + 1,
+    )
+    nodes[node_idx] = BvhNode {
+        bounds: node_bounds,
+        left_or_first: left,
+        right_or_count: right,
+        is_leaf: false,
+    }
+    node_idx
+}
+
+/// Builds a deterministic binned SAH BVH from `primitives`.
+pub fn bvh_build(primitives: Vec<Primitive>) -> Bvh {
+    let n = primitives.len()
+    let prim_bounds: Vec<Aabb> = Vec.with_capacity<Aabb>(n)
+    let prim_centroids: Vec<Vec3> = Vec.with_capacity<Vec3>(n)
+    let prim_indices: Vec<u64> = Vec.with_capacity<u64>(n)
+    let unbounded: Vec<u64> = []
+
+    for i in 0..n {
+        let b_opt = primitive_bounds(primitives[i])
+        match b_opt {
+            .Some(b) => {
+                if aabb_is_finite(b) && !aabb_is_empty(b) {
+                    prim_bounds.push(b)
+                    prim_centroids.push(aabb_centre(b))
+                    prim_indices.push(i)
+                } else {
+                    prim_bounds.push(aabb_empty())
+                    prim_centroids.push(vec3_zero())
+                }
+            },
+            .None => {
+                prim_bounds.push(aabb_empty())
+                prim_centroids.push(vec3_zero())
+                unbounded.push(i)
+            },
+        }
+    }
+
+    let nodes: Vec<BvhNode> = Vec.with_capacity<BvhNode>(prim_indices.len() * 2)
+    if !prim_indices.is_empty() {
+        let _ = build_recursive(
+            mut nodes,
+            mut prim_indices,
+            prim_bounds.view_of(),
+            prim_centroids.view_of(),
+            0,
+            prim_indices.len(),
+            0,
+        )
+    }
+
+    Bvh {
+        nodes: nodes,
+        prim_indices: prim_indices,
+        primitives: primitives.clone(),
+        unbounded_indices: unbounded,
+    }
+}
+
+/// Finds the closest hit along `ray` using iterative stack-based BVH traversal.
+pub fn bvh_intersect(bvh: Bvh, ray: Ray) -> Option<HitRecord> {
+    if !ray_is_valid(ray) {
+        return .None
+    }
+    let best_t = ray.t_max
+    let best_hit: Option<HitRecord> = .None
+
+    for i in 0..bvh.unbounded_indices.len() {
+        let pid = bvh.unbounded_indices[i]
+        let hit_opt = primitive_intersect(bvh.primitives[pid], ray, best_t)
+        if hit_opt is .Some(hit) {
+            if hit.t < best_t || best_hit.is_none() {
+                best_t = hit.t
+                best_hit = .Some(hit)
+            }
+        }
+    }
+
+    if bvh.nodes.is_empty() {
+        return best_hit
+    }
+
+    let stack: Vec<u64> = Vec.with_capacity<u64>(64)
+    stack.push(0)
+
+    while !stack.is_empty() {
+        let node_idx = stack.pop() catch { NotFound => break }
+        let node = bvh.nodes[node_idx]
+        if aabb_intersect(node.bounds, ray, best_t).is_none() {
+            continue
+        }
+        if node.is_leaf {
+            let start = node.left_or_first
+            let end = start + node.right_or_count
+            for i in start..end {
+                let pid = bvh.prim_indices[i]
+                let hit_opt = primitive_intersect(bvh.primitives[pid], ray, best_t)
+                if hit_opt is .Some(hit) {
+                    if hit.t < best_t || best_hit.is_none() {
+                        best_t = hit.t
+                        best_hit = .Some(hit)
+                    }
+                }
+            }
+        } else {
+            let left_idx = node.left_or_first
+            let right_idx = node.right_or_count
+            let t_left = aabb_intersect(bvh.nodes[left_idx].bounds, ray, best_t)
+            let t_right = aabb_intersect(bvh.nodes[right_idx].bounds, ray, best_t)
+            match (t_left, t_right) {
+                (.Some(tl), .Some(tr)) => {
+                    if tl <= tr {
+                        stack.push(right_idx)
+                        stack.push(left_idx)
+                    } else {
+                        stack.push(left_idx)
+                        stack.push(right_idx)
+                    }
+                },
+                (.Some(_), .None) => {
+                    stack.push(left_idx)
+                },
+                (.None, .Some(_)) => {
+                    stack.push(right_idx)
+                },
+                (.None, .None) => {},
+            }
+        }
+    }
+
+    best_hit
+}
+
+/// Returns `true` if any primitive in `bvh` intersects `ray` within `[t_min, t_max]`.
+pub fn bvh_occluded(bvh: Bvh, ray: Ray) -> bool {
+    if !ray_is_valid(ray) {
+        return false
+    }
+
+    for i in 0..bvh.unbounded_indices.len() {
+        let pid = bvh.unbounded_indices[i]
+        if primitive_intersect(bvh.primitives[pid], ray, ray.t_max).is_some() {
+            return true
+        }
+    }
+
+    if bvh.nodes.is_empty() {
+        return false
+    }
+
+    let stack: Vec<u64> = Vec.with_capacity<u64>(64)
+    stack.push(0)
+
+    while !stack.is_empty() {
+        let node_idx = stack.pop() catch { NotFound => break }
+        let node = bvh.nodes[node_idx]
+        if aabb_intersect(node.bounds, ray, ray.t_max).is_none() {
+            continue
+        }
+        if node.is_leaf {
+            let start = node.left_or_first
+            let end = start + node.right_or_count
+            for i in start..end {
+                let pid = bvh.prim_indices[i]
+                if primitive_intersect(bvh.primitives[pid], ray, ray.t_max).is_some() {
+                    return true
+                }
+            }
+        } else {
+            stack.push(node.right_or_count)
+            stack.push(node.left_or_first)
+        }
+    }
+
+    false
+}
+
+/// Linear brute-force closest-hit intersection for parity verification.
+pub fn brute_force_intersect(primitives: [Primitive], ray: Ray) -> Option<HitRecord> {
+    if !ray_is_valid(ray) {
+        return .None
+    }
+    let best_t = ray.t_max
+    let best_hit: Option<HitRecord> = .None
+    for i in 0..primitives.len() {
+        let hit_opt = primitive_intersect(primitives[i], ray, best_t)
+        if hit_opt is .Some(hit) {
+            if hit.t < best_t || best_hit.is_none() {
+                best_t = hit.t
+                best_hit = .Some(hit)
+            }
+        }
+    }
+    best_hit
+}
