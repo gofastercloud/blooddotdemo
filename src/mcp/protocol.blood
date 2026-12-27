@@ -193,7 +193,7 @@ pub service Dispatch {
     fn get_prompt(name: str, arguments_json: str) -> PromptResult fails { RpcError }
 }
 
-priv struct RegisteredTool { spec: ToolSpec, handler: fn(ToolCallContext) -> std.Result<ToolCallResult, RpcError> }
+priv struct RegisteredTool { spec: ToolSpec, handler: Option<fn(ToolCallContext) -> std.Result<ToolCallResult, RpcError>> }
 priv struct RegisteredResource { spec: ResourceSpec, handler: fn(str) -> std.Result<ResourceContent, RpcError> }
 priv struct RegisteredPrompt { spec: PromptSpec, handler: fn(str) -> std.Result<PromptResult, RpcError> }
 

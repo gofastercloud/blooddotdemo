@@ -9,19 +9,25 @@ namespace blooddotdemo.mcp
 priv const MAX_RPC_LINE_BYTES: u64 = 4194304
 priv const MAX_RECORDED_EVENTS: u64 = 256
 
+priv fn dispatch_registered_tool(tools: Vec<RegisteredTool>, ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
+    for i in 0..tools.len() {
+        if tools[i].spec.name == ctx.name {
+            let .Some(h) = tools[i].handler else {
+                fail RpcError { code: JSONRPC_INTERNAL_ERROR, message: "tool \"${ctx.name}\" requires stateful McpServer dispatch" }
+            }
+            return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+        }
+    }
+    fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+}
+
 priv layer PureRegistryDispatch(
     tools: Vec<RegisteredTool>,
     resources: Vec<RegisteredResource>,
     prompts: Vec<RegisteredPrompt>,
 ): Dispatch {
     fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
-        for i in 0..tools.len() {
-            if tools[i].spec.name == ctx.name {
-                let h = tools[i].handler
-                return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
-            }
-        }
-        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+        dispatch_registered_tool(tools, ctx)?
     }
     fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
         for i in 0..resources.len() {
@@ -73,13 +79,7 @@ priv layer HostRegistryDispatch(
         if ctx.name == "render_demo" {
             return match handle_render_demo_host(ctx) { .Ok(res) => res, .Err(e) => fail e }
         }
-        for i in 0..tools.len() {
-            if tools[i].spec.name == ctx.name {
-                let h = tools[i].handler
-                return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
-            }
-        }
-        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+        dispatch_registered_tool(tools, ctx)?
     }
     fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
         for i in 0..resources.len() {
@@ -101,6 +101,29 @@ priv layer HostRegistryDispatch(
     }
 }
 
+priv service SessionHost {
+    fn open_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError>
+    fn render_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError>
+}
+
+priv layer PureSessionHost: SessionHost {
+    fn open_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+        handle_session_open_pure(mut store, ctx)
+    }
+    fn render_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+        handle_session_render_pure(mut store, ctx)
+    }
+}
+
+priv layer LiveSessionHost: SessionHost needs { std.sys.Fs, std.sys.Clock } {
+    fn open_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+        handle_session_open(mut store, ctx)
+    }
+    fn render_session(mut store: SessionStore, ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+        handle_session_render(mut store, ctx)
+    }
+}
+
 /// Native Blood MCP JSON-RPC 2.0 stdio server.
 pub struct McpServer {
     pub info: ServerInfo,
@@ -112,6 +135,7 @@ pub struct McpServer {
     tools: Vec<RegisteredTool>,
     resources: Vec<RegisteredResource>,
     prompts: Vec<RegisteredPrompt>,
+    pub sessions: SessionStore,
     pub progress_log: Vec<ProgressEvent>,
     pub cancelled_requests: Vec<CancellationEvent>,
 }
@@ -140,6 +164,7 @@ pub fn McpServer.new(
         tools: [],
         resources: [],
         prompts: [],
+        sessions: SessionStore.default(),
         progress_log: [],
         cancelled_requests: [],
     }
@@ -147,6 +172,7 @@ pub fn McpServer.new(
     register_storyboard_tools(mut srv)
     register_inspect_tools(mut srv)
     register_render_tools(mut srv)
+    register_session_tools(mut srv)
     register_resources(mut srv)
     register_prompts(mut srv)
     srv
@@ -170,6 +196,16 @@ pub fn McpServer.require_capture_scope(
     srv.capture_allowlist.require(scope)?
 }
 
+priv fn upsert_registered_tool(mut tools: Vec<RegisteredTool>, move reg: RegisteredTool) {
+    for i in 0..tools.len() {
+        if tools[i].spec.name == reg.spec.name {
+            tools[i] = move reg
+            return
+        }
+    }
+    tools.push(move reg)
+}
+
 /// Registers a tool specification and handler on `srv`.
 //bsq:future-use gofastercloud/blooddotdemo#5
 pub fn McpServer.register_tool(
@@ -177,14 +213,13 @@ pub fn McpServer.register_tool(
     spec: ToolSpec,
     handler: fn(ToolCallContext) -> std.Result<ToolCallResult, RpcError>,
 ) {
-    let reg = RegisteredTool { spec: spec.clone(), handler: handler }
-    for i in 0..srv.tools.len() {
-        if srv.tools[i].spec.name == spec.name {
-            srv.tools[i] = reg
-            return
-        }
-    }
-    srv.tools.push(reg)
+    upsert_registered_tool(mut srv.tools, RegisteredTool { spec: spec.clone(), handler: .Some(handler) })
+}
+
+/// Registers a tool specification whose dispatch is handled directly by
+/// `McpServer` (e.g. stateful session tools).
+priv fn register_tool_spec(mut srv: McpServer, spec: ToolSpec) {
+    upsert_registered_tool(mut srv.tools, RegisteredTool { spec: spec.clone(), handler: .None })
 }
 
 /// Registers a resource specification and reader on `srv`.
@@ -260,7 +295,7 @@ priv fn is_request_cancelled(srv: McpServer, id_raw: str) -> bool {
     false
 }
 
-priv fn handle_tools_call(srv: McpServer, id_raw: str, params_opt: Option<std.json.Cursor>) -> str needs { Dispatch } fails { RpcError } {
+priv fn handle_tools_call(mut srv: McpServer, id_raw: str, params_opt: Option<std.json.Cursor>) -> str needs { Dispatch, SessionHost } fails { RpcError } {
     if is_request_cancelled(srv, id_raw) {
         fail RpcError { code: JSONRPC_INVALID_REQUEST, message: "request cancelled by notifications/cancelled" }
     }
@@ -270,11 +305,27 @@ priv fn handle_tools_call(srv: McpServer, id_raw: str, params_opt: Option<std.js
     for i in 0..srv.tools.len() {
         if srv.tools[i].spec.name == tool_name {
             let ctx = ToolCallContext {
-                name: tool_name,
+                name: tool_name.clone(),
                 arguments_json: args_json,
                 output_root: srv.output_root.clone(),
                 capture_allowlist: srv.capture_allowlist.clone(),
                 progress_token: progress_tok,
+            }
+            if tool_name == "session_open" {
+                let res = match SessionHost.open_session(mut srv.sessions, ctx) { .Ok(r) => r, .Err(e) => fail e }
+                return encode_tool_call_result(res)
+            }
+            if tool_name == "session_set" {
+                let res = match handle_session_set(mut srv.sessions, ctx) { .Ok(r) => r, .Err(e) => fail e }
+                return encode_tool_call_result(res)
+            }
+            if tool_name == "session_undo" {
+                let res = match handle_session_undo(mut srv.sessions, ctx) { .Ok(r) => r, .Err(e) => fail e }
+                return encode_tool_call_result(res)
+            }
+            if tool_name == "session_render" {
+                let res = match SessionHost.render_session(mut srv.sessions, ctx) { .Ok(r) => r, .Err(e) => fail e }
+                return encode_tool_call_result(res)
             }
             return encode_tool_call_result(Dispatch.call_tool(ctx)?)
         }
@@ -326,12 +377,12 @@ priv fn dispatch_request(
     id_raw: str,
     method: str,
     params_opt: Option<std.json.Cursor>,
-) -> str needs { Dispatch } fails { RpcError } {
+) -> str needs { Dispatch, SessionHost } fails { RpcError } {
     if method == "initialize" { return handle_initialize(mut srv, params_opt) }
     if method == "server/discover" { return handle_discover(mut srv) }
     if method == "ping" { return "{}" }
     if method == "tools/list" { return "{\"tools\":${encode_tools_array(srv.tools)}}" }
-    if method == "tools/call" { return handle_tools_call(srv, id_raw, params_opt)? }
+    if method == "tools/call" { return handle_tools_call(mut srv, id_raw, params_opt)? }
     if method == "resources/list" { return "{\"resources\":${encode_resources_array(srv.resources)}}" }
     if method == "resources/read" { return handle_resources_read(srv, params_opt)? }
     if method == "prompts/list" { return "{\"prompts\":${encode_prompts_array(srv.prompts)}}" }
@@ -339,10 +390,7 @@ priv fn dispatch_request(
     fail RpcError { code: JSONRPC_METHOD_NOT_FOUND, message: "method not found: ${method}" }
 }
 
-/// Processes a single line-delimited JSON-RPC 2.0 message using the active
-/// `Dispatch` service.
-//bsq:future-use gofastercloud/blooddotdemo#5
-pub fn McpServer.handle_line_with_dispatch(mut srv: McpServer, line: str) -> Option<str> needs { Dispatch } {
+priv fn McpServer.handle_line_internal(mut srv: McpServer, line: str) -> Option<str> needs { Dispatch, SessionHost } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let bytes = std.bytes.of_str(trimmed)
@@ -399,6 +447,15 @@ pub fn McpServer.handle_line_with_dispatch(mut srv: McpServer, line: str) -> Opt
     }
 }
 
+/// Processes a single line-delimited JSON-RPC 2.0 message using the active
+/// `Dispatch` service.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn McpServer.handle_line_with_dispatch(mut srv: McpServer, line: str) -> Option<str> needs { Dispatch } {
+    provide { PureSessionHost } {
+        srv.handle_line_internal(line)
+    }
+}
+
 /// Processes a single line-delimited JSON-RPC 2.0 message using the registered
 /// pure handlers on `srv`.
 //bsq:future-use gofastercloud/blooddotdemo#5
@@ -406,8 +463,8 @@ pub fn McpServer.handle_line(mut srv: McpServer, line: str) -> Option<str> {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { PureRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
-        srv.handle_line_with_dispatch(line)
+    provide { PureRegistryDispatch(tools_copy, res_copy, prompts_copy), PureSessionHost } {
+        srv.handle_line_internal(line)
     }
 }
 
@@ -419,7 +476,7 @@ priv fn flush_pending_line(
     mut srv: McpServer,
     mut pending: std.bytes.Bytes,
     oversized: bool,
-) needs { std.sys.Stdio, Dispatch } fails { std.sys.IoError } {
+) needs { std.sys.Stdio, Dispatch, SessionHost } fails { std.sys.IoError } {
     if oversized {
         pending.clear()
         write_line_out(format_rpc_error("null", RpcError {
@@ -437,13 +494,10 @@ priv fn flush_pending_line(
         },
     }
     pending.clear()
-    if srv.handle_line_with_dispatch(line) is .Some(resp) { write_line_out(resp)? }
+    if srv.handle_line_internal(line) is .Some(resp) { write_line_out(resp)? }
 }
 
-/// Runs the line-delimited JSON-RPC 2.0 stdio server loop until stdin EOF,
-/// dispatching to the active `Dispatch` service.
-//bsq:future-use gofastercloud/blooddotdemo#5
-pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Stdio, Dispatch } fails { std.sys.IoError } {
+priv fn McpServer.run_stdio_internal(mut srv: McpServer) needs { std.sys.Stdio, Dispatch, SessionHost } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     let oversized = false
@@ -472,6 +526,15 @@ pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Std
     }
 }
 
+/// Runs the line-delimited JSON-RPC 2.0 stdio server loop until stdin EOF,
+/// dispatching to the active `Dispatch` service.
+//bsq:future-use gofastercloud/blooddotdemo#5
+pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Stdio, Dispatch } fails { std.sys.IoError } {
+    provide { PureSessionHost } {
+        srv.run_stdio_internal()?
+    }
+}
+
 /// Processes a single line-delimited JSON-RPC 2.0 message using the registered
 /// handlers on `srv` with live host capability dispatch.
 //bsq:future-use gofastercloud/blooddotdemo#5
@@ -482,8 +545,8 @@ pub fn McpServer.handle_line_host(
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { NoopRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
-        srv.handle_line_with_dispatch(line)
+    provide { NoopRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy), LiveSessionHost } {
+        srv.handle_line_internal(line)
     }
 }
 
@@ -494,8 +557,8 @@ pub fn McpServer.run_stdio(mut srv: McpServer) needs { std.sys.Stdio } fails { s
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { PureRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
-        srv.run_stdio_with_dispatch()?
+    provide { PureRegistryDispatch(tools_copy, res_copy, prompts_copy), PureSessionHost } {
+        srv.run_stdio_internal()?
     }
 }
 
@@ -504,11 +567,11 @@ pub fn McpServer.run_stdio(mut srv: McpServer) needs { std.sys.Stdio } fails { s
 //bsq:future-use gofastercloud/blooddotdemo#5
 pub fn McpServer.run_stdio_host(
     mut srv: McpServer,
-) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
+) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { StdioRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
-        srv.run_stdio_with_dispatch()?
+    provide { StdioRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy), LiveSessionHost } {
+        srv.run_stdio_internal()?
     }
 }
