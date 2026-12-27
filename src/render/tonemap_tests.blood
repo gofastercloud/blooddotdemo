@@ -1,0 +1,161 @@
+/// Unit tests for tone-mapping, IEC 61966-2-1 sRGB transfer functions, and
+/// deterministic per-pixel dithering.
+namespace blooddotdemo.render
+
+fn tm_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "iec 61966-2-1 srgb round-trip accuracy and non-finite sanitisation" {
+    // Toe segment, knee, mid-tones, and white.
+    let samples: Vec<f32> = [0.0, 0.001, 0.0031308, 0.01, 0.05, 0.18, 0.5, 0.85, 1.0]
+    for v in samples {
+        let s = linear_to_srgb(v)
+        let rt = srgb_to_linear(s)
+        assert(tm_approx_eq(rt, v, 1e-5))
+    }
+
+    // Exact linear toe check: 0.002 * 12.92 == 0.02584
+    assert(tm_approx_eq(linear_to_srgb(0.002), 0.02584, 1e-6))
+    assert(tm_approx_eq(srgb_to_linear(0.02584), 0.002, 1e-6))
+
+    // Clamping and NaN/Inf sanitisation.
+    assert(linear_to_srgb(-0.5) == 0.0)
+    assert(linear_to_srgb(2.5) == 1.0)
+    assert(linear_to_srgb(std.f32.NAN) == 0.0)
+    assert(linear_to_srgb(std.f32.INFINITY) == 0.0)
+    assert(linear_to_srgb(std.f32.NEG_INFINITY) == 0.0)
+
+    assert(srgb_to_linear(-0.2) == 0.0)
+    assert(srgb_to_linear(1.8) == 1.0)
+    assert(srgb_to_linear(std.f32.NAN) == 0.0)
+    assert(srgb_to_linear(std.f32.INFINITY) == 0.0)
+}
+
+test "agx and filmic tone-mapping monotonicity, dark continuity, and highlight roll-off" {
+    let levels: Vec<f32> = [0.0, 0.001, 0.01, 0.05, 0.18, 0.5, 1.0, 2.0, 5.0, 16.0, 64.0]
+
+    let prev_agx: f32 = -1.0
+    let prev_filmic: f32 = -1.0
+    for lv in levels {
+        let (ar, ag, ab) = tonemap_agx(lv, lv, lv)
+        assert(std.f32.is_finite(ar) && ar >= 0.0 && ar <= 1.0)
+        assert(ar >= prev_agx)
+        assert(tm_approx_eq(ar, ag, 1e-3) && tm_approx_eq(ar, ab, 1e-3))
+        prev_agx = ar
+
+        let (fr, fg, fb) = tonemap_filmic(lv, lv, lv)
+        assert(std.f32.is_finite(fr) && fr >= 0.0 && fr <= 1.0)
+        assert(fr >= prev_filmic)
+        assert(tm_approx_eq(fr, fg, 1e-6) && tm_approx_eq(fr, fb, 1e-6))
+        prev_filmic = fr
+    }
+
+    // Dark-tone continuity: zero maps to near-zero/zero and small positives stay small.
+    let (fz_r, _, _) = tonemap_filmic(0.0, 0.0, 0.0)
+    assert(fz_r == 0.0)
+    let (az_r, _, _) = tonemap_agx(0.0, 0.0, 0.0)
+    assert(az_r <= 0.001)
+
+    // Highlight desaturation: a bright saturated red (16.0, 0.5, 0.2) rolls off
+    // toward neutral rather than clipping harshly at pure (1.0, 0.5, 0.2).
+    let (hr_a, hg_a, hb_a) = tonemap_agx(16.0, 0.5, 0.2)
+    assert(hr_a > hg_a && hg_a >= hb_a)
+    assert(hg_a > 0.2)
+    assert(hr_a <= 1.0)
+
+    let (hr_f, hg_f, hb_f) = tonemap_filmic(16.0, 0.5, 0.2)
+    assert(hr_f > hg_f && hg_f > hb_f)
+    assert(hr_f <= 1.0)
+}
+
+test "dithering eliminates flat quantisation steps across shallow dark gradients" {
+    let w: u64 = 64
+    let h: u64 = 8
+    let c = canvas_new(w, h)
+    // Shallow dark gradient in linear light: 0.0002 -> 0.0018 (spans ~0.6 to ~6 in 8-bit sRGB).
+    for y in 0..h {
+        for x in 0..w {
+            let t = x.to_f32() / (w - 1).to_f32()
+            let v = 0.0002 + t * 0.0016
+            canvas_set_linear(mut c, x.to_i64(), y.to_i64(), rgba_new(v, v, v, 1.0))
+        }
+    }
+
+    let none_frame = grade_canvas(c, .LinearClamp, .None)
+    let tri_frame = grade_canvas(c, .LinearClamp, .Triangular)
+    let blue_frame = grade_canvas(c, .LinearClamp, .BlueNoise)
+
+    assert(none_frame.pixels.len() == w * h * 4)
+    assert(tri_frame.pixels.len() == w * h * 4)
+    assert(blue_frame.pixels.len() == w * h * 4)
+
+    // Without dithering, every row is identical and adjacent columns have flat plateaus.
+    // With dithering, vertical variance appears within constant-value columns and
+    // quantised values stay within +/- 1 LSB of the un-dithered value.
+    let tri_vertical_diffs: u64 = 0
+    let blue_vertical_diffs: u64 = 0
+    for x in 0..w {
+        let base_r = srgb_frame_get(none_frame, x.to_i64(), 0).r.to_i64()
+        let tri0 = srgb_frame_get(tri_frame, x.to_i64(), 0).r.to_i64()
+        let blue0 = srgb_frame_get(blue_frame, x.to_i64(), 0).r.to_i64()
+        for y in 0..h {
+            let nr = srgb_frame_get(none_frame, x.to_i64(), y.to_i64()).r.to_i64()
+            assert(nr == base_r)
+
+            let tr = srgb_frame_get(tri_frame, x.to_i64(), y.to_i64()).r.to_i64()
+            assert(tr >= base_r - 1 && tr <= base_r + 1)
+            if tr != tri0 {
+                tri_vertical_diffs += 1
+            }
+
+            let br = srgb_frame_get(blue_frame, x.to_i64(), y.to_i64()).r.to_i64()
+            assert(br >= base_r - 1 && br <= base_r + 1)
+            if br != blue0 {
+                blue_vertical_diffs += 1
+            }
+        }
+    }
+    assert(tri_vertical_diffs > 16)
+    assert(blue_vertical_diffs > 16)
+}
+
+test "grade_canvas is bit-identical across repeated calls and handles edge cases" {
+    let empty = canvas_new(0, 0)
+    let empty_frame = grade_canvas(empty, .Agx, .BlueNoise)
+    assert(empty_frame.width == 0 && empty_frame.height == 0 && empty_frame.pixels.is_empty())
+    let oob = srgb_frame_get(empty_frame, 0, 0)
+    assert(oob.r == 0 && oob.g == 0 && oob.b == 0 && oob.a == 0)
+
+    let c = canvas_new(16, 16)
+    for y in 0..16 {
+        for x in 0..16 {
+            let fx = x.to_f32() / 15.0
+            let fy = y.to_f32() / 15.0
+            canvas_set_linear(
+                mut c,
+                x.to_i64(),
+                y.to_i64(),
+                rgba_from_straight(fx * 3.0, fy * 1.5, 0.25, 0.8),
+            )
+        }
+    }
+
+    let f1 = grade_canvas(c, .Agx, .BlueNoise)
+    let f2 = grade_canvas(c, .Agx, .BlueNoise)
+    assert(f1.pixels.len() == 16 * 16 * 4)
+    for i in 0..f1.pixels.len() {
+        assert(f1.pixels[i] == f2.pixels[i])
+    }
+
+    // Different explicit seeds produce distinct dither patterns deterministically.
+    let s1 = grade_canvas_seeded(c, .Filmic, .Triangular, 42)
+    let s2 = grade_canvas_seeded(c, .Filmic, .Triangular, 99)
+    let diffs: u64 = 0
+    for i in 0..s1.pixels.len() {
+        if s1.pixels[i] != s2.pixels[i] {
+            diffs += 1
+        }
+    }
+    assert(diffs > 0)
+}
