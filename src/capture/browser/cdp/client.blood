@@ -1,0 +1,216 @@
+/// Chrome DevTools Protocol (CDP) session driver over `CdpTransport`.
+///
+/// Provides monotonic request `id` generation, request/response correlation,
+/// structured `CdpError` propagation, bounded payload enforcement, FIFO event
+/// buffering/dispatch when events arrive interleaved with responses, and
+/// loopback-validated `/json/version` and `/json/list` discovery helpers.
+namespace blooddotdemo
+
+/// Default maximum number of buffered asynchronous CDP events.
+pub const DEFAULT_MAX_BUFFERED_EVENTS: u64 = 4096
+
+/// Typed errors returned by `CdpClient` operations.
+@derive(Eq, Show)
+pub enum ClientError {
+    Transport(TransportError),
+    Codec(CodecError),
+    Protocol(CdpError),
+    UnexpectedResponseId { expected: u64, actual: u64 },
+    EventBufferFull { limit: u64 },
+}
+
+/// Stateful CDP JSON-RPC 2.0 session driver parameterised over `CdpTransport`.
+pub struct CdpClient<T: CdpTransport> {
+    priv transport: T,
+    priv next_id: u64,
+    priv max_payload_bytes: u64,
+    priv max_buffered_events: u64,
+    priv buffered_events: Vec<CdpEvent>,
+    priv event_cursor: u64,
+}
+
+/// Constructs a `CdpClient` with `max_payload_bytes` and default event buffer capacity.
+pub fn CdpClient.new<T: CdpTransport>(move transport: T, max_payload_bytes: u64) -> CdpClient<T> {
+    CdpClient.with_limits(move transport, max_payload_bytes, DEFAULT_MAX_BUFFERED_EVENTS)
+}
+
+/// Constructs a `CdpClient` with explicit payload and event buffer limits.
+pub fn CdpClient.with_limits<T: CdpTransport>(
+    move transport: T,
+    max_payload_bytes: u64,
+    max_buffered_events: u64,
+) -> CdpClient<T> {
+    CdpClient {
+        transport: move transport,
+        next_id: 1,
+        max_payload_bytes: max_payload_bytes,
+        max_buffered_events: max_buffered_events,
+        buffered_events: [],
+        event_cursor: 0,
+    }
+}
+
+priv fn push_buffered_event<T: CdpTransport>(mut client: CdpClient<T>, move ev: CdpEvent) fails { ClientError } {
+    let pending = client.buffered_events.len() - client.event_cursor
+    if pending >= client.max_buffered_events {
+        fail .EventBufferFull { limit: client.max_buffered_events }
+    }
+    client.buffered_events.push(move ev)
+}
+
+priv fn recv_and_decode<T: CdpTransport>(mut client: CdpClient<T>) -> CdpFrame fails { ClientError } {
+    let raw = client.transport.recv_frame(client.max_payload_bytes) catch { e => fail .Transport(e) }
+    decode_frame(raw, client.max_payload_bytes) catch { e => fail .Codec(e) }
+}
+
+/// Returns the next monotonic request `id` that will be assigned.
+pub fn CdpClient.next_request_id<T: CdpTransport>(client: CdpClient<T>) -> u64 {
+    client.next_id
+}
+
+/// Returns the number of buffered asynchronous CDP events waiting to be drained.
+pub fn CdpClient.pending_event_count<T: CdpTransport>(client: CdpClient<T>) -> u64 {
+    client.buffered_events.len() - client.event_cursor
+}
+
+/// Pops the oldest buffered CDP event in FIFO order, if any.
+pub fn CdpClient.pop_event<T: CdpTransport>(mut client: CdpClient<T>) -> Option<CdpEvent> {
+    if client.event_cursor >= client.buffered_events.len() { return .None }
+    let ev = client.buffered_events[client.event_cursor].clone()
+    client.event_cursor += 1
+    if client.event_cursor >= client.buffered_events.len() {
+        client.buffered_events.clear()
+        client.event_cursor = 0
+    }
+    .Some(ev)
+}
+
+/// Drains all currently buffered CDP events in FIFO order.
+pub fn CdpClient.drain_events<T: CdpTransport>(mut client: CdpClient<T>) -> Vec<CdpEvent> {
+    let out: Vec<CdpEvent> = []
+    for i in client.event_cursor..client.buffered_events.len() {
+        out.push(client.buffered_events[i].clone())
+    }
+    client.buffered_events.clear()
+    client.event_cursor = 0
+    out
+}
+
+/// Dispatches all currently buffered CDP events in FIFO order to `handler`.
+pub fn CdpClient.dispatch_events<T: CdpTransport>(mut client: CdpClient<T>, handler: (CdpEvent) -> ()) {
+    let events = client.drain_events()
+    for i in 0..events.len() {
+        handler(events[i].clone())
+    }
+}
+
+/// Sends a top-level CDP command and waits for its correlated response.
+pub fn CdpClient.call<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    method: str,
+    params_json: Option<str>,
+) -> CdpResponse fails { ClientError } {
+    client.call_session(.None, method, params_json)?
+}
+
+/// Sends a CDP command (optionally scoped to `session_id`) and waits for its
+/// correlated response, propagating `CdpError` as `ClientError.Protocol`.
+pub fn CdpClient.call_session<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    session_id: Option<str>,
+    method: str,
+    params_json: Option<str>,
+) -> CdpResponse fails { ClientError } {
+    let req_id = client.next_id
+    client.next_id += 1
+    let wire = encode_request(CdpRequest {
+        id: req_id,
+        method: method.clone(),
+        params_json: params_json.clone(),
+        session_id: session_id.clone(),
+    }) catch { e => fail .Codec(e) }
+    client.transport.send_frame(wire) catch { e => fail .Transport(e) }
+
+    loop {
+        match recv_and_decode(mut client)? {
+            .Event(ev) => push_buffered_event(mut client, move ev)?,
+            .Response(resp) => {
+                if resp.id != req_id {
+                    fail .UnexpectedResponseId { expected: req_id, actual: resp.id }
+                }
+                if resp.error is .Some(cdp_err) { fail .Protocol(cdp_err.clone()) }
+                return resp
+            }
+        }
+    }
+}
+
+/// Returns the next buffered event, or reads one inbound event from the transport.
+pub fn CdpClient.poll_event<T: CdpTransport>(mut client: CdpClient<T>) -> Option<CdpEvent> fails { ClientError } {
+    if client.pop_event() is .Some(ev) { return .Some(ev) }
+    let frame = try recv_and_decode(mut client)
+    match frame {
+        .Ok(.Event(ev)) => .Some(ev),
+        .Ok(.Response(resp)) => fail .UnexpectedResponseId { expected: 0, actual: resp.id },
+        .Err(.Transport(.QueueEmpty)) => .None,
+        .Err(err) => fail err,
+    }
+}
+
+/// Waits for an event whose `method` matches `expected_method`, buffering any
+/// earlier non-matching events in FIFO order.
+pub fn CdpClient.wait_for_event<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    expected_method: str,
+) -> CdpEvent fails { ClientError } {
+    let retained: Vec<CdpEvent> = []
+    let found: Option<CdpEvent> = .None
+    let buffered = client.drain_events()
+    for i in 0..buffered.len() {
+        let ev = buffered[i].clone()
+        if found.is_none() && ev.method == expected_method {
+            found = .Some(move ev)
+        } else {
+            retained.push(move ev)
+        }
+    }
+    for i in 0..retained.len() {
+        push_buffered_event(mut client, retained[i].clone())?
+    }
+    if found is .Some(ev) { return ev }
+    loop {
+        match recv_and_decode(mut client)? {
+            .Event(ev) => {
+                if ev.method == expected_method { return ev }
+                push_buffered_event(mut client, move ev)?
+            }
+            .Response(resp) => fail .UnexpectedResponseId { expected: 0, actual: resp.id },
+        }
+    }
+}
+
+/// Queries `/json/version` over the transport and validates `webSocketDebuggerUrl`.
+pub fn CdpClient.discover_version<T: CdpTransport>(mut client: CdpClient<T>) -> CdpVersionInfo fails { ClientError } {
+    let body = client.transport.http_get("/json/version", client.max_payload_bytes) catch {
+        e => fail .Transport(e),
+    }
+    parse_version_response(body, client.max_payload_bytes) catch { e => fail .Codec(e) }
+}
+
+/// Queries `/json/list` over the transport and validates every target's `webSocketDebuggerUrl`.
+pub fn CdpClient.discover_targets<T: CdpTransport>(mut client: CdpClient<T>) -> Vec<CdpTargetInfo> fails { ClientError } {
+    let body = client.transport.http_get("/json/list", client.max_payload_bytes) catch {
+        e => fail .Transport(e),
+    }
+    parse_target_list(body, client.max_payload_bytes) catch { e => fail .Codec(e) }
+}
+
+/// Closes the underlying `CdpTransport`.
+pub fn CdpClient.close<T: CdpTransport>(mut client: CdpClient<T>) fails { ClientError } {
+    client.transport.close() catch { e => fail .Transport(e) }
+}
+
+/// Returns a read-only view of the underlying transport.
+pub fn CdpClient.transport_view<T: CdpTransport>(client: CdpClient<T>) -> view T {
+    client.transport
+}
