@@ -20,7 +20,7 @@ pub enum PngError {
 
 /// Samples both the linear-light `LinearRgba` value and its tone-mapped,
 /// dithered `Srgb8` representation at `(x, y)` without mutating the canvas.
-priv fn pick(
+pub fn pick(
     canvas: LinearCanvas,
     tone_map: ToneMapMode,
     dither: DitherMode,
@@ -32,7 +32,12 @@ priv fn pick(
     if xu >= canvas.width || yu >= canvas.height {
         fail .OutOfBounds
     }
-    let idx = yu * canvas.width + xu
+    let row_off = std.u64.checked_mul(yu, canvas.width) catch {
+        std.Overflow => fail .OutOfBounds,
+    }
+    let idx = std.u64.checked_add(row_off, xu) catch {
+        std.Overflow => fail .OutOfBounds,
+    }
     if idx >= canvas.pixels.len() {
         fail .OutOfBounds
     }
@@ -152,7 +157,7 @@ priv fn write_chunk(mut out: std.bytes.Bytes, chunk_type: str, data: [u8]) {
 ///
 /// Returns an empty `Vec<u8>` if the frame dimensions are zero, exceed `u32`,
 /// or the pixel buffer is smaller than `width * height * 4`.
-priv fn encode_png(frame: SrgbFrame) -> Vec<u8> {
+pub fn encode_png(frame: SrgbFrame) -> Vec<u8> {
     if frame.width == 0 || frame.height == 0 {
         return Vec.new<u8>()
     }
