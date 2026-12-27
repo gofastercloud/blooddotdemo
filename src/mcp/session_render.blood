@@ -83,17 +83,11 @@ priv fn blend_over(dst: blooddotdemo.render.LinearRgba, src: blooddotdemo.render
     lin_rgba(src.r + dst.r * inv, src.g + dst.g * inv, src.b + dst.b * inv, src.a + dst.a * inv)
 }
 
-priv fn scene_duration_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
-    if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 1 }
-    let ns_f = (sc.duration_beats * NS_PER_MIN_F64) / bpm
-    if !std.f64.is_finite(ns_f) || ns_f < 1.0 { 1 } else { std.f64.round(ns_f).to_u64() }
-}
-
 priv fn resolve_active_scene(sb: blooddotdemo.schema.Storyboard, t_ns: u64) -> (u64, u64) {
     let bpm = sb.beat_grid.bpm
     let cursor: u64 = 0
     for i in 0..sb.scenes.len() {
-        let end_ns = std.u64.saturating_add(cursor, scene_duration_ns(sb.scenes[i], bpm))
+        let end_ns = std.u64.saturating_add(cursor, blooddotdemo.verify.scene_duration_ns(sb.scenes[i], bpm))
         if t_ns < end_ns || i + 1 == sb.scenes.len() {
             return (i, if t_ns >= cursor { t_ns - cursor } else { 0 })
         }
@@ -255,9 +249,7 @@ pub fn render_session_frame(
     let h = sb.canvas.height.to_u64()
     let fps = sb.canvas.fps.to_u64()
     if w == 0 || h == 0 || fps == 0 { fail .InvalidCanvasDimensions { width: w, height: h } }
-    let total_ns: u64 = 0
-    for i in 0..sb.scenes.len() { total_ns = std.u64.saturating_add(total_ns, scene_duration_ns(sb.scenes[i], sb.beat_grid.bpm)) }
-    let total_frames = std.num.max(1, ((total_ns.to_f64() * fps.to_f64()) / NS_PER_SEC_F64).to_u64())
+    let (_, total_frames) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let sel = blooddotdemo.verify.parse_time_selector(selector_str, fps, .Some(total_frames)) catch {
         _ => fail .InvalidSelector { selector: selector_str.clone(), reason: "invalid selector" }
     }

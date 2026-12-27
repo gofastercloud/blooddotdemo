@@ -189,42 +189,6 @@ priv fn scene_id_at(sc: blooddotdemo.schema.Scene, idx: u64) -> str {
     match sc.id { .Some(id) => id.clone(), .None => "scene-${idx}" }
 }
 
-priv fn scene_dur_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
-    if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 1 }
-    let ns_f = (sc.duration_beats * NS_PER_MIN_F64) / bpm
-    if !std.f64.is_finite(ns_f) || ns_f < 1.0 { 1 } else { std.f64.round(ns_f).to_u64() }
-}
-
-priv fn map_transition_kind(k: blooddotdemo.schema.TransitionKind) -> blooddotdemo.timeline.TransitionKind {
-    match k { .Cut => .Cut, .Whip => .Whip, .Dissolve => .Dissolve, .Morph => .Morph }
-}
-
-priv fn storyboard_to_timeline(sb: blooddotdemo.schema.Storyboard) -> blooddotdemo.timeline.Timeline {
-    let fps = std.num.max(1, sb.canvas.fps.to_u64())
-    let bpm_f = if std.f64.is_finite(sb.beat_grid.bpm) && sb.beat_grid.bpm > 0.0 { sb.beat_grid.bpm } else { 120.0 }
-    let bpm = std.num.max(1, std.f64.round(bpm_f).to_u64())
-    let entries: Vec<blooddotdemo.timeline.SceneEntry> = []
-    let markers: Vec<blooddotdemo.timeline.BeatMarker> = []
-    let cursor_ns: u64 = 0; let cursor_beats: f64 = 0.0
-    for i in 0..sb.scenes.len() {
-        let sc = sb.scenes[i]; let sid = scene_id_at(sc, i); let dur_ns = scene_dur_ns(sc, bpm_f)
-        let trans_ns = if sc.transition.kind == .Cut || sc.transition.duration_beats <= 0.0 { 0 }
-            else { std.f64.round((sc.transition.duration_beats * NS_PER_MIN_F64) / bpm_f).to_u64() }
-        entries.push(blooddotdemo.timeline.SceneEntry {
-            id: sid.clone(), duration_ns: dur_ns, hold_duration_ns: 0,
-            transition_in_kind: map_transition_kind(sc.transition.kind), transition_in_ns: trans_ns,
-        })
-        markers.push(blooddotdemo.timeline.BeatMarker { label: sid, t_ns: cursor_ns, beat: std.f64.round(cursor_beats).to_u64() })
-        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
-        cursor_beats += sc.duration_beats
-    }
-    blooddotdemo.timeline.Timeline { fps, bpm, scenes: entries, beat_markers: markers, cues: [] }
-}
-
-priv fn total_frames_for_timeline(tl: blooddotdemo.timeline.Timeline) -> u64 {
-    std.num.max(1, ((tl.total_duration_ns().to_f64() * tl.fps.to_f64()) / NS_PER_SEC_F64).to_u64())
-}
-
 priv fn eval_camera_state(sb: blooddotdemo.schema.Storyboard, scene_idx: u64, local_ns: u64) -> blooddotdemo.CameraState {
     let sc = sb.scenes[scene_idx]
     let beat = (local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64
@@ -274,8 +238,7 @@ priv fn eval_frame_luminance(sb: blooddotdemo.schema.Storyboard, frame_index: u6
 }
 
 priv fn run_verify_frames(sb: blooddotdemo.schema.Storyboard, cfg: blooddotdemo.verify.VerifyConfig) -> std.Result<ToolCallResult, RpcError> {
-    let tl = storyboard_to_timeline(sb)
-    let tot = total_frames_for_timeline(tl)
+    let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let step = if tot <= MAX_VERIFY_SAMPLE_FRAMES { 1 } else { (tot + MAX_VERIFY_SAMPLE_FRAMES - 1) / MAX_VERIFY_SAMPLE_FRAMES }
     let snaps: Vec<blooddotdemo.verify.LayoutSnapshot> = []
     let lums: Vec<blooddotdemo.verify.FrameLuminanceSample> = []
@@ -295,7 +258,7 @@ priv fn run_verify_frames(sb: blooddotdemo.schema.Storyboard, cfg: blooddotdemo.
 }
 
 priv fn run_inspect_frame(sb: blooddotdemo.schema.Storyboard, args: InspectFrameArgs) -> std.Result<ToolCallResult, RpcError> {
-    let tl = storyboard_to_timeline(sb); let tot = total_frames_for_timeline(tl)
+    let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let sel = blooddotdemo.verify.parse_time_selector(args.at, tl.fps, .Some(tot)) catch { _ => return .Err(invalid_params("invalid frame selector: ${args.at}")) }
     let pick_coord: Option<blooddotdemo.verify.PickCoord> = match args.pick {
         .Some(raw) => .Some(blooddotdemo.verify.parse_pick_coord(raw) catch { _ => return .Err(invalid_params("invalid pick coordinate: ${raw} (expected x,y)")) }),
@@ -393,7 +356,7 @@ pub fn handle_render_stills(ctx: ToolCallContext) -> std.Result<ToolCallResult, 
         if leaf_exists { return .Err(invalid_params(ConfinementError.message(.FileAlreadyExists { path: resolved_out }))) }
     }
     let sb = match try load_storyboard_source(args.source, ctx.output_root) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    let tl = storyboard_to_timeline(sb); let tot = total_frames_for_timeline(tl)
+    let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let out_payload: RenderStillsOutput = if args.sheet {
         let cfg = blooddotdemo.verify.ContactSheetConfig {
             columns: args.columns, thumb_width: 320, thumb_height: 180, padding: 12,

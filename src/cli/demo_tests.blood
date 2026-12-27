@@ -276,6 +276,54 @@ test "run_demo_with_service enforces preflight, atomic publish, and --force over
     }
 }
 
+test "run_demo_with_service rejects mismatched --out extension and preserves pre-existing target" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        MockDemoMuxProcess,
+    } {
+        let caps = mock_caps()
+        caps.prores_videotoolbox = true
+        let sb = compact_hero_storyboard()
+
+        std.sys.Fs.make_dir_all("dist")?
+        let existing = std.bytes.of_str("USER_EXISTING_MP4")
+        std.sys.Fs.write("dist/foo.mp4", existing)?
+
+        // --preset prores requires .mov; --out dist/foo.mp4 must fail closed, leave dist/foo.mp4 intact, and never write dist/foo.mov.
+        let (mismatch_code, mismatch_stdout, _) = blooddotdemo.run_demo_with_service(
+            sb,
+            blooddotdemo.DemoOptions {
+                out_path: "dist/foo.mp4",
+                preset: .Some("prores"),
+                force: false,
+                json: true,
+            },
+            caps,
+        )
+        assert(mismatch_code == 1)
+        assert(mismatch_stdout.contains(".mov"))
+        assert(std.sys.Fs.read_text("dist/foo.mp4")? == "USER_EXISTING_MP4")
+        assert(!std.sys.Fs.exists("dist/foo.mov")?)
+
+        // Matching --out dist/foo.mov succeeds and writes dist/foo.mov.
+        let (ok_code, _, ok_err) = blooddotdemo.run_demo_with_service(
+            sb,
+            blooddotdemo.DemoOptions {
+                out_path: "dist/foo.mov",
+                preset: .Some("prores"),
+                force: false,
+                json: true,
+            },
+            caps,
+        )
+        assert(ok_code == 0)
+        assert(ok_err.is_empty())
+        assert(std.sys.Fs.exists("dist/foo.mov")?)
+    }
+}
+
 test "verify_demo_preflight and run_demo_with_service detect WCAG 2.3.1 flash violations" {
     provide {
         std.sys.MemFs,

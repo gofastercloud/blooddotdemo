@@ -11,7 +11,8 @@ priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
 priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
 priv const MAX_BEAT_MARKERS: u64 = 256
 
-priv fn scene_duration_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
+/// Computes the deterministic duration of a single `Scene` in nanoseconds at `bpm`.
+pub fn scene_duration_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
     if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 {
         return 1
     }

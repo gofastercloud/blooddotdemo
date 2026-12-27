@@ -224,8 +224,7 @@ pub fn handle_render_demo_with_services(
         return .Err(invalid_params("render_demo requires --output-dir confinement to be configured"))
     }
     let sb = match try load_storyboard_source(args.source, .Some(root.clone())) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    let tl = storyboard_to_timeline(sb)
-    let tot = total_frames_for_timeline(tl)
+    let (tl, tot) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let preset = args.preset ?? blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export)
     let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, args.include_webm) catch {
         _ => return .Err(invalid_params("no supported video encoder available for preset")),

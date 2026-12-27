@@ -354,6 +354,11 @@ pub fn build_demo_bundle_request(
     codec_plan.spec.fps = tl.fps.to_u32()
     let spec = codec_plan.spec.clone()
     let target_video = std.path.join_in(std.path.host_flavor(), resolved.output_dir, "${resolved.bundle_name}${spec.container_ext}")
+    if resolved.target_path != target_video {
+        fail DemoError {
+            message: "output path \"${options.out_path}\" does not match preset container extension \"${spec.container_ext}\" (expected \"*${spec.container_ext}\")",
+        }
+    }
     let exists = std.sys.Fs.exists(target_video) catch {
         e => fail DemoError { message: "failed to inspect \"${target_video}\": ${e.kind.message()}" },
     }
