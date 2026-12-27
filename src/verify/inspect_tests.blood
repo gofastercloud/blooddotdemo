@@ -367,3 +367,260 @@ test "render_contact_sheet composes tiled grid PNG with bitmap stamps" {
         assert(dup.is_err())
     }
 }
+
+priv fn read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn paeth_pred(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = std.i32.abs(p - ai)
+    let pb = std.i32.abs(p - bi)
+    let pc = std.i32.abs(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn decode_png_rgba(bytes: Vec<u8>, expected_w: u64, expected_h: u64) -> Vec<u8> {
+    assert_valid_png_header(bytes, expected_w.to_u32(), expected_h.to_u32())
+    let raw = bytes.view_of()
+    let pos: u64 = 8
+    let idat = Vec.new<u8>()
+    while pos < raw.len() {
+        let len = read_u32_be(raw, pos).to_u64()
+        let t0 = raw[pos + 4]
+        let t1 = raw[pos + 5]
+        let t2 = raw[pos + 6]
+        let t3 = raw[pos + 7]
+        let data_start = pos + 8
+        let crc_start = data_start + len
+        if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            for b in raw[data_start..crc_start] {
+                idat.push(b)
+            }
+        }
+        pos = crc_start + 4
+    }
+    let inflated = std.compress.deflate.inflate_zlib(
+        idat.view_of(),
+        std.compress.deflate.Options.default(),
+    ) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    let row_bytes = expected_w * 4
+    let stride = 1 + row_bytes
+    assert(inflated.len() == expected_h * stride)
+    let recon = Vec.filled<u8>(expected_h * row_bytes, 0)
+    for y in 0..expected_h {
+        let ftype = inflated[y * stride]
+        for i in 0..row_bytes {
+            let fbyte = inflated[y * stride + 1 + i]
+            let left: u8 = if i >= 4 { recon[y * row_bytes + i - 4] } else { 0 }
+            let up: u8 = if y > 0 { recon[(y - 1) * row_bytes + i] } else { 0 }
+            let up_left: u8 = if y > 0 && i >= 4 { recon[(y - 1) * row_bytes + i - 4] } else { 0 }
+            let pred: u8 = match ftype {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left.to_u16() + up.to_u16()) >> 1).to_u8(),
+                _ => paeth_pred(left, up, up_left),
+            }
+            recon[y * row_bytes + i] = ((fbyte.to_u16() + pred.to_u16()) & 0xFF).to_u8()
+        }
+    }
+    recon
+}
+
+test "inspect_frame_at and stage_layout_to_verify_snapshot map stage elements and fail closed" {
+    let tl = sample_timeline()
+    let cam = default_camera()
+    let stage_layout = blooddotdemo.LayoutSnapshot {
+        t_ns: -500,
+        viewport_w: 1920,
+        viewport_h: 1080,
+        camera: cam.clone(),
+        elements: [
+            blooddotdemo.LayoutElement { id: "s1", kind: .Slab, bounds: blooddotdemo.ElementBounds { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 100.0 }, z_order: 0, peak_luminance: 0.5, clipped: false },
+            blooddotdemo.LayoutElement { id: "s2", kind: .Spotlight, bounds: blooddotdemo.ElementBounds { min_x: 10.0, min_y: 10.0, max_x: 20.0, max_y: 20.0 }, z_order: 1, peak_luminance: 0.5, clipped: false },
+            blooddotdemo.LayoutElement { id: "s3", kind: .Callout, bounds: blooddotdemo.ElementBounds { min_x: 30.0, min_y: 30.0, max_x: 50.0, max_y: 50.0 }, z_order: 2, peak_luminance: 0.5, clipped: false },
+            blooddotdemo.LayoutElement { id: "s4", kind: .Pip, bounds: blooddotdemo.ElementBounds { min_x: 60.0, min_y: 60.0, max_x: 80.0, max_y: 80.0 }, z_order: 3, peak_luminance: 0.5, clipped: false },
+            blooddotdemo.LayoutElement { id: "s5", kind: .Cursor, bounds: blooddotdemo.ElementBounds { min_x: 85.0, min_y: 85.0, max_x: 90.0, max_y: 90.0 }, z_order: 4, peak_luminance: 0.5, clipped: false },
+        ],
+        peak_luminance: 0.5,
+    }
+    let snap = stage_layout_to_verify_snapshot(stage_layout, 30, "intro")
+    assert(snap.t_ns == 0)
+    assert(snap.boxes.len() == 5)
+    assert(snap.boxes[0].kind == .Slab)
+    assert(snap.boxes[1].kind == .Other)
+    assert(snap.boxes[2].kind == .Callout)
+    assert(snap.boxes[3].kind == .Container)
+    assert(snap.boxes[4].kind == .Other)
+
+    let insp = inspect_frame_at(
+        "f30",
+        tl.clone(),
+        .Some(120),
+        .Filmic,
+        .Some(PickCoord { x: 2, y: 3 }),
+        { frame_idx, _t_ns =>
+            .Ok(InspectedFrameData {
+                camera: cam.clone(),
+                layout: snap.clone(),
+                canvas: new_gradient_canvas(frame_idx, 8, 8),
+            })
+        },
+    ) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(insp.frame_index == 30)
+    assert(insp.layout.boxes.len() == 5)
+    assert(insp.pick.is_some())
+
+    let render_err = try inspect_frame_at(
+        "f30",
+        tl,
+        .Some(120),
+        .Agx,
+        .None,
+        { _f, _t => .Err("boom") },
+    )
+    assert(render_err.is_err())
+}
+
+test "Filmic vs Agx vs LinearClamp tone-mapping and decoded PNG pixels" {
+    let hdr_canvas = blooddotdemo.render.LinearCanvas {
+        width: 2,
+        height: 2,
+        pixels: [
+            blooddotdemo.render.LinearRgba { r: 2.0, g: 0.5, b: 0.1, a: 1.0 },
+            blooddotdemo.render.LinearRgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+            blooddotdemo.render.LinearRgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+            blooddotdemo.render.LinearRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+        ],
+    }
+    let p_lin = sample_canvas_pixel(hdr_canvas, .LinearClamp, 0, 0) catch { _ => { assert(false); return } }
+    let p_film = sample_canvas_pixel(hdr_canvas, .Filmic, 0, 0) catch { _ => { assert(false); return } }
+    let p_agx = sample_canvas_pixel(hdr_canvas, .Agx, 0, 0) catch { _ => { assert(false); return } }
+    assert(p_lin.srgb.r == 255)
+    assert(p_film.srgb.r < 255 && p_film.srgb.r > 200)
+    assert(p_agx.srgb.r < 255 && p_agx.srgb.r > 150)
+
+    provide { std.sys.MemFs } {
+        let _ = render_still(
+            "/out/filmic.png",
+            "f0",
+            60,
+            .Some(10),
+            StillOptions { tone_map: .Filmic, overwrite: false },
+            { _f, _t => .Ok(hdr_canvas.clone()) },
+        ) catch { _ => { assert(false); return } }
+        let bytes = std.sys.Fs.read("/out/filmic.png") catch { _ => { assert(false); return } }
+        let px = decode_png_rgba(bytes, 2, 2)
+        assert(px[0] == p_film.srgb.r && px[1] == p_film.srgb.g && px[2] == p_film.srgb.b && px[3] == 255)
+        assert(px[12] == 0 && px[13] == 0 && px[14] == 0 && px[15] == 0)
+    }
+}
+
+test "beat-grid fallback, contact sheet sampling over max_tiles, narrow clip, and fail-closed inputs" {
+    // 5 seconds at 120 BPM = 10 beats (0, 500ms, ..., 4500ms) with empty beat_markers.
+    let grid_tl = blooddotdemo.timeline.Timeline {
+        fps: 60,
+        bpm: 120,
+        scenes: [
+            blooddotdemo.timeline.SceneEntry {
+                id: "only",
+                duration_ns: 5_000_000_000,
+                hold_duration_ns: 0,
+                transition_in_kind: .Cut,
+                transition_in_ns: 0,
+            },
+        ],
+        beat_markers: [],
+        cues: [],
+    }
+
+    provide { std.sys.MemFs } {
+        let beats_res = render_beats(
+            "/grid_beats",
+            grid_tl.clone(),
+            .Some(300),
+            StillOptions.default(),
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 8, 8)) },
+        ) catch { _ => { assert(false); return } }
+        assert(beats_res.stills.len() == 10)
+        assert(beats_res.stills[0].frame_index == 0)
+        assert(beats_res.stills[9].frame_index == 270)
+
+        // Contact sheet with max_tiles: 4 and narrow thumb_width: 24 samples 4 tiles and clips labels.
+        let cfg = ContactSheetConfig {
+            columns: 2,
+            thumb_width: 24,
+            thumb_height: 16,
+            padding: 8,
+            label_height: 16,
+            max_tiles: 4,
+            tone_map: .Agx,
+            overwrite: false,
+        }
+        let sheet_res = render_contact_sheet(
+            "/grid_sheet/sheet.png",
+            grid_tl.clone(),
+            .Some(300),
+            cfg,
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 16, 16)) },
+        ) catch { _ => { assert(false); return } }
+        assert(sheet_res.tile_count == 4)
+        // Verify padding pixel at (x = 8 + 24 + 2 = 34, y = 8 + 16 + 4 = 28) wasn't overwritten by text.
+        let bytes = std.sys.Fs.read("/grid_sheet/sheet.png") catch { _ => { assert(false); return } }
+        let px = decode_png_rgba(bytes, sheet_res.width, sheet_res.height)
+        let pad_idx = (28 * sheet_res.width + 34) * 4
+        assert(px[pad_idx] == 18 && px[pad_idx + 1] == 20 && px[pad_idx + 2] == 26 && px[pad_idx + 3] == 255)
+
+        // Overflow ContactSheetConfig fails closed with InvalidConfig instead of overflowing u64.
+        let bad_cfg = ContactSheetConfig {
+            columns: 2,
+            thumb_width: std.u32.MAX,
+            thumb_height: std.u32.MAX,
+            padding: 8,
+            label_height: 16,
+            max_tiles: 4,
+            tone_map: .Agx,
+            overwrite: false,
+        }
+        let ovf = try render_contact_sheet(
+            "/grid_sheet/ovf.png",
+            grid_tl.clone(),
+            .Some(300),
+            bad_cfg,
+            { frame_idx, _t_ns => .Ok(new_gradient_canvas(frame_idx, 8, 8)) },
+        )
+        assert(ovf.is_err())
+
+        // Malformed LinearCanvas (pixels.len() < width * height) fails closed in downsample_canvas_to_thumb.
+        let malformed = blooddotdemo.render.LinearCanvas {
+            width: 16,
+            height: 16,
+            pixels: [blooddotdemo.render.LinearRgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }],
+        }
+        let bad_canvas_res = try render_contact_sheet(
+            "/grid_sheet/bad_canvas.png",
+            grid_tl,
+            .Some(300),
+            cfg,
+            { _f, _t => .Ok(malformed.clone()) },
+        )
+        assert(bad_canvas_res.is_err())
+    }
+}

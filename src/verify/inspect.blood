@@ -400,110 +400,6 @@ pub fn parse_pick_coord(raw: str) -> PickCoord fails { InspectError } {
     }
 }
 
-priv fn clamp_unit_f32(v: f32) -> f32 {
-    if !std.f32.is_finite(v) {
-        return 0.0
-    }
-    std.f32.clamp(v, 0.0, 1.0)
-}
-
-priv fn sanitise_non_neg_f32(v: f32) -> f32 {
-    if !std.f32.is_finite(v) || v < 0.0 {
-        return 0.0
-    }
-    v
-}
-
-priv fn linear_to_srgb_f32(v: f32) -> f32 {
-    let x = clamp_unit_f32(v)
-    if x <= 0.0 {
-        return 0.0
-    }
-    if x >= 1.0 {
-        return 1.0
-    }
-    let enc = if x <= 0.0031308 {
-        12.92 * x
-    } else {
-        1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055
-    }
-    clamp_unit_f32(enc)
-}
-
-priv fn agx_channel_shape(v: f32) -> f32 {
-    let safe = std.f32.max(sanitise_non_neg_f32(v), 1e-10)
-    let t = clamp_unit_f32((std.f32.log2(safe) + 12.47393) / 16.5)
-    let t2 = t * t
-    let t4 = t2 * t2
-    let y = 15.5 * t4 * t2
-        - 40.14 * t4 * t
-        + 31.96 * t4
-        - 6.868 * t2 * t
-        + 0.4298 * t2
-        + 0.1191 * t
-        - 0.00232
-    clamp_unit_f32(y)
-}
-
-priv fn filmic_tonemap_channel(x: f32) -> f32 {
-    let v = sanitise_non_neg_f32(x)
-    let den = v * (2.43 * v + 0.59) + 0.14
-    if den <= 0.0 { 1.0 } else { clamp_unit_f32((v * (2.51 * v + 0.03)) / den) }
-}
-
-priv fn tonemap_rgb_channels(
-    r: f32,
-    g: f32,
-    b: f32,
-    mode: blooddotdemo.render.ToneMapMode,
-) -> (f32, f32, f32) {
-    match mode {
-        .Agx => {
-            let sr = sanitise_non_neg_f32(r)
-            let sg = sanitise_non_neg_f32(g)
-            let sb = sanitise_non_neg_f32(b)
-            let cr = agx_channel_shape(0.84247906 * sr + 0.07843360 * sg + 0.07922375 * sb)
-            let cg = agx_channel_shape(0.04232824 * sr + 0.87846864 * sg + 0.07916613 * sb)
-            let cb = agx_channel_shape(0.04237565 * sr + 0.07843360 * sg + 0.87914297 * sb)
-            let or = clamp_unit_f32(1.19687901 * cr - 0.09802088 * cg - 0.09902974 * cb)
-            let og = clamp_unit_f32(-0.05289685 * cr + 1.15190313 * cg - 0.09896118 * cb)
-            let ob = clamp_unit_f32(-0.05297164 * cr - 0.09804345 * cg + 1.15107367 * cb)
-            (
-                clamp_unit_f32(std.f32.pow(or, 2.2)),
-                clamp_unit_f32(std.f32.pow(og, 2.2)),
-                clamp_unit_f32(std.f32.pow(ob, 2.2)),
-            )
-        },
-        .Filmic => (filmic_tonemap_channel(r), filmic_tonemap_channel(g), filmic_tonemap_channel(b)),
-        .LinearClamp => (clamp_unit_f32(r), clamp_unit_f32(g), clamp_unit_f32(b)),
-    }
-}
-
-/// Tone-maps and quantises a single premultiplied linear-light pixel to 8-bit sRGB RGBA.
-priv fn grade_linear_rgba_to_srgb8(
-    px: blooddotdemo.render.LinearRgba,
-    tone_map: blooddotdemo.render.ToneMapMode,
-) -> Srgb8Sample {
-    let a = clamp_unit_f32(px.a)
-    let a_u8 = std.f32.round(a * 255.0).to_u8()
-    if a <= 1e-6 {
-        return Srgb8Sample { r: 0, g: 0, b: 0, a: a_u8 }
-    }
-    let sr = sanitise_non_neg_f32(px.r) / a
-    let sg = sanitise_non_neg_f32(px.g) / a
-    let sb = sanitise_non_neg_f32(px.b) / a
-    let (tr, tg, tb) = tonemap_rgb_channels(sr, sg, sb, tone_map)
-    let er = linear_to_srgb_f32(tr)
-    let eg = linear_to_srgb_f32(tg)
-    let eb = linear_to_srgb_f32(tb)
-    Srgb8Sample {
-        r: std.f32.round(er * 255.0).to_u8(),
-        g: std.f32.round(eg * 255.0).to_u8(),
-        b: std.f32.round(eb * 255.0).to_u8(),
-        a: a_u8,
-    }
-}
-
 /// Samples both linear-light and 8-bit sRGB RGBA values at `(x, y)`, failing
 /// closed with `PixelOutOfBounds` if `(x, y)` is outside the canvas.
 pub fn sample_canvas_pixel(
@@ -515,27 +411,24 @@ pub fn sample_canvas_pixel(
     if canvas.width == 0 || canvas.height == 0 {
         fail .ZeroDimensions
     }
-    let xu = x.to_u64()
-    let yu = y.to_u64()
-    if xu >= canvas.width || yu >= canvas.height {
-        fail .PixelOutOfBounds
+    let sample = blooddotdemo.render.pick(canvas, tone_map, .None, x, y) catch {
+        blooddotdemo.render.PngError.OutOfBounds => fail .PixelOutOfBounds,
     }
-    let idx = yu * canvas.width + xu
-    if idx >= canvas.pixels.len() {
-        fail .PixelOutOfBounds
-    }
-    let raw = canvas.pixels[idx]
-    let linear = blooddotdemo.render.LinearRgba {
-        r: sanitise_non_neg_f32(raw.r),
-        g: sanitise_non_neg_f32(raw.g),
-        b: sanitise_non_neg_f32(raw.b),
-        a: clamp_unit_f32(raw.a),
-    }
-    let srgb = grade_linear_rgba_to_srgb8(linear, tone_map)
     PickedPixel {
-        x: x, y: y,
-        linear: LinearRgbaSample { r: linear.r, g: linear.g, b: linear.b, a: linear.a },
-        srgb: srgb,
+        x: x,
+        y: y,
+        linear: LinearRgbaSample {
+            r: sample.linear.r,
+            g: sample.linear.g,
+            b: sample.linear.b,
+            a: sample.linear.a,
+        },
+        srgb: Srgb8Sample {
+            r: sample.srgb.r,
+            g: sample.srgb.g,
+            b: sample.srgb.b,
+            a: sample.srgb.a,
+        },
     }
 }
 

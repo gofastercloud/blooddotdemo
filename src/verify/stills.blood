@@ -140,10 +140,10 @@ priv fn write_png_atomic(
     }
 }
 
-priv fn grade_canvas_to_srgb_frame(
+priv fn grade_and_encode_canvas(
     canvas: blooddotdemo.render.LinearCanvas,
     tone_map: blooddotdemo.render.ToneMapMode,
-) -> blooddotdemo.render.SrgbFrame fails { StillsError } {
+) -> (blooddotdemo.render.SrgbFrame, Vec<u8>) fails { StillsError } {
     if canvas.width == 0 || canvas.height == 0 {
         fail .EncodeFailed
     }
@@ -153,86 +153,12 @@ priv fn grade_canvas_to_srgb_frame(
     if canvas.pixels.len() < total_px {
         fail .EncodeFailed
     }
-    let byte_len = std.u64.checked_mul(total_px, 4) catch {
-        std.Overflow => fail .EncodeFailed,
-    }
-    let pixels = Vec.with_capacity<u8>(byte_len)
-    for i in 0..total_px {
-        let s = grade_linear_rgba_to_srgb8(canvas.pixels[i], tone_map)
-        pixels.push(s.r)
-        pixels.push(s.g)
-        pixels.push(s.b)
-        pixels.push(s.a)
-    }
-    blooddotdemo.render.SrgbFrame {
-        width: canvas.width,
-        height: canvas.height,
-        pixels: pixels,
-    }
-}
-
-priv fn write_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, data: [u8]) {
-    let ct_vec = std.bytes.of_str(chunk_type)
-    let ct = ct_vec.view_of()
-    out.push_u32_be(data.len().to_u32())
-    out.push_bytes(ct)
-    if data.len() > 0 {
-        out.push_bytes(data)
-    }
-    let crc = std.hash.crc32_from(std.hash.crc32(ct), data)
-    out.push_u32_be(crc)
-}
-
-/// Encodes an 8-bit sRGB RGBA `SrgbFrame` as a deterministic PNG byte stream.
-priv fn encode_srgb_frame_png(frame: blooddotdemo.render.SrgbFrame) -> Vec<u8> fails { StillsError } {
-    if frame.width == 0 || frame.height == 0 {
+    let srgb = blooddotdemo.render.grade_canvas(canvas, tone_map, .None)
+    let png_bytes = blooddotdemo.render.encode_png(srgb)
+    if png_bytes.is_empty() {
         fail .EncodeFailed
     }
-    if frame.width > std.u32.MAX.to_u64() || frame.height > std.u32.MAX.to_u64() {
-        fail .EncodeFailed
-    }
-    let total_px = std.u64.checked_mul(frame.width, frame.height) catch {
-        std.Overflow => fail .EncodeFailed,
-    }
-    let expected_bytes = std.u64.checked_mul(total_px, 4) catch {
-        std.Overflow => fail .EncodeFailed,
-    }
-    if frame.pixels.len() < expected_bytes {
-        fail .EncodeFailed
-    }
-
-    let row_bytes = frame.width * 4
-    let scanlines = Vec.with_capacity<u8>((row_bytes + 1) * frame.height)
-    for y in 0..frame.height {
-        scanlines.push(0)
-        let row_start = y * row_bytes
-        for i in 0..row_bytes {
-            scanlines.push(frame.pixels[row_start + i])
-        }
-    }
-
-    let compressed = std.compress.deflate.deflate_zlib(scanlines.view_of())
-    let out = std.bytes.Bytes.with_capacity(70 + compressed.len())
-    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
-    out.push_bytes(sig)
-
-    let ihdr = std.bytes.Bytes.with_capacity(13)
-    ihdr.push_u32_be(frame.width.to_u32())
-    ihdr.push_u32_be(frame.height.to_u32())
-    ihdr.push_byte(8)
-    ihdr.push_byte(6)
-    ihdr.push_byte(0)
-    ihdr.push_byte(0)
-    ihdr.push_byte(0)
-    write_png_chunk(mut out, "IHDR", ihdr.view_of())
-
-    let srgb_data: [u8; 1] = [0]
-    write_png_chunk(mut out, "sRGB", srgb_data)
-    write_png_chunk(mut out, "IDAT", compressed.view_of())
-
-    let empty_data: [u8; 0] = []
-    write_png_chunk(mut out, "IEND", empty_data)
-    std.bytes.Bytes.into_vec(move out)
+    (srgb, png_bytes)
 }
 
 /// Renders a single frame selected by `raw_selector` (`--at`) via pure
@@ -256,8 +182,7 @@ pub fn render_still(
         .Ok(c) => c,
         .Err(msg) => fail .RenderFailed { frame_index: sel.frame_index, message: msg },
     }
-    let srgb = grade_canvas_to_srgb_frame(canvas, options.tone_map)?
-    let png_bytes = encode_srgb_frame_png(srgb)?
+    let (srgb, png_bytes) = grade_and_encode_canvas(canvas, options.tone_map)?
     let byte_len = png_bytes.len()
     write_png_atomic(out_path, png_bytes, options.overwrite)?
 
@@ -274,7 +199,7 @@ pub fn render_still(
 priv fn collect_beat_selectors(
     tl: blooddotdemo.timeline.Timeline,
     total_frames: Option<u64>,
-    max_beats: u64,
+    max_beats: Option<u64>,
 ) -> Vec<FrameSelector> fails { StillsError } {
     if tl.fps == 0 {
         fail .Timeline(.ZeroFps)
@@ -288,8 +213,10 @@ priv fn collect_beat_selectors(
 
     let selectors: Vec<FrameSelector> = []
     if !tl.beat_markers.is_empty() {
-        if tl.beat_markers.len() > max_beats {
-            fail .TooManyBeats
+        if max_beats is .Some(cap) {
+            if tl.beat_markers.len() > cap {
+                fail .TooManyBeats
+            }
         }
         for i in 0..tl.beat_markers.len() {
             let t_ns = tl.beat_markers[i].t_ns
@@ -315,8 +242,10 @@ priv fn collect_beat_selectors(
         if t_ns >= dur_ns && beat > 0 {
             break
         }
-        if selectors.len() >= max_beats {
-            fail .TooManyBeats
+        if max_beats is .Some(cap) {
+            if selectors.len() >= cap {
+                fail .TooManyBeats
+            }
         }
         let frame_idx = blooddotdemo.timeline.ns_to_frame(t_ns, tl.fps) catch {
             e => fail .Timeline(e),
@@ -336,6 +265,17 @@ priv fn collect_beat_selectors(
         fail .EmptyTimeline
     }
     selectors
+}
+
+priv fn downsample_selectors(move selectors: Vec<FrameSelector>, max_tiles: u64) -> Vec<FrameSelector> {
+    let n = selectors.len()
+    if n <= max_tiles { return selectors }
+    if max_tiles <= 1 { return [selectors[0]] }
+    let out: Vec<FrameSelector> = Vec.with_capacity(max_tiles)
+    for i in 0..max_tiles {
+        out.push(selectors[(i * (n - 1)) / (max_tiles - 1)])
+    }
+    out
 }
 
 priv fn pad_u64(v: u64, width: u64) -> str {
@@ -361,7 +301,7 @@ pub fn render_beats(
     render_fn: (u64, u64) -> std.Result<blooddotdemo.render.LinearCanvas, str>,
 ) -> BeatsResult needs { std.sys.Fs } fails { StillsError } {
     validate_output_path(out_dir)?
-    let selectors = collect_beat_selectors(timeline, total_frames, MAX_BEAT_STILLS)?
+    let selectors = collect_beat_selectors(timeline, total_frames, .Some(MAX_BEAT_STILLS))?
 
     let paths: Vec<str> = Vec.with_capacity(selectors.len())
     for i in 0..selectors.len() {
@@ -384,8 +324,7 @@ pub fn render_beats(
             .Ok(c) => c,
             .Err(msg) => fail .RenderFailed { frame_index: sel.frame_index, message: msg },
         }
-        let srgb = grade_canvas_to_srgb_frame(canvas, options.tone_map)?
-        let png_bytes = encode_srgb_frame_png(srgb)?
+        let (srgb, png_bytes) = grade_and_encode_canvas(canvas, options.tone_map)?
         let byte_len = png_bytes.len()
         write_png_atomic(path, png_bytes, options.overwrite)?
         stills.push(StillResult {
@@ -449,17 +388,23 @@ priv fn stamp_bitmap_text(
     text: str,
     x0: u64,
     y0: u64,
+    max_x: u64,
+    max_y: u64,
     r: u8,
     g: u8,
     b: u8,
 ) {
     let cursor_x = x0
     for cp in text.chars() {
+        if cursor_x >= max_x { break }
         let glyph = font.glyph(cp)
         for row in 0..12 {
+            let py = y0 + row
+            if py >= max_y { continue }
             for col in 0..8 {
-                if glyph.is_ink(col.to_i64(), row.to_i64()) {
-                    set_srgb_pixel(mut frame, cursor_x + col, y0 + row, r, g, b, 255)
+                let px = cursor_x + col
+                if px < max_x && glyph.is_ink(col.to_i64(), row.to_i64()) {
+                    set_srgb_pixel(mut frame, px, py, r, g, b, 255)
                 }
             }
         }
@@ -476,6 +421,14 @@ priv fn format_timestamp_label(frame_index: u64, t_ns: u64) -> str {
     "f${frame_index} ${pad_u64(mins, 2)}:${pad_u64(secs, 2)}.${pad_u64(ms, 3)}"
 }
 
+priv fn sample_coord(coord: u64, thumb_dim: u64, src_dim: u64) -> u64 fails { StillsError } {
+    let c2 = std.u64.checked_mul(coord, 2) catch { std.Overflow => fail .InvalidConfig }
+    let c_mid = std.u64.checked_add(c2, 1) catch { std.Overflow => fail .InvalidConfig }
+    let num = std.u64.checked_mul(c_mid, src_dim) catch { std.Overflow => fail .InvalidConfig }
+    let den = std.u64.checked_mul(thumb_dim, 2) catch { std.Overflow => fail .InvalidConfig }
+    std.num.min(num / den, src_dim - 1)
+}
+
 priv fn downsample_canvas_to_thumb(
     src: blooddotdemo.render.LinearCanvas,
     thumb_w: u64,
@@ -485,16 +438,25 @@ priv fn downsample_canvas_to_thumb(
     if src.width == 0 || src.height == 0 || thumb_w == 0 || thumb_h == 0 {
         fail .InvalidConfig
     }
-    let px_count = thumb_w * thumb_h
-    let pixels = Vec.with_capacity<u8>(px_count * 4)
+    let src_total_px = std.u64.checked_mul(src.width, src.height) catch {
+        std.Overflow => fail .EncodeFailed,
+    }
+    if src.pixels.len() < src_total_px {
+        fail .EncodeFailed
+    }
+    let px_count = std.u64.checked_mul(thumb_w, thumb_h) catch {
+        std.Overflow => fail .InvalidConfig,
+    }
+    let total_bytes = std.u64.checked_mul(px_count, 4) catch {
+        std.Overflow => fail .InvalidConfig,
+    }
+    let pixels = Vec.with_capacity<u8>(total_bytes)
     for ty in 0..thumb_h {
-        let sy = ((ty * 2 + 1) * src.height) / (thumb_h * 2)
-        let clamped_sy = std.num.min(sy, src.height - 1)
+        let clamped_sy = sample_coord(ty, thumb_h, src.height)?
         for tx in 0..thumb_w {
-            let sx = ((tx * 2 + 1) * src.width) / (thumb_w * 2)
-            let clamped_sx = std.num.min(sx, src.width - 1)
+            let clamped_sx = sample_coord(tx, thumb_w, src.width)?
             let linear_px = src.pixels[clamped_sy * src.width + clamped_sx]
-            let s = grade_linear_rgba_to_srgb8(linear_px, tone_map)
+            let s = blooddotdemo.render.grade_pixel(linear_px, tx, ty, tone_map, .None, 0)
             pixels.push(s.r)
             pixels.push(s.g)
             pixels.push(s.b)
@@ -527,7 +489,8 @@ pub fn render_contact_sheet(
     } else {
         config.max_tiles
     }
-    let selectors = collect_beat_selectors(timeline, total_frames, tile_cap)?
+    let all_selectors = collect_beat_selectors(timeline, total_frames, .None)?
+    let selectors = downsample_selectors(move all_selectors, tile_cap)
     let tile_count = selectors.len()
     let cols = std.num.min(config.columns.to_u64(), tile_count)
     let rows = (tile_count + cols - 1) / cols
@@ -536,26 +499,28 @@ pub fn render_contact_sheet(
     let tw = config.thumb_width.to_u64()
     let th = config.thumb_height.to_u64()
     let lh = config.label_height.to_u64()
-    let tile_h = th + lh
 
-    let sheet_w = pad + cols * (tw + pad)
-    let sheet_h = pad + rows * (tile_h + pad)
-    let total_bytes = std.u64.checked_mul(sheet_w * sheet_h, 4) catch {
+    let tile_h = std.u64.checked_add(th, lh) catch { std.Overflow => fail .InvalidConfig }
+    let col_stride = std.u64.checked_add(tw, pad) catch { std.Overflow => fail .InvalidConfig }
+    let cols_w = std.u64.checked_mul(cols, col_stride) catch { std.Overflow => fail .InvalidConfig }
+    let sheet_w = std.u64.checked_add(pad, cols_w) catch { std.Overflow => fail .InvalidConfig }
+    let row_stride = std.u64.checked_add(tile_h, pad) catch { std.Overflow => fail .InvalidConfig }
+    let rows_h = std.u64.checked_mul(rows, row_stride) catch { std.Overflow => fail .InvalidConfig }
+    let sheet_h = std.u64.checked_add(pad, rows_h) catch { std.Overflow => fail .InvalidConfig }
+    if sheet_w > std.u32.MAX.to_u64() || sheet_h > std.u32.MAX.to_u64() {
+        fail .InvalidConfig
+    }
+    let sheet_px = std.u64.checked_mul(sheet_w, sheet_h) catch {
+        std.Overflow => fail .InvalidConfig,
+    }
+    let total_bytes = std.u64.checked_mul(sheet_px, 4) catch {
         std.Overflow => fail .InvalidConfig,
     }
     let sheet_pixels = Vec.with_capacity<u8>(total_bytes)
-    for _ in 0..(sheet_w * sheet_h) {
-        sheet_pixels.push(18)
-        sheet_pixels.push(20)
-        sheet_pixels.push(26)
-        sheet_pixels.push(255)
+    for _ in 0..sheet_px {
+        sheet_pixels.push(18); sheet_pixels.push(20); sheet_pixels.push(26); sheet_pixels.push(255)
     }
-    let sheet = blooddotdemo.render.SrgbFrame {
-        width: sheet_w,
-        height: sheet_h,
-        pixels: sheet_pixels,
-    }
-
+    let sheet = blooddotdemo.render.SrgbFrame { width: sheet_w, height: sheet_h, pixels: sheet_pixels }
     let font = blooddotdemo.typography.core.Font.embedded()
     for i in 0..tile_count {
         let sel = selectors[i]
@@ -566,31 +531,26 @@ pub fn render_contact_sheet(
         let thumb = downsample_canvas_to_thumb(canvas, tw, th, config.tone_map)?
         let col = i % cols
         let row = i / cols
-        let tile_x = pad + col * (tw + pad)
-        let tile_y = pad + row * (tile_h + pad)
+        let tile_x = pad + col * col_stride
+        let tile_y = pad + row * row_stride
 
         for y in 0..th {
             for x in 0..tw {
                 let idx = (y * tw + x) * 4
-                set_srgb_pixel(
-                    mut sheet,
-                    tile_x + x,
-                    tile_y + y,
-                    thumb.pixels[idx],
-                    thumb.pixels[idx + 1],
-                    thumb.pixels[idx + 2],
-                    thumb.pixels[idx + 3],
-                )
+                set_srgb_pixel(mut sheet, tile_x + x, tile_y + y, thumb.pixels[idx], thumb.pixels[idx + 1], thumb.pixels[idx + 2], thumb.pixels[idx + 3])
             }
         }
 
         fill_srgb_rect(mut sheet, tile_x, tile_y + th, tw, lh, 30, 34, 44, 255)
         let label = format_timestamp_label(sel.frame_index, sel.t_ns)
         let text_y = tile_y + th + (lh - 12) / 2
-        stamp_bitmap_text(mut sheet, font, label, tile_x + 4, text_y, 235, 240, 248)
+        stamp_bitmap_text(mut sheet, font, label, tile_x + 4, text_y, tile_x + tw, tile_y + th + lh, 235, 240, 248)
     }
 
-    let png_bytes = encode_srgb_frame_png(sheet)?
+    let png_bytes = blooddotdemo.render.encode_png(sheet)
+    if png_bytes.is_empty() {
+        fail .EncodeFailed
+    }
     let byte_len = png_bytes.len()
     write_png_atomic(out_path, png_bytes, config.overwrite)?
 

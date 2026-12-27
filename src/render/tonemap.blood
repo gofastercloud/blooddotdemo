@@ -219,7 +219,7 @@ priv fn quantise_srgb_channel(
 }
 
 /// Converts a single premultiplied `LinearRgba` pixel at `(x, y)` to `Srgb8`.
-priv fn grade_pixel(
+pub fn grade_pixel(
     px: LinearRgba,
     x: u64,
     y: u64,
@@ -320,7 +320,7 @@ priv fn grade_canvas_seeded(
 
 /// Converts a `LinearCanvas` to a contiguous 8-bit sRGB RGBA `SrgbFrame` using
 /// pure-function tone-mapping and deterministic per-pixel `(x, y)` dithering.
-priv fn grade_canvas(
+pub fn grade_canvas(
     canvas: LinearCanvas,
     tone_map: ToneMapMode,
     dither: DitherMode,
