@@ -72,9 +72,21 @@ priv fn linear_pixel_zero() -> LinearPixel {
     LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 }
 
+/// Validates non-zero framebuffer dimensions and returns `width * height` without u64 overflow.
+priv fn checked_pixel_count(width: u64, height: u64) -> u64 fails { ShutterError } {
+    if width == 0 || height == 0 || width > std.u64.MAX / height {
+        fail .InvalidDimensions
+    }
+    width * height
+}
+
 /// Allocates a linear-light framebuffer filled with `fill`.
-priv fn linear_buffer_filled(width: u64, height: u64, fill: LinearPixel) -> LinearBuffer {
-    let count = width * height
+priv fn linear_buffer_filled(
+    width: u64,
+    height: u64,
+    fill: LinearPixel,
+) -> LinearBuffer fails { ShutterError } {
+    let count = checked_pixel_count(width, height)?
     let pixels = Vec.filled(count, fill)
     LinearBuffer {
         width: width,
@@ -89,7 +101,8 @@ priv fn linear_buffer_from_pixels(
     height: u64,
     move pixels: Vec<LinearPixel>,
 ) -> LinearBuffer fails { ShutterError } {
-    if width == 0 || height == 0 || pixels.len() != width * height {
+    let pixel_count = checked_pixel_count(width, height)?
+    if pixels.len() != pixel_count {
         fail .InvalidDimensions
     }
     LinearBuffer {
@@ -174,8 +187,8 @@ priv fn accumulate_shutter_taps(
 
     let width = frames[0].width
     let height = frames[0].height
-    let pixel_count = width * height
-    if width == 0 || height == 0 || frames[0].pixels.len() != pixel_count {
+    let pixel_count = checked_pixel_count(width, height)?
+    if frames[0].pixels.len() != pixel_count {
         fail .InvalidDimensions
     }
 
