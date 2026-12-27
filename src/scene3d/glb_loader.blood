@@ -12,23 +12,16 @@ priv fn trim_slashes(p: str) -> str {
 }
 
 priv fn is_abs_path(p: str) -> bool {
-    if p.starts_with("/") || p.starts_with("\\") { return true }
-    if p.len() >= 2 {
-        let b = p.byte(0)
-        if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) && p.byte(1) == 58 { return true }
-    }
-    false
+    blooddotdemo.schema.is_absolute_or_drive_path(p)
 }
 
 priv fn validate_path_chars(p: str, label: str) fails { GlbError } {
     if p.is_empty() { fail .InvalidPath { path: p.clone(), reason: "${label} must not be empty" } }
-    if p.contains("\0") || p.contains("\n") || p.contains("\r") {
+    if blooddotdemo.schema.has_control_chars(p) {
         fail .InvalidPath { path: p.clone(), reason: "${label} contains control characters" }
     }
-    for part in p.split("/") {
-        for seg in part.split("\\") {
-            if seg == ".." { fail .PathTraversal { path: p.clone() } }
-        }
+    if blooddotdemo.schema.has_parent_traversal(p) {
+        fail .PathTraversal { path: p.clone() }
     }
 }
 

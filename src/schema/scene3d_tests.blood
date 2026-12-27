@@ -173,18 +173,26 @@ test "scene3d validation accepts boundary values and rejects out-of-range or non
 }
 
 test "scene3d validation rejects unsafe model_path values fail-closed" {
-    let empty_path = scene3d_storyboard(.Scene3d {
-        model_path: .Some(""),
-        preset: "hero_studio",
-        samples_per_pixel: 16,
-        camera_orbit_deg: 0.0,
-        exposure: 1.0,
-    })
-    assert_scene3d_diag(validate_storyboard(empty_path), "scenes[0].kind.model_path", "invalid_model_path")
+    let empty_paths = ["", ".", "./", ".\\"]
+    for i in 0..empty_paths.len() {
+        let empty_path = scene3d_storyboard(.Scene3d {
+            model_path: .Some(empty_paths[i].clone()),
+            preset: "hero_studio",
+            samples_per_pixel: 16,
+            camera_orbit_deg: 0.0,
+            exposure: 1.0,
+        })
+        assert_scene3d_diag(validate_storyboard(empty_path), "scenes[0].kind.model_path", "invalid_model_path")
+    }
 
     let unsafe_paths = [
         "/etc/passwd",
         "\\windows\\system32\\config",
+        "\\\\server\\share\\chip.glb",
+        "C:\\assets\\chip.glb",
+        "C:/assets/chip.glb",
+        "C:chip.glb",
+        "c:models/chip.glb",
         "..",
         "../secret.glb",
         "models/../../secret.glb",

@@ -259,28 +259,14 @@ priv fn validate_scene_cursor(mut diags: Vec<Diagnostic>, sp: str, cursor: Vec<C
 }
 
 priv fn validate_model_path(mut diags: Vec<Diagnostic>, path: str, model_path: str) {
-    if model_path.is_empty() {
-        push_diag(mut diags, path, "invalid_model_path", "${path} must not be empty")
-        return
-    }
-    if model_path.starts_with("/") || model_path.starts_with("\\") {
-        push_diag(mut diags, path, "unsafe_path", "${path} must be a relative path")
-        return
-    }
-    for i in 0..model_path.len() {
-        let b = model_path.byte(i)
-        if b < 32 || b == 127 {
-            push_diag(mut diags, path, "unsafe_path", "${path} contains control characters")
-            return
-        }
-    }
-    let norm = model_path.replace("\\", "/")
-    let segs = norm.split("/")
-    for i in 0..segs.len() {
-        if segs[i] == ".." {
-            push_diag(mut diags, path, "unsafe_path", "${path} must not contain '..' traversal segments")
-            return
-        }
+    validate_relative_path(model_path) catch {
+        RelativePathError { kind, message } => {
+            let code = match kind {
+                .Empty => "invalid_model_path",
+                .ControlChar | .AbsoluteOrDrive | .ParentTraversal => "unsafe_path",
+            }
+            push_diag(mut diags, path, code, "${path}: ${message}")
+        },
     }
 }
 

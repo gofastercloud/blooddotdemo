@@ -240,7 +240,7 @@ Read these MCP resources before drafting:
 I will structure the storyboard in four paced acts (Hook -> Setup -> Proof -> Payoff) totalling ${total_beats} beats:
 1. Run `check_environment` to verify host encoders and capture readiness.
 2. Call `scaffold_storyboard` with theme `${args.theme}` as a clean baseline.
-3. Author scenes mixing `card`, `terminal`, `code_diff`, or `browser` plates with beat-aligned narration and `studio-crisp` foley.
+3. Author scenes mixing `card`, `terminal`, `code_diff`, `browser`, or `scene3d` plates with beat-aligned narration and `studio-crisp` foley.
 4. Validate the completed JSON with `validate_storyboard` before handing off to the `editor` review pass.
 """
     .Ok(PromptResult {

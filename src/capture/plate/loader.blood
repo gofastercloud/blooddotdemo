@@ -6,26 +6,16 @@
 namespace blooddotdemo
 
 /// Validates a filesystem plate path fail-closed, rejecting empty strings,
-/// embedded NUL bytes, and `..` path-traversal segments.
+/// embedded NUL bytes/control characters, and `..` path-traversal segments.
 pub fn validate_plate_path(path: str) fails { PlateError } {
     if path.is_empty() {
         fail .EmptyPath
     }
-    let raw = std.bytes.of_str(path)
-    let len = raw.len()
-    let seg_start: u64 = 0
-    for i in 0..=len {
-        if i < len && raw[i] == 0 {
-            fail .NulByteInPath
-        }
-        let is_sep = i == len || raw[i] == 47 || raw[i] == 92
-        if is_sep {
-            let seg_len = i - seg_start
-            if seg_len == 2 && raw[seg_start] == 46 && raw[seg_start + 1] == 46 {
-                fail .PathTraversal
-            }
-            seg_start = i + 1
-        }
+    if blooddotdemo.schema.has_control_chars(path) {
+        fail .NulByteInPath
+    }
+    if blooddotdemo.schema.has_parent_traversal(path) {
+        fail .PathTraversal
     }
 }
 
