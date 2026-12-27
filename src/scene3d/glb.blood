@@ -1,0 +1,630 @@
+/// Pure-Blood GLB 2.0 binary mesh parser and fail-closed confined asset loader.
+///
+/// Parses GLB 2.0 containers strictly in memory with zero I/O, zero wall-clock
+/// reads, and zero panics, enforcing resource caps and rejecting external URIs,
+/// Draco/meshopt compression, non-finite floats, and out-of-range indices.
+/// `load_glb_confined` confines filesystem reads to `asset_root` using
+/// canonical path checks and `read_regular_bounded_nofollow`.
+namespace blooddotdemo.scene3d
+
+pub const MAX_FILE_BYTES: u64 = 16_777_216
+pub const MAX_VERTICES: u64 = 250_000
+pub const MAX_TRIANGLES: u64 = 500_000
+pub const MAX_MESHES: u64 = 64
+pub const MAX_ACCESSORS: u64 = 512
+
+priv const GLB_MAGIC: u32 = 0x46546C67
+priv const GLB_VERSION: u32 = 2
+priv const CHUNK_JSON: u32 = 0x4E4F534A
+priv const CHUNK_BIN: u32 = 0x004E4942
+priv const COMP_U8: u64 = 5121
+priv const COMP_U16: u64 = 5123
+priv const COMP_U32: u64 = 5125
+priv const COMP_F32: u64 = 5126
+
+/// Fail-closed resource caps for GLB 2.0 parsing and loading.
+@derive(Copy, Eq)
+pub struct GlbLimits { pub max_file_bytes: u64, pub max_vertices: u64, pub max_triangles: u64, pub max_meshes: u64, pub max_accessors: u64 }
+
+/// Returns the default fail-closed `GlbLimits`.
+//bsq:future-use gofastercloud/blooddotdemo#110
+pub fn GlbLimits.default() -> GlbLimits {
+    GlbLimits { max_file_bytes: MAX_FILE_BYTES, max_vertices: MAX_VERTICES, max_triangles: MAX_TRIANGLES, max_meshes: MAX_MESHES, max_accessors: MAX_ACCESSORS }
+}
+
+/// Unpacked mesh vertex in right-handed glTF 2.0 coordinates.
+@derive(Copy, Eq)
+pub struct GlbVertex { pub position: blooddotdemo.scene3d.geom.Vec3, pub normal: blooddotdemo.scene3d.geom.Vec3, pub u: f64, pub v: f64 }
+
+/// Extracted glTF 2.0 PBR metallic-roughness material converted to `Material`.
+@derive(Eq)
+pub struct GlbMaterial {
+    pub name: str, pub base_colour: blooddotdemo.scene3d.geom.Vec3, pub alpha: f64,
+    pub metallic: f64, pub roughness: f64, pub emissive: blooddotdemo.scene3d.geom.Vec3,
+    pub material: blooddotdemo.scene3d.material.Material,
+}
+
+/// Triangulated mesh primitive with vertex buffer, triangle indices, and material.
+@derive(Eq)
+pub struct GlbPrimitive { pub vertices: Vec<GlbVertex>, pub indices: Vec<u32>, pub material_index: Option<u64>, pub material: GlbMaterial }
+
+/// Named glTF 2.0 mesh containing one or more primitives.
+@derive(Eq)
+pub struct GlbMesh { pub name: str, pub primitives: Vec<GlbPrimitive> }
+
+/// Parsed GLB 2.0 asset with meshes, materials, and aggregate counts.
+@derive(Eq)
+pub struct GlbAsset { pub meshes: Vec<GlbMesh>, pub materials: Vec<GlbMaterial>, pub total_vertices: u64, pub total_triangles: u64 }
+
+/// Structured fail-closed errors raised by GLB 2.0 parsing and confined loading.
+@derive(Eq, std.Json)
+pub enum GlbError {
+    FileTooLarge { size: u64, max_bytes: u64 },
+    InvalidHeader { reason: str },
+    InvalidChunk { reason: str },
+    InvalidJson { message: str },
+    UnsupportedExtension { extension: str },
+    ExternalUriRejected { uri: str },
+    LimitExceeded { kind: str, count: u64, max: u64 },
+    InvalidAccessor { index: u64, reason: str },
+    InvalidBufferView { index: u64, reason: str },
+    InvalidMesh { index: u64, reason: str },
+    InvalidMaterial { index: u64, reason: str },
+    NonFiniteFloat { context: str },
+    IndexOutOfRange { index: u64, vertex_count: u64 },
+    InvalidPath { path: str, reason: str },
+    PathTraversal { path: str },
+    AbsoluteEscape { path: str },
+    OutOfRoot { path: str, resolved: str },
+    SymlinkEscape { path: str, resolved: str },
+    IoFailure { operation: str, path: str, message: str },
+}
+
+/// Formats a human-readable diagnostic message for `e`.
+//bsq:future-use gofastercloud/blooddotdemo#110
+pub fn GlbError.message(e: GlbError) -> str {
+    match e {
+        .FileTooLarge { size, max_bytes } => "GLB size ${size} exceeds max ${max_bytes}",
+        .InvalidHeader { reason } => "invalid GLB header: ${reason}",
+        .InvalidChunk { reason } => "invalid GLB chunk: ${reason}",
+        .InvalidJson { message } => "invalid GLB JSON: ${message}",
+        .UnsupportedExtension { extension } => "unsupported glTF extension: ${extension}",
+        .ExternalUriRejected { uri } => "external URI rejected: ${uri}",
+        .LimitExceeded { kind, count, max } => "${kind} count ${count} exceeds max ${max}",
+        .InvalidAccessor { index, reason } => "invalid accessor ${index}: ${reason}",
+        .InvalidBufferView { index, reason } => "invalid bufferView ${index}: ${reason}",
+        .InvalidMesh { index, reason } => "invalid mesh ${index}: ${reason}",
+        .InvalidMaterial { index, reason } => "invalid material ${index}: ${reason}",
+        .NonFiniteFloat { context } => "non-finite float in ${context}",
+        .IndexOutOfRange { index, vertex_count } => "vertex index ${index} >= ${vertex_count}",
+        .InvalidPath { path, reason } => "invalid path \"${path}\": ${reason}",
+        .PathTraversal { path } => "path traversal rejected: \"${path}\"",
+        .AbsoluteEscape { path } => "out-of-root absolute path rejected: \"${path}\"",
+        .OutOfRoot { path, resolved } => "path \"${path}\" resolves outside root: \"${resolved}\"",
+        .SymlinkEscape { path, resolved } => "symlink escape rejected for \"${path}\" -> \"${resolved}\"",
+        .IoFailure { operation, path, message } => "I/O failure during ${operation} on \"${path}\": ${message}",
+    }
+}
+
+@derive(Copy)
+priv struct BufferViewInfo { buffer: u64, byte_offset: u64, byte_length: u64, byte_stride: Option<u64> }
+priv struct AccessorInfo { buffer_view: u64, byte_offset: u64, component_type: u64, count: u64, kind: str }
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8) }
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(bytes: [u8], at: u64, ctx: str) -> f64 fails { GlbError } {
+    let f = std.f32.from_bits(read_u32_le(bytes, at))
+    if !std.f32.is_finite(f) { fail .NonFiniteFloat { context: ctx.clone() } }
+    f.to_f64()
+}
+
+priv fn checked_add(a: u64, b: u64, reason: str) -> u64 fails { GlbError } {
+    if a > std.u64.MAX - b { fail .InvalidChunk { reason: reason.clone() } }
+    a + b
+}
+
+priv fn checked_mul(a: u64, b: u64, reason: str) -> u64 fails { GlbError } {
+    if a != 0 && b > std.u64.MAX / a { fail .InvalidChunk { reason: reason.clone() } }
+    a * b
+}
+
+priv fn bad_json(e: std.json.Bad, src: [u8]) -> GlbError { .InvalidJson { message: e.format_in(src) } }
+priv fn is_rejected_ext(ext: str) -> bool { ext == "KHR_draco_mesh_compression" || ext == "EXT_meshopt_compression" }
+
+priv fn check_ext_array(cur: std.json.Cursor, src: [u8], require_empty: bool) fails { GlbError } {
+    let c = cur
+    loop {
+        let .Some(v) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        let name = v.as_str() catch { e => fail bad_json(e, src) }
+        if is_rejected_ext(name) || require_empty { fail .UnsupportedExtension { extension: name } }
+    }
+}
+
+priv fn check_ext_obj(obj: std.json.Cursor, src: [u8]) fails { GlbError } {
+    if (obj.opt_field("extensions") catch { e => fail bad_json(e, src) }) is .Some(ext_cur) {
+        let c = ext_cur
+        loop {
+            let .Some(f) = (c.next_field() catch { e => fail bad_json(e, src) }) else { break }
+            if f.key_eq("KHR_draco_mesh_compression") { fail .UnsupportedExtension { extension: "KHR_draco_mesh_compression" } }
+            if f.key_eq("EXT_meshopt_compression") { fail .UnsupportedExtension { extension: "EXT_meshopt_compression" } }
+        }
+    }
+}
+
+priv fn parse_buffers(root: std.json.Cursor, bin_len: u64, src: [u8]) -> u64 fails { GlbError } {
+    let .Some(bufs_cur) = (root.opt_field("buffers") catch { e => fail bad_json(e, src) }) else { return 0 }
+    let c = bufs_cur
+    let count: u64 = 0
+    loop {
+        let .Some(b) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        if (b.opt_str("uri") catch { e => fail bad_json(e, src) }) is .Some(uri) { fail .ExternalUriRejected { uri: uri } }
+        let byte_len = (b.opt_u64("byteLength") catch { e => fail bad_json(e, src) }) ?? 0
+        if count == 0 && byte_len > bin_len { fail .InvalidChunk { reason: "buffer 0 byteLength exceeds BIN chunk" } }
+        count += 1
+    }
+    count
+}
+
+priv fn check_images_no_uri(root: std.json.Cursor, src: [u8]) fails { GlbError } {
+    let .Some(imgs_cur) = (root.opt_field("images") catch { e => fail bad_json(e, src) }) else { return () }
+    let c = imgs_cur
+    loop {
+        let .Some(img) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        if (img.opt_str("uri") catch { e => fail bad_json(e, src) }) is .Some(uri) { fail .ExternalUriRejected { uri: uri } }
+    }
+}
+
+priv fn parse_buffer_views(root: std.json.Cursor, bin_len: u64, buf_count: u64, src: [u8]) -> Vec<BufferViewInfo> fails { GlbError } {
+    let out: Vec<BufferViewInfo> = []
+    let .Some(bvs_cur) = (root.opt_field("bufferViews") catch { e => fail bad_json(e, src) }) else { return out }
+    let c = bvs_cur
+    let idx: u64 = 0
+    loop {
+        let .Some(bv) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        check_ext_obj(bv, src)?
+        let buf_idx = (bv.opt_u64("buffer") catch { e => fail bad_json(e, src) }) ?? 0
+        if buf_idx != 0 || (buf_count > 0 && buf_idx >= buf_count) {
+            fail .InvalidBufferView { index: idx, reason: "unsupported buffer index" }
+        }
+        let offset = (bv.opt_u64("byteOffset") catch { e => fail bad_json(e, src) }) ?? 0
+        let .Some(byte_len) = (bv.opt_u64("byteLength") catch { e => fail bad_json(e, src) }) else {
+            fail .InvalidBufferView { index: idx, reason: "missing byteLength" }
+        }
+        if offset > bin_len || byte_len > bin_len - offset { fail .InvalidBufferView { index: idx, reason: "slice exceeds BIN chunk" } }
+        let stride = bv.opt_u64("byteStride") catch { e => fail bad_json(e, src) }
+        if stride is .Some(s) { if s == 0 || s > 256 { fail .InvalidBufferView { index: idx, reason: "invalid byteStride" } } }
+        out.push(BufferViewInfo { buffer: buf_idx, byte_offset: offset, byte_length: byte_len, byte_stride: stride })
+        idx += 1
+    }
+    out
+}
+
+priv fn parse_accessors(root: std.json.Cursor, bv_count: u64, limits: GlbLimits, src: [u8]) -> Vec<AccessorInfo> fails { GlbError } {
+    let out: Vec<AccessorInfo> = []
+    let .Some(accs_cur) = (root.opt_field("accessors") catch { e => fail bad_json(e, src) }) else { return out }
+    let c = accs_cur
+    let idx: u64 = 0
+    loop {
+        let .Some(acc) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        if idx >= limits.max_accessors { fail .LimitExceeded { kind: "accessors", count: idx + 1, max: limits.max_accessors } }
+        if (acc.opt_field("sparse") catch { e => fail bad_json(e, src) }) is .Some(_) { fail .InvalidAccessor { index: idx, reason: "sparse accessors unsupported" } }
+        let .Some(bv_idx) = (acc.opt_u64("bufferView") catch { e => fail bad_json(e, src) }) else { fail .InvalidAccessor { index: idx, reason: "missing bufferView" } }
+        if bv_idx >= bv_count { fail .InvalidAccessor { index: idx, reason: "bufferView index out of range" } }
+        let offset = (acc.opt_u64("byteOffset") catch { e => fail bad_json(e, src) }) ?? 0
+        let .Some(comp_ty) = (acc.opt_u64("componentType") catch { e => fail bad_json(e, src) }) else { fail .InvalidAccessor { index: idx, reason: "missing componentType" } }
+        let .Some(count) = (acc.opt_u64("count") catch { e => fail bad_json(e, src) }) else { fail .InvalidAccessor { index: idx, reason: "missing count" } }
+        let .Some(kind) = (acc.opt_str("type") catch { e => fail bad_json(e, src) }) else { fail .InvalidAccessor { index: idx, reason: "missing type" } }
+        out.push(AccessorInfo { buffer_view: bv_idx, byte_offset: offset, component_type: comp_ty, count: count, kind: kind })
+        idx += 1
+    }
+    out
+}
+
+priv fn parse_vec_f64(cur: std.json.Cursor, expected: u64, src: [u8], mat_idx: u64) -> Vec<f64> fails { GlbError } {
+    let out: Vec<f64> = []
+    let c = cur
+    loop {
+        let .Some(v) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        let val = v.as_f64() catch { e => fail bad_json(e, src) }
+        if !std.f64.is_finite(val) { fail .NonFiniteFloat { context: "material" } }
+        out.push(val)
+    }
+    if out.len() != expected { fail .InvalidMaterial { index: mat_idx, reason: "unexpected factor array length" } }
+    out
+}
+
+priv fn build_scene_material(base_colour: blooddotdemo.scene3d.geom.Vec3, metallic: f64, roughness: f64, emissive: blooddotdemo.scene3d.geom.Vec3) -> blooddotdemo.scene3d.material.Material {
+    if emissive.x > 1.0e-6 || emissive.y > 1.0e-6 || emissive.z > 1.0e-6 { return .Emissive { radiance: emissive } }
+    let r = std.f64.clamp(roughness, 0.0, 1.0)
+    if metallic >= 0.5 {
+        let alpha = std.f64.clamp(r * r, 1.0e-4, 1.0)
+        return .AnisotropicMetal { f0: base_colour, edge_tint: blooddotdemo.scene3d.geom.vec3_one(), alpha_x: alpha, alpha_y: alpha }
+    }
+    .CoatedPaint { base_colour: base_colour, coat_weight: std.f64.clamp(1.0 - r, 0.0, 1.0), coat_ior: 1.5, coat_roughness: r }
+}
+
+priv fn default_glb_material() -> GlbMaterial {
+    let base = blooddotdemo.scene3d.geom.vec3_one()
+    let emis = blooddotdemo.scene3d.geom.vec3_zero()
+    GlbMaterial {
+        name: "", base_colour: base, alpha: 1.0, metallic: 1.0, roughness: 1.0,
+        emissive: emis, material: build_scene_material(base, 1.0, 1.0, emis),
+    }
+}
+
+priv fn parse_materials(root: std.json.Cursor, src: [u8]) -> Vec<GlbMaterial> fails { GlbError } {
+    let out: Vec<GlbMaterial> = []
+    let .Some(mats_cur) = (root.opt_field("materials") catch { e => fail bad_json(e, src) }) else { return out }
+    let c = mats_cur
+    let idx: u64 = 0
+    loop {
+        let .Some(m) = (c.next_elem() catch { e => fail bad_json(e, src) }) else { break }
+        let name = (m.opt_str("name") catch { e => fail bad_json(e, src) }) ?? ""
+        let base_c = blooddotdemo.scene3d.geom.vec3_one()
+        let alpha = 1.0
+        let metallic = 1.0
+        let roughness = 1.0
+        if (m.opt_field("pbrMetallicRoughness") catch { e => fail bad_json(e, src) }) is .Some(pbr) {
+            if (pbr.opt_field("baseColorFactor") catch { e => fail bad_json(e, src) }) is .Some(bc_cur) {
+                let bc = parse_vec_f64(bc_cur, 4, src, idx)?
+                base_c = blooddotdemo.scene3d.geom.vec3(std.f64.clamp(bc[0], 0.0, 1.0), std.f64.clamp(bc[1], 0.0, 1.0), std.f64.clamp(bc[2], 0.0, 1.0))
+                alpha = std.f64.clamp(bc[3], 0.0, 1.0)
+            }
+            if (pbr.opt_f64("metallicFactor") catch { e => fail bad_json(e, src) }) is .Some(mf) {
+                if !std.f64.is_finite(mf) { fail .NonFiniteFloat { context: "metallicFactor" } }
+                metallic = std.f64.clamp(mf, 0.0, 1.0)
+            }
+            if (pbr.opt_f64("roughnessFactor") catch { e => fail bad_json(e, src) }) is .Some(rf) {
+                if !std.f64.is_finite(rf) { fail .NonFiniteFloat { context: "roughnessFactor" } }
+                roughness = std.f64.clamp(rf, 0.0, 1.0)
+            }
+        }
+        let emis = blooddotdemo.scene3d.geom.vec3_zero()
+        if (m.opt_field("emissiveFactor") catch { e => fail bad_json(e, src) }) is .Some(ef_cur) {
+            let ef = parse_vec_f64(ef_cur, 3, src, idx)?
+            emis = blooddotdemo.scene3d.geom.vec3(std.f64.max(0.0, ef[0]), std.f64.max(0.0, ef[1]), std.f64.max(0.0, ef[2]))
+        }
+        out.push(GlbMaterial {
+            name: name, base_colour: base_c, alpha: alpha, metallic: metallic, roughness: roughness,
+            emissive: emis, material: build_scene_material(base_c, metallic, roughness, emis),
+        })
+        idx += 1
+    }
+    out
+}
+
+priv fn accessor_slice(
+    acc_idx: u64, accessors: [AccessorInfo], bvs: [BufferViewInfo], bin: [u8], elem_size: u64,
+) -> (u64, u64, u64) fails { GlbError } {
+    if acc_idx >= accessors.len() { fail .InvalidAccessor { index: acc_idx, reason: "accessor index out of range" } }
+    let acc = accessors[acc_idx]
+    let bv = bvs[acc.buffer_view]
+    let stride = bv.byte_stride ?? elem_size
+    if stride < elem_size { fail .InvalidAccessor { index: acc_idx, reason: "byteStride smaller than element" } }
+    if acc.count == 0 { return (0, stride, 0) }
+    let tail = checked_mul(acc.count - 1, stride, "accessor stride overflow")?
+    let span = checked_add(tail, elem_size, "accessor span overflow")?
+    let end_in_bv = checked_add(acc.byte_offset, span, "accessor offset overflow")?
+    if end_in_bv > bv.byte_length { fail .InvalidAccessor { index: acc_idx, reason: "accessor exceeds bufferView" } }
+    let start = checked_add(bv.byte_offset, acc.byte_offset, "bufferView offset overflow")?
+    let end_abs = checked_add(start, span, "BIN slice overflow")?
+    if end_abs > bin.len() { fail .InvalidAccessor { index: acc_idx, reason: "accessor exceeds BIN chunk" } }
+    (start, stride, acc.count)
+}
+
+priv fn read_vec3_accessor(
+    acc_idx: u64, accessors: [AccessorInfo], bvs: [BufferViewInfo], bin: [u8], ctx: str,
+) -> Vec<blooddotdemo.scene3d.geom.Vec3> fails { GlbError } {
+    if acc_idx >= accessors.len() { fail .InvalidAccessor { index: acc_idx, reason: "accessor index out of range" } }
+    let acc = accessors[acc_idx]
+    if acc.component_type != COMP_F32 || acc.kind != "VEC3" { fail .InvalidAccessor { index: acc_idx, reason: "expected VEC3 f32" } }
+    let (start, stride, count) = accessor_slice(acc_idx, accessors, bvs, bin, 12)?
+    let out: Vec<blooddotdemo.scene3d.geom.Vec3> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = start + i * stride
+        out.push(blooddotdemo.scene3d.geom.vec3(
+            read_f32_le(bin, base, ctx)?, read_f32_le(bin, base + 4, ctx)?, read_f32_le(bin, base + 8, ctx)?,
+        ))
+    }
+    out
+}
+
+priv fn read_uv_accessor(acc_idx: u64, accessors: [AccessorInfo], bvs: [BufferViewInfo], bin: [u8]) -> Vec<(f64, f64)> fails { GlbError } {
+    if acc_idx >= accessors.len() { fail .InvalidAccessor { index: acc_idx, reason: "accessor index out of range" } }
+    let acc = accessors[acc_idx]
+    if acc.component_type != COMP_F32 || acc.kind != "VEC2" { fail .InvalidAccessor { index: acc_idx, reason: "expected VEC2 f32" } }
+    let (start, stride, count) = accessor_slice(acc_idx, accessors, bvs, bin, 8)?
+    let out: Vec<(f64, f64)> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = start + i * stride
+        out.push((read_f32_le(bin, base, "TEXCOORD_0")?, read_f32_le(bin, base + 4, "TEXCOORD_0")?))
+    }
+    out
+}
+
+priv fn read_indices_accessor(
+    acc_idx: u64, accessors: [AccessorInfo], bvs: [BufferViewInfo], bin: [u8], vert_count: u64,
+) -> Vec<u32> fails { GlbError } {
+    if acc_idx >= accessors.len() { fail .InvalidAccessor { index: acc_idx, reason: "index accessor out of range" } }
+    let acc = accessors[acc_idx]
+    if acc.kind != "SCALAR" { fail .InvalidAccessor { index: acc_idx, reason: "indices must be SCALAR" } }
+    let elem_size: u64 = if acc.component_type == COMP_U8 { 1 }
+        else if acc.component_type == COMP_U16 { 2 }
+        else if acc.component_type == COMP_U32 { 4 }
+        else { fail .InvalidAccessor { index: acc_idx, reason: "unsupported index componentType" } }
+    let (start, stride, count) = accessor_slice(acc_idx, accessors, bvs, bin, elem_size)?
+    if count == 0 || (count % 3) != 0 { fail .InvalidAccessor { index: acc_idx, reason: "index count must be non-zero multiple of 3" } }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = start + i * stride
+        let idx: u32 = if acc.component_type == COMP_U8 { bin[base].to_u32() }
+            else if acc.component_type == COMP_U16 { read_u16_le(bin, base).to_u32() }
+            else { read_u32_le(bin, base) }
+        if idx.to_u64() >= vert_count { fail .IndexOutOfRange { index: idx.to_u64(), vertex_count: vert_count } }
+        out.push(idx)
+    }
+    out
+}
+
+priv fn compute_flat_normals(positions: [blooddotdemo.scene3d.geom.Vec3], indices: [u32]) -> Vec<blooddotdemo.scene3d.geom.Vec3> {
+    let accum: Vec<blooddotdemo.scene3d.geom.Vec3> = Vec.filled(positions.len(), blooddotdemo.scene3d.geom.vec3_zero())
+    let tri_count = indices.len() / 3
+    for t in 0..tri_count {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        let e1 = blooddotdemo.scene3d.geom.vec3_sub(positions[i1], positions[i0])
+        let e2 = blooddotdemo.scene3d.geom.vec3_sub(positions[i2], positions[i0])
+        let fn_vec = blooddotdemo.scene3d.geom.vec3_normalise_or(
+            blooddotdemo.scene3d.geom.vec3_cross(e1, e2),
+            blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0),
+        )
+        accum[i0] = blooddotdemo.scene3d.geom.vec3_add(accum[i0], fn_vec)
+        accum[i1] = blooddotdemo.scene3d.geom.vec3_add(accum[i1], fn_vec)
+        accum[i2] = blooddotdemo.scene3d.geom.vec3_add(accum[i2], fn_vec)
+    }
+    let out: Vec<blooddotdemo.scene3d.geom.Vec3> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        out.push(blooddotdemo.scene3d.geom.vec3_normalise_or(accum[i], blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0)))
+    }
+    out
+}
+
+priv fn parse_primitive(
+    prim: std.json.Cursor, mesh_idx: u64, accessors: [AccessorInfo], bvs: [BufferViewInfo],
+    bin: [u8], materials: [GlbMaterial], limits: GlbLimits, total_verts: u64, total_tris: u64, src: [u8],
+) -> (GlbPrimitive, u64, u64) fails { GlbError } {
+    check_ext_obj(prim, src)?
+    let mode = (prim.opt_u64("mode") catch { e => fail bad_json(e, src) }) ?? 4
+    if mode != 4 { fail .InvalidMesh { index: mesh_idx, reason: "only TRIANGLES mode (4) supported" } }
+    let .Some(attrs) = (prim.opt_field("attributes") catch { e => fail bad_json(e, src) }) else { fail .InvalidMesh { index: mesh_idx, reason: "missing primitive attributes" } }
+    let .Some(pos_acc) = (attrs.opt_u64("POSITION") catch { e => fail bad_json(e, src) }) else { fail .InvalidMesh { index: mesh_idx, reason: "missing POSITION attribute" } }
+    let positions = read_vec3_accessor(pos_acc, accessors, bvs, bin, "POSITION")?
+    let v_count = positions.len()
+    let next_verts = checked_add(total_verts, v_count, "vertex count overflow")?
+    if next_verts > limits.max_vertices { fail .LimitExceeded { kind: "vertices", count: next_verts, max: limits.max_vertices } }
+
+    let indices: Vec<u32> = if (prim.opt_u64("indices") catch { e => fail bad_json(e, src) }) is .Some(idx_acc) {
+        read_indices_accessor(idx_acc, accessors, bvs, bin, v_count)?
+    } else {
+        if v_count == 0 || (v_count % 3) != 0 {
+            fail .InvalidMesh { index: mesh_idx, reason: "non-indexed vertex count must be non-zero multiple of 3" }
+        }
+        let seq: Vec<u32> = Vec.with_capacity(v_count)
+        for i in 0..v_count { seq.push(i.to_u32()) }
+        seq
+    }
+    let next_tris = checked_add(total_tris, indices.len() / 3, "triangle count overflow")?
+    if next_tris > limits.max_triangles { fail .LimitExceeded { kind: "triangles", count: next_tris, max: limits.max_triangles } }
+
+    let normals = if (attrs.opt_u64("NORMAL") catch { e => fail bad_json(e, src) }) is .Some(norm_acc) {
+        let ns = read_vec3_accessor(norm_acc, accessors, bvs, bin, "NORMAL")?
+        if ns.len() != v_count { fail .InvalidAccessor { index: norm_acc, reason: "NORMAL count mismatch" } }
+        ns
+    } else {
+        compute_flat_normals(positions.view_of(), indices.view_of())
+    }
+
+    let uvs_opt: Option<Vec<(f64, f64)>> = if (attrs.opt_u64("TEXCOORD_0") catch { e => fail bad_json(e, src) }) is .Some(uv_acc) {
+        let uvs = read_uv_accessor(uv_acc, accessors, bvs, bin)?
+        if uvs.len() != v_count { fail .InvalidAccessor { index: uv_acc, reason: "TEXCOORD_0 count mismatch" } }
+        .Some(uvs)
+    } else { .None }
+
+    let vertices: Vec<GlbVertex> = Vec.with_capacity(v_count)
+    for i in 0..v_count {
+        let (u, v): (f64, f64) = if uvs_opt is .Some(uvs) { uvs[i] } else { (0.0, 0.0) }
+        vertices.push(GlbVertex { position: positions[i], normal: normals[i], u: u, v: v })
+    }
+
+    let mat_idx = prim.opt_u64("material") catch { e => fail bad_json(e, src) }
+    let mat = if mat_idx is .Some(mi) {
+        if mi >= materials.len() { fail .InvalidMaterial { index: mi, reason: "material index out of range" } }
+        materials[mi].clone()
+    } else { default_glb_material() }
+
+    (GlbPrimitive { vertices: vertices, indices: indices, material_index: mat_idx, material: mat }, next_verts, next_tris)
+}
+
+/// Parses a GLB 2.0 binary buffer purely in memory under `limits`.
+//bsq:future-use gofastercloud/blooddotdemo#110
+pub fn parse_glb_bytes(bytes: [u8], limits: GlbLimits) -> GlbAsset fails { GlbError } {
+    if bytes.len() > limits.max_file_bytes { fail .FileTooLarge { size: bytes.len(), max_bytes: limits.max_file_bytes } }
+    if bytes.len() < 12 { fail .InvalidHeader { reason: "GLB shorter than 12-byte header" } }
+    if read_u32_le(bytes, 0) != GLB_MAGIC { fail .InvalidHeader { reason: "bad GLB magic" } }
+    if read_u32_le(bytes, 4) != GLB_VERSION { fail .InvalidHeader { reason: "unsupported GLB version" } }
+    let declared_len = read_u32_le(bytes, 8).to_u64()
+    if declared_len != bytes.len() { fail .InvalidHeader { reason: "header length mismatch" } }
+
+    let json_slice: [u8] = bytes[0..0]
+    let bin_slice: [u8] = bytes[0..0]
+    let has_json = false
+    let has_bin = false
+    let offset: u64 = 12
+    while offset < declared_len {
+        if declared_len - offset < 8 { fail .InvalidChunk { reason: "truncated chunk header" } }
+        let chunk_len = read_u32_le(bytes, offset).to_u64()
+        let chunk_type = read_u32_le(bytes, offset + 4)
+        let data_start = offset + 8
+        if (chunk_len & 3) != 0 || chunk_len > declared_len - data_start {
+            fail .InvalidChunk { reason: "chunk alignment or bounds error" }
+        }
+        let data_end = data_start + chunk_len
+        if chunk_type == CHUNK_JSON {
+            if has_json || offset != 12 || chunk_len == 0 { fail .InvalidChunk { reason: "JSON chunk must be first and non-empty" } }
+            json_slice = bytes[data_start..data_end]
+            has_json = true
+        } else if chunk_type == CHUNK_BIN {
+            if !has_json || has_bin { fail .InvalidChunk { reason: "BIN chunk must follow JSON chunk once" } }
+            bin_slice = bytes[data_start..data_end]
+            has_bin = true
+        }
+        offset = data_end
+    }
+    if !has_json { fail .InvalidChunk { reason: "missing JSON chunk" } }
+
+    let root = std.json.Cursor.new(json_slice)
+    if (root.opt_field("extensionsRequired") catch { e => fail bad_json(e, json_slice) }) is .Some(req) { check_ext_array(req, json_slice, true)? }
+    if (root.opt_field("extensionsUsed") catch { e => fail bad_json(e, json_slice) }) is .Some(used) { check_ext_array(used, json_slice, false)? }
+    let buf_count = parse_buffers(root, bin_slice.len(), json_slice)?
+    check_images_no_uri(root, json_slice)?
+    let bvs = parse_buffer_views(root, bin_slice.len(), buf_count, json_slice)?
+    let accessors = parse_accessors(root, bvs.len(), limits, json_slice)?
+    let materials = parse_materials(root, json_slice)?
+
+    let meshes: Vec<GlbMesh> = []
+    let total_verts: u64 = 0
+    let total_tris: u64 = 0
+    if (root.opt_field("meshes") catch { e => fail bad_json(e, json_slice) }) is .Some(meshes_cur) {
+        let mc = meshes_cur
+        let m_idx: u64 = 0
+        loop {
+            let .Some(m) = (mc.next_elem() catch { e => fail bad_json(e, json_slice) }) else { break }
+            if m_idx >= limits.max_meshes { fail .LimitExceeded { kind: "meshes", count: m_idx + 1, max: limits.max_meshes } }
+            let m_name = (m.opt_str("name") catch { e => fail bad_json(e, json_slice) }) ?? ""
+            let .Some(prims_cur) = (m.opt_field("primitives") catch { e => fail bad_json(e, json_slice) }) else {
+                fail .InvalidMesh { index: m_idx, reason: "missing primitives" }
+            }
+            let prims: Vec<GlbPrimitive> = []
+            let pc = prims_cur
+            loop {
+                let .Some(p) = (pc.next_elem() catch { e => fail bad_json(e, json_slice) }) else { break }
+                let (prim, nv, nt) = parse_primitive(
+                    p, m_idx, accessors.view_of(), bvs.view_of(), bin_slice,
+                    materials.view_of(), limits, total_verts, total_tris, json_slice,
+                )?
+                total_verts = nv
+                total_tris = nt
+                prims.push(prim)
+            }
+            meshes.push(GlbMesh { name: m_name, primitives: prims })
+            m_idx += 1
+        }
+    }
+    GlbAsset { meshes: meshes, materials: materials, total_vertices: total_verts, total_triangles: total_tris }
+}
+
+// --- Confined GLB file loader (Layer 2; zero Layer 5 mcp dependency) ---
+
+priv fn trim_slashes(p: str) -> str {
+    let out = p.clone()
+    while out.len() > 1 && (out.ends_with("/") || out.ends_with("\\")) { out = out[0..(out.len() - 1)].clone() }
+    out
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    if p.len() >= 2 {
+        let b = p.byte(0)
+        if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) && p.byte(1) == 58 { return true }
+    }
+    false
+}
+
+priv fn validate_path_chars(p: str, label: str) fails { GlbError } {
+    if p.is_empty() { fail .InvalidPath { path: p.clone(), reason: "${label} must not be empty" } }
+    if p.contains("\0") || p.contains("\n") || p.contains("\r") {
+        fail .InvalidPath { path: p.clone(), reason: "${label} contains control characters" }
+    }
+    for part in p.split("/") {
+        for seg in part.split("\\") {
+            if seg == ".." { fail .PathTraversal { path: p.clone() } }
+        }
+    }
+}
+
+priv fn exists_or_link(p: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(p)) is .Ok(true) { return true }
+    (try std.sys.Fs.lstat(p)) is .Ok(_)
+}
+
+priv fn is_under_root(cand: str, canon_root: str) -> bool {
+    let c = trim_slashes(cand)
+    let r = trim_slashes(canon_root)
+    if c == r { return true }
+    if r == "/" { return c.starts_with("/") }
+    c.starts_with("${r}/") || c.starts_with("${r}\\")
+}
+
+priv fn resolve_existing_dir(p: str, op: str) -> str needs { std.sys.Fs } fails { GlbError } {
+    let norm = std.path.normalize_in(std.path.host_flavor(), p)
+    let res = std.sys.Fs.resolve(norm) catch {
+        e => fail .IoFailure { operation: op.clone(), path: p.clone(), message: e.kind.message() },
+    }
+    trim_slashes(res)
+}
+
+priv fn resolve_confined_path(asset_root: str, candidate: str) -> str needs { std.sys.Fs } fails { GlbError } {
+    validate_path_chars(asset_root, "asset_root")?
+    validate_path_chars(candidate, "candidate")?
+    let canon_root = resolve_existing_dir(asset_root, "resolve_asset_root")?
+    let st = std.sys.Fs.stat(canon_root) catch { e => fail .IoFailure { operation: "stat_asset_root", path: canon_root.clone(), message: e.kind.message() } }
+    if st.kind != .Dir { fail .InvalidPath { path: asset_root.clone(), reason: "asset_root must be a directory" } }
+    let rel_input = if is_abs_path(candidate) {
+        let norm_cand = std.path.normalize_in(std.path.host_flavor(), candidate)
+        let resolved_cand = if exists_or_link(norm_cand) {
+            resolve_existing_dir(norm_cand, "resolve_absolute_path")?
+        } else {
+            trim_slashes(norm_cand)
+        }
+        if !is_under_root(resolved_cand, canon_root) { fail .AbsoluteEscape { path: candidate.clone() } }
+        if resolved_cand == canon_root { fail .InvalidPath { path: candidate.clone(), reason: "candidate must name a file" } }
+        let start = if canon_root == "/" { 1 } else { canon_root.len() + 1 }
+        resolved_cand[start..resolved_cand.len()].clone()
+    } else { candidate.clone() }
+
+    let fl = std.path.host_flavor()
+    let cur = canon_root.clone()
+    let seg_count: u64 = 0
+    for part in rel_input.split("/") {
+        for seg in part.split("\\") {
+            if seg.is_empty() || seg == "." { continue }
+            seg_count += 1
+            let next = std.path.join_in(fl, cur, seg)
+            if exists_or_link(next) {
+                let res = std.sys.Fs.resolve(next) catch { _ => fail .SymlinkEscape { path: candidate.clone(), resolved: next.clone() } }
+                if !is_under_root(res, canon_root) { fail .SymlinkEscape { path: candidate.clone(), resolved: res } }
+                cur = trim_slashes(res)
+            } else { cur = next }
+        }
+    }
+    if seg_count == 0 { fail .InvalidPath { path: candidate.clone(), reason: "candidate has no file component" } }
+    if !is_under_root(cur, canon_root) { fail .OutOfRoot { path: candidate.clone(), resolved: cur } }
+    cur
+}
+
+/// Loads and parses a `.glb` asset confined to `asset_root` without following leaf symlinks.
+//bsq:future-use gofastercloud/blooddotdemo#110
+pub fn load_glb_confined(
+    asset_root: str, candidate: str, limits: GlbLimits,
+) -> GlbAsset needs { std.sys.Fs } fails { GlbError } {
+    let target = resolve_confined_path(asset_root, candidate)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, limits.max_file_bytes) catch {
+        e => fail .IoFailure { operation: "read_regular_bounded_nofollow", path: target.clone(), message: e.kind.message() },
+    }
+    parse_glb_bytes(bytes.view_of(), limits)?
+}
