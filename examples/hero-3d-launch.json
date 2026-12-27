@@ -1,0 +1,257 @@
+{
+  "schema": "blood.demo/v2",
+  "title": "blood.demo v2 — Hero 3D Launch",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "deep": true,
+    "aspect": "16:9"
+  },
+  "theme": "blood",
+  "beat_grid": {
+    "bpm": 120.0,
+    "time_signature": "4/4"
+  },
+  "export": "master",
+  "audio": {
+    "foley_kit": "studio-crisp",
+    "lufs_target": -14.0
+  },
+  "captions": {
+    "enabled": true,
+    "style": "clean",
+    "position": "bottom",
+    "burn_in": false,
+    "export_vtt": true,
+    "export_srt": true
+  },
+  "scenes": [
+    {
+      "id": "hero-3d-intro",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "scene3d",
+        "preset": "hero_studio",
+        "samples_per_pixel": 32,
+        "camera_orbit_deg": 24.0,
+        "exposure": 1.15
+      },
+      "stage": {
+        "device": "floating_slab",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 0.0,
+        "elevation": 24.0,
+        "corner_radius": 16.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 0.96,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "whip",
+        "duration_beats": 0.5
+      },
+      "narration": "Meet blood dot demo v2, where path-traced 3D hero shots meet deterministic motion."
+    },
+    {
+      "id": "kinetic-launch-card",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "card",
+        "title": "Linear-Light AgX Pipeline",
+        "subtitle": "Unified 3D and 2.5D Compositing",
+        "badge": "SCENE3D BRIDGE",
+        "body": "Path-traced HDR frames grade through the exact same AgX curve."
+      },
+      "stage": {
+        "device": "floating_slab",
+        "tilt_x_deg": 2.0,
+        "tilt_y_deg": -2.5,
+        "elevation": 28.0,
+        "corner_radius": 18.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 0.98,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.02,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "dissolve",
+        "duration_beats": 0.5
+      },
+      "narration": "Every 3D hero frame shares the linear-light AgX pipeline with kinetic typography."
+    },
+    {
+      "id": "cli-render-check",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "terminal",
+        "command": "blood-demo verify --json examples/hero-3d-launch.json",
+        "lines": [
+          "schema: blood.demo/v2 (0 diagnostics)",
+          "scene3d: hero_studio (32 spp, AgX linear-light)",
+          "verify: CLEAN (0 errors, 0 warnings)"
+        ],
+        "shell": "zsh",
+        "cwd": "~/blooddotdemo"
+      },
+      "stage": {
+        "device": "terminal_window",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 2.0,
+        "elevation": 24.0,
+        "corner_radius": 14.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "whip",
+        "duration_beats": 0.5
+      },
+      "narration": "Verify layout margins and WCAG flash safety in milliseconds before rendering."
+    },
+    {
+      "id": "studio-browser",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "browser",
+        "url": "https://blooddemo.local/studio/hero-3d",
+        "viewport_width": 1440,
+        "viewport_height": 900,
+        "scroll_y": 0.0
+      },
+      "stage": {
+        "device": "macbook_pro",
+        "tilt_x_deg": 2.0,
+        "tilt_y_deg": -3.0,
+        "elevation": 32.0,
+        "corner_radius": 16.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.12,
+          "pan_x": 0.0,
+          "pan_y": -0.04,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "spotlight",
+          "x": 0.5,
+          "y": 0.4,
+          "width": 0.4,
+          "height": 0.16,
+          "label": "Beat-locked Preview",
+          "at_beat": 1.0,
+          "duration_beats": 2.0
+        }
+      ],
+      "transition": {
+        "kind": "dissolve",
+        "duration_beats": 0.5
+      },
+      "narration": "Inspect live browser stages whipped and dissolved on the same nanosecond beat grid."
+    },
+    {
+      "id": "bridge-code-diff",
+      "duration_beats": 4.0,
+      "kind": {
+        "type": "code_diff",
+        "before": "let srgb = grade_canvas(stage_canvas, .Agx, .None)",
+        "after": "let hdr_buf = hdr_frame_to_linear_buffer(hdr, .Some(denoise_cfg), 1.15)?\nlet srgb = grade_linear_buffer_agx(hdr_buf)?",
+        "language": "blood",
+        "filename": "src/stage/scene3d_bridge.blood"
+      },
+      "stage": {
+        "device": "studio_display",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 0.0,
+        "elevation": 24.0,
+        "corner_radius": 16.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "transition": {
+        "kind": "cut",
+        "duration_beats": 0.0
+      },
+      "narration": "Every frame renders bit-identically in native Blood with zero external runtimes."
+    }
+  ]
+}
