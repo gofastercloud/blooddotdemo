@@ -1,0 +1,229 @@
+/// Typed CLI argument parser and usage formatter for `blood-demo`.
+///
+/// Parses `std.os.args()` (where index `0` is the first CLI argument, not
+/// `argv[0]`) into a typed `Command` enum, failing closed with `ParseArgsError`
+/// (exit code `2`) on unknown subcommands, unknown flags, missing flag values,
+/// or invalid positional argument counts.
+namespace blooddotdemo.cli
+
+/// Scoped configuration options for `blood-demo mcp`.
+@derive(Eq)
+pub struct McpOptions {
+    pub output_dir: Option<str>,
+    pub allow_windows: Vec<u32>,
+    pub allow_apps: Vec<str>,
+}
+
+/// Parsed CLI command and typed subcommand options.
+@derive(Eq)
+pub enum Command {
+    Version,
+    Help,
+    Doctor { json: bool },
+    Presets { json: bool },
+    Validate { path: str, json: bool },
+    Scaffold {
+        template: str,
+        out_path: Option<str>,
+        force: bool,
+        json: bool,
+    },
+    Mcp(McpOptions),
+}
+
+/// Argument parsing error corresponding to CLI exit status `2`.
+@derive(Eq)
+pub struct ParseArgsError {
+    pub message: str,
+}
+
+/// Returns the canonical `blood-demo` CLI usage text.
+pub fn format_usage() -> str {
+    "blood-demo — native Blood product demo & launch experience engine\n\nUsage:\n  blood-demo doctor [--json]\n  blood-demo presets [--json]\n  blood-demo validate <storyboard.json> [--json]\n  blood-demo scaffold <template> [--out <path>] [--force] [--json]\n  blood-demo mcp [--output-dir <dir>] [--allow-window <id>]... [--allow-app <bundle>]...\n  blood-demo --version | -V | version\n  blood-demo help | --help | -h\n\nTemplates:\n  launch-teaser, saas-walkthrough, cli-showcase, vertical-reel\n"
+}
+
+priv fn usage_error(reason: str) -> ParseArgsError {
+    ParseArgsError { message: "${reason}\n\n${format_usage()}" }
+}
+
+priv fn require_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { ParseArgsError } {
+    if idx + 1 >= args.len() {
+        fail usage_error("missing value for ${flag}")
+    }
+    let val = args[idx + 1].clone()
+    if val.is_empty() {
+        fail usage_error("empty value for ${flag}")
+    }
+    val
+}
+
+priv fn parse_json_only_subcommand(args: Vec<str>, name: str) -> bool fails { ParseArgsError } {
+    let json = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for ${name}: ${arg}")
+        } else {
+            fail usage_error("unexpected argument for ${name}: ${arg}")
+        }
+    }
+    json
+}
+
+priv fn parse_validate_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let json = false
+    let path_opt: Option<str> = .None
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for validate: ${arg}")
+        } else if path_opt is .Some(_) {
+            fail usage_error("validate accepts a single <storyboard.json> path, got extra argument: ${arg}")
+        } else {
+            path_opt = .Some(arg.clone())
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail usage_error("validate requires <storyboard.json>")
+    }
+    if path.is_empty() {
+        fail usage_error("validate requires a non-empty <storyboard.json> path")
+    }
+    .Validate { path: path, json: json }
+}
+
+priv fn parse_scaffold_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let template_opt: Option<str> = .None
+    let out_path: Option<str> = .None
+    let force = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" {
+            let val = require_flag_value(args, i, "--out")?
+            out_path = .Some(val)
+            i += 2
+        } else if arg == "--force" {
+            force = true
+            i += 1
+        } else if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for scaffold: ${arg}")
+        } else if template_opt is .Some(_) {
+            fail usage_error("scaffold accepts a single <template> argument, got extra argument: ${arg}")
+        } else {
+            template_opt = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(template) = template_opt else {
+        fail usage_error("scaffold requires <template>")
+    }
+    .Scaffold {
+        template: template,
+        out_path: out_path,
+        force: force,
+        json: json,
+    }
+}
+
+priv fn parse_window_id(raw: str) -> u32 fails { ParseArgsError } {
+    let parsed = std.num.parse_u64(raw) catch {
+        _ => fail usage_error("invalid --allow-window id \"${raw}\" (expected positive 32-bit integer)"),
+    }
+    if parsed == 0 || parsed > 4_294_967_295 {
+        fail usage_error("invalid --allow-window id \"${raw}\" (must be in 1..=4294967295)")
+    }
+    let id = parsed.to_u32()
+    let _ = blooddotdemo.validate_scope(.WindowId(id)) catch {
+        _ => fail usage_error("invalid --allow-window id \"${raw}\""),
+    }
+    id
+}
+
+priv fn parse_app_bundle(raw: str) -> str fails { ParseArgsError } {
+    let _ = blooddotdemo.validate_scope(.AppBundle(raw.clone())) catch {
+        e => match e {
+            .InvalidScope(msg) => fail usage_error("invalid --allow-app bundle: ${msg}"),
+            _ => fail usage_error("invalid --allow-app bundle"),
+        },
+    }
+    raw.clone()
+}
+
+priv fn parse_mcp_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    let output_dir: Option<str> = .None
+    let allow_windows: Vec<u32> = []
+    let allow_apps: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--output-dir" {
+            let val = require_flag_value(args, i, "--output-dir")?
+            output_dir = .Some(val)
+            i += 2
+        } else if arg == "--allow-window" {
+            let val = require_flag_value(args, i, "--allow-window")?
+            allow_windows.push(parse_window_id(val)?)
+            i += 2
+        } else if arg == "--allow-app" {
+            let val = require_flag_value(args, i, "--allow-app")?
+            allow_apps.push(parse_app_bundle(val)?)
+            i += 2
+        } else if arg.starts_with("-") {
+            fail usage_error("unknown flag for mcp: ${arg}")
+        } else {
+            fail usage_error("mcp accepts no positional arguments, got: ${arg}")
+        }
+    }
+    .Mcp(McpOptions {
+        output_dir: output_dir,
+        allow_windows: allow_windows,
+        allow_apps: allow_apps,
+    })
+}
+
+/// Parses CLI arguments (`std.os.args()`) into a typed `Command`.
+///
+/// Empty argument lists resolve to `.Help` (exit code `0`).
+pub fn parse_args(args: Vec<str>) -> Command fails { ParseArgsError } {
+    if args.is_empty() {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        if args.len() > 1 {
+            fail usage_error("unexpected argument for ${cmd}: ${args[1]}")
+        }
+        return .Version
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        if args.len() > 1 {
+            fail usage_error("unexpected argument for ${cmd}: ${args[1]}")
+        }
+        return .Help
+    }
+    if cmd == "doctor" {
+        return .Doctor { json: parse_json_only_subcommand(args, "doctor")? }
+    }
+    if cmd == "presets" {
+        return .Presets { json: parse_json_only_subcommand(args, "presets")? }
+    }
+    if cmd == "validate" {
+        return parse_validate_args(args)?
+    }
+    if cmd == "scaffold" {
+        return parse_scaffold_args(args)?
+    }
+    if cmd == "mcp" {
+        return parse_mcp_args(args)?
+    }
+    fail usage_error("unknown command: ${cmd}")
+}

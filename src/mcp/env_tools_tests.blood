@@ -11,6 +11,7 @@ priv fn make_env_test_server() -> McpServer {
             instructions: "Test MCP server for env tools",
         },
         .None,
+        CaptureAllowlist.empty(),
     )
 }
 

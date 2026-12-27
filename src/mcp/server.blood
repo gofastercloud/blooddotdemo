@@ -90,6 +90,7 @@ priv layer HostRegistryDispatch(
 pub struct McpServer {
     pub info: ServerInfo,
     pub output_root: Option<OutputRoot>,
+    pub capture_allowlist: CaptureAllowlist,
     pub negotiated_era: ProtocolEra,
     pub negotiated_version: str,
     pub initialized: bool,
@@ -106,12 +107,18 @@ priv fn append_bounded<T>(mut items: Vec<T>, move item: T) {
 }
 
 /// Creates a new `McpServer` with optional `--output-dir` confinement and
-/// registers the built-in environment and preset discovery tools.
+/// a fail-closed `CaptureAllowlist`, registering the built-in environment and
+/// preset discovery tools.
 //bsq:future-use gofastercloud/blooddotdemo#5
-pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpServer {
+pub fn McpServer.new(
+    info: ServerInfo,
+    output_root: Option<OutputRoot>,
+    capture_allowlist: CaptureAllowlist,
+) -> McpServer {
     let srv = McpServer {
         info: info.clone(),
         output_root: output_root.clone(),
+        capture_allowlist: capture_allowlist.clone(),
         negotiated_era: .Unnegotiated,
         negotiated_version: "",
         initialized: false,
@@ -126,6 +133,24 @@ pub fn McpServer.new(info: ServerInfo, output_root: Option<OutputRoot>) -> McpSe
     register_resources(mut srv)
     register_prompts(mut srv)
     srv
+}
+
+/// Returns `true` iff `scope` is valid and explicitly permitted by
+/// `srv.capture_allowlist`.
+pub fn McpServer.allows_capture_scope(
+    srv: McpServer,
+    scope: blooddotdemo.CaptureScope,
+) -> bool {
+    srv.capture_allowlist.allows(scope)
+}
+
+/// Validates `scope` and verifies it is permitted by `srv.capture_allowlist`,
+/// failing closed with `CaptureError` otherwise.
+pub fn McpServer.require_capture_scope(
+    srv: McpServer,
+    scope: blooddotdemo.CaptureScope,
+) -> blooddotdemo.CaptureScope fails { blooddotdemo.CaptureError } {
+    srv.capture_allowlist.require(scope)?
 }
 
 /// Registers a tool specification and handler on `srv`.
@@ -218,6 +243,7 @@ priv fn handle_tools_call(srv: McpServer, params_opt: Option<std.json.Cursor>) -
                 name: tool_name,
                 arguments_json: args_json,
                 output_root: srv.output_root.clone(),
+                capture_allowlist: srv.capture_allowlist.clone(),
                 progress_token: progress_tok,
             }
             return encode_tool_call_result(Dispatch.call_tool(ctx)?)

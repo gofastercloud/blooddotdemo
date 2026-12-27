@@ -64,12 +64,82 @@ pub struct ToolCallResult {
     pub structured_content_json: Option<str> = .None,
 }
 
+/// Operator-approved ScreenCaptureKit capture scope allowlist bound to an
+/// `McpServer` instance.
+@derive(Eq, std.Json)
+pub struct CaptureAllowlist {
+    pub allow_windows: Vec<u32>,
+    pub allow_apps: Vec<str>,
+}
+
+/// Constructs an empty `CaptureAllowlist` that denies all capture scopes
+/// (fail-closed).
+pub fn CaptureAllowlist.empty() -> CaptureAllowlist {
+    CaptureAllowlist { allow_windows: [], allow_apps: [] }
+}
+
+/// Validates `allow_windows` and `allow_apps` via `blooddotdemo.validate_scope`
+/// and constructs a fail-closed `CaptureAllowlist`.
+pub fn CaptureAllowlist.new(
+    allow_windows: Vec<u32>,
+    allow_apps: Vec<str>,
+) -> CaptureAllowlist fails { blooddotdemo.CaptureError } {
+    let validated_windows: Vec<u32> = []
+    for i in 0..allow_windows.len() {
+        let _ = blooddotdemo.validate_scope(.WindowId(allow_windows[i]))?
+        if !validated_windows.contains(allow_windows[i]) {
+            validated_windows.push(allow_windows[i])
+        }
+    }
+    let validated_apps: Vec<str> = []
+    for i in 0..allow_apps.len() {
+        let _ = blooddotdemo.validate_scope(.AppBundle(allow_apps[i].clone()))?
+        if !validated_apps.contains(allow_apps[i]) {
+            validated_apps.push(allow_apps[i].clone())
+        }
+    }
+    CaptureAllowlist {
+        allow_windows: validated_windows,
+        allow_apps: validated_apps,
+    }
+}
+
+/// Returns `true` iff `scope` is valid and explicitly permitted by `allowlist`.
+/// Fails closed (`false`) on invalid scopes or empty allowlists.
+pub fn CaptureAllowlist.allows(
+    allowlist: CaptureAllowlist,
+    scope: blooddotdemo.CaptureScope,
+) -> bool {
+    let validated = match try blooddotdemo.validate_scope(scope) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    match validated {
+        .WindowId(id) => allowlist.allow_windows.contains(id),
+        .AppBundle(bundle) => allowlist.allow_apps.contains(bundle),
+    }
+}
+
+/// Validates `scope` and verifies it is permitted by `allowlist`, failing
+/// closed with `CaptureError` otherwise.
+pub fn CaptureAllowlist.require(
+    allowlist: CaptureAllowlist,
+    scope: blooddotdemo.CaptureScope,
+) -> blooddotdemo.CaptureScope fails { blooddotdemo.CaptureError } {
+    let validated = blooddotdemo.validate_scope(scope)?
+    if !allowlist.allows(validated) {
+        fail .InvalidScope("capture scope is not in operator allowlist")
+    }
+    validated
+}
+
 /// Execution context passed to a registered tool handler.
 @derive(Eq, std.Json)
 pub struct ToolCallContext {
     pub name: str,
     pub arguments_json: str,
     pub output_root: Option<OutputRoot>,
+    pub capture_allowlist: CaptureAllowlist,
     pub progress_token: Option<str>,
 }
 
