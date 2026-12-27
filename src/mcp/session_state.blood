@@ -16,7 +16,6 @@ pub const DEFAULT_MAX_SESSION_MEMORY_BYTES: u64 = 67_108_864
 pub const DEFAULT_MAX_UNDO_DEPTH: u64 = 64
 
 /// Resource caps enforced by `SessionStore`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 @derive(Copy, Eq, std.Json)
 pub struct SessionLimits {
     pub max_concurrent_sessions: u64,
@@ -25,13 +24,11 @@ pub struct SessionLimits {
 }
 
 /// Returns the default `SessionLimits` (8 sessions, 64 MiB, 64 undo levels).
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionLimits.default() -> SessionLimits {
     SessionLimits { max_concurrent_sessions: DEFAULT_MAX_CONCURRENT_SESSIONS, max_session_memory_bytes: DEFAULT_MAX_SESSION_MEMORY_BYTES, max_undo_depth: DEFAULT_MAX_UNDO_DEPTH }
 }
 
 /// Validates that `limits` has strictly positive caps.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionLimits.validate(limits: SessionLimits) fails { SessionError } {
     if limits.max_concurrent_sessions == 0 { fail .InvalidLimits { reason: "max_concurrent_sessions must be > 0" } }
     if limits.max_session_memory_bytes == 0 { fail .InvalidLimits { reason: "max_session_memory_bytes must be > 0" } }
@@ -39,7 +36,6 @@ pub fn SessionLimits.validate(limits: SessionLimits) fails { SessionError } {
 }
 
 /// Structured, fail-closed errors raised by `SessionStore` operations.
-//bsq:future-use gofastercloud/blooddotdemo#108
 @derive(Eq, std.Json)
 pub enum SessionError {
     SessionNotFound { session_id: str },
@@ -55,7 +51,6 @@ pub enum SessionError {
 }
 
 /// Cached decoded PNG plate asset bound to a storyboard plate path.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub struct CachedPlate {
     pub path: str,
     pub store: blooddotdemo.TimedPlateStore,
@@ -63,7 +58,6 @@ pub struct CachedPlate {
 
 /// In-memory editing session holding a validated `Storyboard`, cached plates,
 /// bounded undo history, optional last rendered `SrgbFrame`, and LRU metadata.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub struct DemoSession {
     pub session_id: str,
     pub storyboard: blooddotdemo.schema.Storyboard,
@@ -77,7 +71,6 @@ pub struct DemoSession {
 }
 
 /// Bounded multi-session store with deterministic LRU eviction.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub struct SessionStore {
     pub limits: SessionLimits,
     priv sessions: Vec<DemoSession>,
@@ -144,24 +137,20 @@ priv fn format_load_error(err: blooddotdemo.schema.LoadError) -> SessionError {
 }
 
 /// Constructs an empty `SessionStore` with the given `SessionLimits`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.new(limits: SessionLimits) -> SessionStore fails { SessionError } {
     SessionLimits.validate(limits)?
     SessionStore { limits: limits, sessions: [], next_seq: 1, next_id_num: 1 }
 }
 
 /// Constructs an empty `SessionStore` with `SessionLimits.default()`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.default() -> SessionStore {
     SessionStore { limits: SessionLimits.default(), sessions: [], next_seq: 1, next_id_num: 1 }
 }
 
 /// Returns the number of active sessions in `store`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.len(store: SessionStore) -> u64 { store.sessions.len() }
 
 /// Returns the sum of tracked memory footprints across all active sessions.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.total_memory_bytes(store: SessionStore) -> u64 {
     let total: u64 = 0
     for i in 0..store.sessions.len() { total += store.sessions[i].memory_bytes }
@@ -174,7 +163,6 @@ priv fn find_session_index(sessions: Vec<DemoSession>, session_id: str) -> u64 f
 }
 
 /// Returns an immutable view of the session matching `session_id`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.get(store: SessionStore, session_id: str) -> view DemoSession fails { SessionError } {
     let idx = find_session_index(store.sessions, session_id)?
     let .Some(s) = store.sessions.get_view(idx) else { fail .SessionNotFound { session_id: session_id.clone() } }
@@ -220,7 +208,6 @@ priv fn insert_session(mut store: SessionStore, move sb: blooddotdemo.schema.Sto
 }
 
 /// Opens a new `DemoSession` purely from an inline storyboard JSON string.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.open_inline(mut store: SessionStore, storyboard_json: str) -> str fails { SessionError } {
     let sb = blooddotdemo.schema.load_storyboard(storyboard_json) catch { e => fail format_load_error(e) }
     let mem_bytes = storyboard_bytes(sb)
@@ -235,7 +222,6 @@ priv fn has_cached_plate(plates: Vec<CachedPlate>, path: str) -> bool {
 
 /// Opens a new `DemoSession` from a confined `OutputRoot` storyboard file,
 /// loading any `SceneKind.Plate` PNG assets strictly through `OutputRoot.read_bytes_confined`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.open_from_root(mut store: SessionStore, root: OutputRoot, storyboard_path: str) -> str needs { std.sys.Fs } fails { SessionError } {
     let raw_bytes = root.read_bytes_confined(storyboard_path, blooddotdemo.schema.MAX_PAYLOAD_BYTES) catch { e => fail .ConfinementFailed { error: e } }
     let raw_json = raw_bytes.to_str() catch { _ => fail .LoadFailed { message: "storyboard file is not valid UTF-8" } }
@@ -433,7 +419,6 @@ priv fn push_bounded_undo(mut stack: Vec<blooddotdemo.schema.Storyboard>, move s
 
 /// Atomically mutates a typed dotted-path field on `session_id`, validating
 /// before committing and pushing the prior snapshot onto the bounded undo stack.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.set_field(mut store: SessionStore, session_id: str, path: str, value_json: str) fails { SessionError } {
     let idx = find_session_index(store.sessions, session_id)?
     let candidate = store.sessions[idx].storyboard.clone()
@@ -464,7 +449,6 @@ pub fn SessionStore.set_field(mut store: SessionStore, session_id: str, path: st
 }
 
 /// Restores the latest snapshot from `session_id`'s bounded undo stack.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.undo(mut store: SessionStore, session_id: str) fails { SessionError } {
     let idx = find_session_index(store.sessions, session_id)?
     if store.sessions[idx].undo_stack.is_empty() { fail .NothingToUndo { session_id: session_id.clone() } }
@@ -479,7 +463,6 @@ pub fn SessionStore.undo(mut store: SessionStore, session_id: str) fails { Sessi
 }
 
 /// Updates `session_id`'s LRU logical sequence counter without modifying state.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.touch(mut store: SessionStore, session_id: str) fails { SessionError } {
     let idx = find_session_index(store.sessions, session_id)?
     let seq = store.next_seq
@@ -488,7 +471,6 @@ pub fn SessionStore.touch(mut store: SessionStore, session_id: str) fails { Sess
 }
 
 /// Closes and removes `session_id` from `store`.
-//bsq:future-use gofastercloud/blooddotdemo#108
 pub fn SessionStore.close(mut store: SessionStore, session_id: str) fails { SessionError } {
     let idx = find_session_index(store.sessions, session_id)?
     remove_session_at(mut store.sessions, idx)
