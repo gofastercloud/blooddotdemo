@@ -166,4 +166,20 @@ test "bit-identical repeatability and edge-case sanitisation" {
     let s = evaluate_studio_surface(std.f32.NAN, std.f32.INFINITY, bad_cfg)
     assert(std.f32.is_finite(s.r) && std.f32.is_finite(s.g) && std.f32.is_finite(s.b))
     assert(s.a == 1.0)
+
+    // High seeds near u64::MAX must not overflow or trap in BrushedMetal.
+    let high_seeds: Vec<u64> = [0xfffffffffffffff0, std.u64.MAX]
+    for high_seed in high_seeds {
+        let high_cfg = SurfaceConfig {
+            preset: .Midnight,
+            finish: .BrushedMetal,
+            intensity: 1.0,
+            seed: high_seed,
+        }
+        let px = evaluate_studio_surface(0.37, 0.61, high_cfg)
+        assert(std.f32.is_finite(px.r) && std.f32.is_finite(px.g) && std.f32.is_finite(px.b))
+        assert(px.a == 1.0)
+        let metal_px = shade_brushed_metal(rgba_new(0.1, 0.1, 0.1, 1.0), 0.50, 0.50, 1.0, high_seed)
+        assert(std.f32.is_finite(metal_px.r) && metal_px.a == 1.0)
+    }
 }

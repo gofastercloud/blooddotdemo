@@ -278,7 +278,7 @@ priv fn shade_brushed_metal(
 
     // Anisotropic directional streaks: long coherence along u, fine bands in v.
     let coarse = surface_value_noise(nu * 16.0, nv * 380.0, seed) - 0.5
-    let fine = surface_value_noise(nu * 44.0, nv * 860.0, seed + 17) - 0.5
+    let fine = surface_value_noise(nu * 44.0, nv * 860.0, seed ^ 17) - 0.5
     let grain = coarse * 0.65 + fine * 0.35
 
     // Broad anisotropic specular reflection across the metal plate.
