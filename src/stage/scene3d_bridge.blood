@@ -1,0 +1,567 @@
+/// Pure Layer 3 bridge between `blooddotdemo.scene3d` HDR frames and the stage
+/// linear-light compositor, beat-grid transitions, AgX colour pipeline, and
+/// zero-render `LayoutSnapshot` telemetry.
+///
+/// Every function is a pure function of `t_ns` with zero wall-clock reads,
+/// zero unseeded RNG, and zero cross-frame mutable state.
+namespace blooddotdemo
+
+priv const WHIP_BLUR_TAPS: u64 = 5
+priv const WHIP_MAX_BLUR_RATIO: f64 = 0.05
+priv const WHIP_MAX_BLUR_PX: f64 = 32.0
+
+/// Configuration for evaluating a `SceneKind.Scene3d` hero shot on the stage.
+pub struct Scene3dHero {
+    pub id: str,
+    pub scene: blooddotdemo.scene3d.trace.Scene3d,
+    pub render_config: blooddotdemo.scene3d.trace.RenderConfig,
+    pub denoise: Option<blooddotdemo.scene3d.denoise.AtrousConfig>,
+    pub exposure: f64,
+    pub orbit_deg: f64,
+}
+
+/// Zero-render layout and transition-window metadata for a `scene3d` scene.
+@derive(Eq)
+pub struct Scene3dLayoutMeta {
+    pub scene_id: str,
+    pub t_ns: u64,
+    pub viewport_w: u64,
+    pub viewport_h: u64,
+    pub bounds: ElementBounds,
+    pub peak_luminance: f64,
+    pub in_transition: bool,
+    pub transition_kind: blooddotdemo.timeline.TransitionKind,
+    pub transition_progress: f64,
+    pub transition_start_ns: u64,
+    pub transition_end_ns: u64,
+    pub snapshot: LayoutSnapshot,
+}
+
+priv fn sanitise_hdr_channel(v: f32) -> f64 {
+    let f = v.to_f64()
+    if !std.f64.is_finite(f) || f < 0.0 {
+        return 0.0
+    }
+    f
+}
+
+priv fn sanitise_hdr_alpha(a: f32) -> f64 {
+    let f = a.to_f64()
+    if !std.f64.is_finite(f) {
+        return 0.0
+    }
+    std.f64.clamp(f, 0.0, 1.0)
+}
+
+priv fn validate_exposure(exposure: f64) -> f64 fails { StageError } {
+    if !std.f64.is_finite(exposure) || exposure <= 0.0 {
+        fail .NonFiniteInput
+    }
+    exposure
+}
+
+priv fn validate_linear_buffer(buf: LinearBuffer) -> u64 fails { StageError } {
+    if buf.width == 0 || buf.height == 0 || buf.width > std.u64.MAX / buf.height {
+        fail .InvalidDimensions
+    }
+    let count = buf.width * buf.height
+    if buf.pixels.len() != count {
+        fail .InvalidDimensions
+    }
+    count
+}
+
+priv fn validate_hdr_frame(frame: blooddotdemo.scene3d.trace.HdrFrame) -> u64 fails { StageError } {
+    if frame.width == 0 || frame.height == 0 || frame.width > std.u64.MAX / frame.height {
+        fail .InvalidDimensions
+    }
+    let count = frame.width * frame.height
+    if frame.pixels.len() != count {
+        fail .InvalidDimensions
+    }
+    count
+}
+
+priv fn neutral_camera_state() -> CameraState {
+    CameraState {
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        dolly: 0.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        focus_depth: 1.0,
+        vx: 0.0,
+        vy: 0.0,
+        vzoom: 0.0,
+        vdolly: 0.0,
+        angular_vx: 0.0,
+        angular_vy: 0.0,
+        linear_speed: 0.0,
+        angular_speed: 0.0,
+    }
+}
+
+priv fn orbit_camera_pose(
+    pose: blooddotdemo.scene3d.trace.Camera,
+    orbit_deg: f64,
+) -> blooddotdemo.scene3d.trace.Camera {
+    if !std.f64.is_finite(orbit_deg) || orbit_deg == 0.0 {
+        return pose.clone()
+    }
+    let rad = orbit_deg * (std.f64.PI / 180.0)
+    let (sin_a, cos_a) = std.f64.sin_cos(rad)
+    let dx = pose.origin.x - pose.target.x
+    let dz = pose.origin.z - pose.target.z
+    let rx = dx * cos_a + dz * sin_a
+    let rz = -dx * sin_a + dz * cos_a
+    blooddotdemo.scene3d.trace.Camera {
+        origin: blooddotdemo.scene3d.geom.vec3(pose.target.x + rx, pose.origin.y, pose.target.z + rz),
+        target: pose.target,
+        up: pose.up,
+        vfov_deg: pose.vfov_deg,
+        aspect: pose.aspect,
+        aperture: pose.aperture,
+        focus_dist: pose.focus_dist,
+    }
+}
+
+priv fn orbit_animated_camera(
+    anim: blooddotdemo.scene3d.trace.AnimatedCamera,
+    orbit_deg: f64,
+) -> blooddotdemo.scene3d.trace.AnimatedCamera {
+    blooddotdemo.scene3d.trace.AnimatedCamera {
+        start_t_ns: anim.start_t_ns,
+        end_t_ns: anim.end_t_ns,
+        start_pose: orbit_camera_pose(anim.start_pose, orbit_deg),
+        end_pose: orbit_camera_pose(anim.end_pose, orbit_deg),
+    }
+}
+
+/// Converts a `blooddotdemo.scene3d.trace.HdrFrame` (optionally denoised via
+/// `blooddotdemo.scene3d.denoise.atrous_denoise`) into a stage `LinearBuffer`
+/// scaled by linear `exposure`.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn hdr_frame_to_linear_buffer(
+    frame: blooddotdemo.scene3d.trace.HdrFrame,
+    denoise: Option<blooddotdemo.scene3d.denoise.AtrousConfig>,
+    exposure: f64,
+) -> LinearBuffer fails { StageError } {
+    let count = validate_hdr_frame(frame)?
+    let exp = validate_exposure(exposure)?
+    let source = match denoise {
+        .Some(cfg) => blooddotdemo.scene3d.denoise.atrous_denoise(frame, cfg),
+        .None => frame,
+    }
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(count)
+    for i in 0..count {
+        let px = source.pixels[i]
+        pixels.push(LinearPixel {
+            r: sanitise_hdr_channel(px.r) * exp,
+            g: sanitise_hdr_channel(px.g) * exp,
+            b: sanitise_hdr_channel(px.b) * exp,
+            a: sanitise_hdr_alpha(px.a),
+        })
+    }
+    linear_buffer_from_pixels(source.width, source.height, move pixels) catch {
+        e => fail .Shutter(e)
+    }
+}
+
+/// Converts a stage `LinearBuffer` into a `blooddotdemo.render.LinearCanvas`
+/// for shared AgX tone-mapping and sRGB output.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn linear_buffer_to_canvas(buf: LinearBuffer) -> blooddotdemo.render.LinearCanvas fails { StageError } {
+    let count = validate_linear_buffer(buf)?
+    let pixels: Vec<blooddotdemo.render.LinearRgba> = Vec.with_capacity(count)
+    for i in 0..count {
+        let px = buf.pixels[i]
+        let r = if std.f64.is_finite(px.r) && px.r > 0.0 { px.r.to_f32() } else { 0.0 }
+        let g = if std.f64.is_finite(px.g) && px.g > 0.0 { px.g.to_f32() } else { 0.0 }
+        let b = if std.f64.is_finite(px.b) && px.b > 0.0 { px.b.to_f32() } else { 0.0 }
+        let a = if std.f64.is_finite(px.a) { std.f64.clamp(px.a, 0.0, 1.0).to_f32() } else { 0.0 }
+        pixels.push(blooddotdemo.render.LinearRgba { r: r, g: g, b: b, a: a })
+    }
+    blooddotdemo.render.LinearCanvas {
+        width: buf.width,
+        height: buf.height,
+        pixels: pixels,
+    }
+}
+
+/// Converts an `HdrFrame` directly into `blooddotdemo.render.LinearCanvas`
+/// (with optional À-Trous denoising and linear exposure scaling).
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn hdr_frame_to_linear_canvas(
+    frame: blooddotdemo.scene3d.trace.HdrFrame,
+    denoise: Option<blooddotdemo.scene3d.denoise.AtrousConfig>,
+    exposure: f64,
+) -> blooddotdemo.render.LinearCanvas fails { StageError } {
+    let buf = hdr_frame_to_linear_buffer(frame, denoise, exposure)?
+    linear_buffer_to_canvas(buf)?
+}
+
+/// Grades a `LinearBuffer` through the shared linear-light AgX tone-mapping
+/// pipeline (`ToneMapMode.Agx`, `DitherMode.None`).
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn grade_linear_buffer_agx(buf: LinearBuffer) -> blooddotdemo.render.SrgbFrame fails { StageError } {
+    let canvas = linear_buffer_to_canvas(buf)?
+    blooddotdemo.render.grade_canvas(canvas, .Agx, .None)
+}
+
+/// Estimates peak linear luminance for a `scene3d` scene without pixel
+/// rasterisation, using exposure, studio sky intensity, and area-light radiance.
+priv fn estimate_scene3d_peak_luminance(
+    scene: blooddotdemo.scene3d.trace.Scene3d,
+    exposure: f64,
+) -> f64 {
+    let exp = if std.f64.is_finite(exposure) && exposure > 0.0 { exposure } else { 1.0 }
+    let peak_radiance: f64 = if scene.use_studio_sky && std.f64.is_finite(scene.sky_intensity) && scene.sky_intensity > 0.0 {
+        scene.sky_intensity
+    } else {
+        0.5
+    }
+    for i in 0..scene.light_indices.len() {
+        let li = scene.light_indices[i]
+        if li < scene.primitives.len() {
+            let mat_id = scene.primitives[li].primitive.material_id
+            if mat_id < scene.materials.len() {
+                let le = blooddotdemo.scene3d.material.emitted_radiance(scene.materials[mat_id])
+                let lum = 0.2126 * le.x + 0.7152 * le.y + 0.0722 * le.z
+                if std.f64.is_finite(lum) && lum > peak_radiance {
+                    peak_radiance = lum
+                }
+            }
+        }
+    }
+    // AgX tone-mapping compresses HDR radiance above 1.0 smoothly towards display peak.
+    let raw_lum = peak_radiance * exp
+    if raw_lum <= 0.0 { 0.0 } else { raw_lum / (1.0 + raw_lum) }
+}
+
+/// Derives a `RenderConfig` from `SceneKind.Scene3d` schema parameters.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn scene3d_render_config_from_schema(
+    kind: blooddotdemo.schema.SceneKind,
+    width: u64,
+    height: u64,
+    shutter_ns: u64,
+    frame_seed: u64,
+    parallel: bool,
+) -> blooddotdemo.scene3d.trace.RenderConfig fails { StageError } {
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let spp: u64 = match kind {
+        .Scene3d { samples_per_pixel, .. } => if samples_per_pixel > 0 { samples_per_pixel.to_u64() } else { 1 },
+        _ => 16,
+    }
+    blooddotdemo.scene3d.trace.RenderConfig {
+        width: width,
+        height: height,
+        samples_per_pixel: spp,
+        max_bounces: 4,
+        shutter_ns: shutter_ns,
+        frame_seed: frame_seed,
+        tile_size: 16,
+        rr_start_bounce: 2,
+        parallel: parallel,
+    }
+}
+
+/// Computes zero-render `Scene3dLayoutMeta` and `LayoutSnapshot` at `t_ns`
+/// without pixel rasterisation, capturing viewport bounds, peak linear
+/// luminance, and active transition window telemetry.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn evaluate_scene3d_layout(
+    hero: Scene3dHero,
+    t_ns: u64,
+    timeline: Option<blooddotdemo.timeline.Timeline>,
+) -> Scene3dLayoutMeta fails { StageError } {
+    let w = hero.render_config.width
+    let h = hero.render_config.height
+    if w == 0 || h == 0 || w > std.u64.MAX / h {
+        fail .InvalidDimensions
+    }
+    let _exp = validate_exposure(hero.exposure)?
+
+    let bounds = element_bounds_new(0.0, 0.0, w.to_f64(), h.to_f64())
+    let peak_lum = estimate_scene3d_peak_luminance(hero.scene, hero.exposure)
+
+    let in_trans = false
+    let trans_kind: blooddotdemo.timeline.TransitionKind = .Cut
+    let trans_prog: f64 = 0.0
+    let trans_start: u64 = 0
+    let trans_end: u64 = 0
+
+    if timeline is .Some(tl) {
+        let sched = blooddotdemo.timeline.Timeline.evaluate(tl, t_ns) catch {
+            _ => fail .NonFiniteInput
+        }
+        if sched.transition is .Some(tr) {
+            in_trans = true
+            trans_kind = tr.kind
+            trans_prog = tr.progress
+            let scene_idx = sched.scene_index
+            if scene_idx < tl.scenes.len() {
+                let cursor: u64 = 0
+                for si in 0..scene_idx {
+                    cursor = std.u64.saturating_add(cursor, tl.scenes[si].duration_ns)
+                }
+                trans_start = cursor
+                trans_end = std.u64.saturating_add(cursor, tl.scenes[scene_idx].transition_in_ns)
+            }
+        }
+    }
+
+    let elem = layout_element_new(hero.id, .Slab, bounds, 0, peak_lum, w, h)
+    let snap = LayoutSnapshot {
+        t_ns: t_ns.to_i64(),
+        viewport_w: w,
+        viewport_h: h,
+        camera: neutral_camera_state(),
+        elements: [elem],
+        peak_luminance: peak_lum,
+    }
+
+    Scene3dLayoutMeta {
+        scene_id: hero.id.clone(),
+        t_ns: t_ns,
+        viewport_w: w,
+        viewport_h: h,
+        bounds: bounds,
+        peak_luminance: peak_lum,
+        in_transition: in_trans,
+        transition_kind: trans_kind,
+        transition_progress: trans_prog,
+        transition_start_ns: trans_start,
+        transition_end_ns: trans_end,
+        snapshot: snap,
+    }
+}
+
+/// Evaluates a `Scene3dHero` purely at nanosecond timestamp `t_ns`, applying
+/// deterministic camera orbit, path tracing, optional À-Trous denoising,
+/// exposure scaling, and zero-render `LayoutSnapshot` metadata.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn evaluate_scene3d_frame(
+    hero: Scene3dHero,
+    t_ns: u64,
+) -> StageFrame needs { std.tasks.Tasks } fails { StageError } {
+    let w = hero.render_config.width
+    let h = hero.render_config.height
+    if w == 0 || h == 0 || w > std.u64.MAX / h {
+        fail .InvalidDimensions
+    }
+    let exp = validate_exposure(hero.exposure)?
+
+    let orbited_cam = orbit_animated_camera(hero.scene.camera, hero.orbit_deg)
+    let orbited_scene = blooddotdemo.scene3d.trace.Scene3d {
+        camera: orbited_cam,
+        primitives: hero.scene.primitives.clone(),
+        materials: hero.scene.materials.clone(),
+        light_indices: hero.scene.light_indices.clone(),
+        use_studio_sky: hero.scene.use_studio_sky,
+        sky_intensity: hero.scene.sky_intensity,
+    }
+
+    let hdr = blooddotdemo.scene3d.trace.render_scene3d(orbited_scene, t_ns, hero.render_config)
+    let buf = hdr_frame_to_linear_buffer(hdr, hero.denoise, exp)?
+
+    let peak_lum: f64 = 0.0
+    for i in 0..buf.pixels.len() {
+        let lum = linear_luminance(buf.pixels[i])
+        if lum > peak_lum {
+            peak_lum = lum
+        }
+    }
+
+    let bounds = element_bounds_new(0.0, 0.0, w.to_f64(), h.to_f64())
+    let elem = layout_element_new(hero.id, .Slab, bounds, 0, peak_lum, w, h)
+    let layout = LayoutSnapshot {
+        t_ns: t_ns.to_i64(),
+        viewport_w: w,
+        viewport_h: h,
+        camera: neutral_camera_state(),
+        elements: [elem],
+        peak_luminance: peak_lum,
+    }
+
+    StageFrame {
+        frame: buf,
+        layout: layout,
+        shutter_taps_used: 1,
+    }
+}
+
+priv fn sample_linear_clamped(buf: LinearBuffer, x: i64, y: u64) -> LinearPixel {
+    let max_x = (buf.width - 1).to_i64()
+    let cx = std.num.clamp(x, 0, max_x).to_u64()
+    buf.pixels[y * buf.width + cx]
+}
+
+priv fn sample_whip_seam_pixel(
+    from_buf: LinearBuffer,
+    to_buf: LinearBuffer,
+    virtual_x: i64,
+    y: u64,
+) -> LinearPixel {
+    let w_i = from_buf.width.to_i64()
+    if virtual_x < w_i {
+        sample_linear_clamped(from_buf, virtual_x, y)
+    } else {
+        sample_linear_clamped(to_buf, virtual_x - w_i, y)
+    }
+}
+
+priv fn composite_dissolve(
+    from_buf: LinearBuffer,
+    to_buf: LinearBuffer,
+    t: f64,
+) -> LinearBuffer fails { StageError } {
+    let count = validate_linear_buffer(from_buf)?
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(count)
+    let inv_t = 1.0 - t
+    for i in 0..count {
+        let a = from_buf.pixels[i]
+        let b = to_buf.pixels[i]
+        pixels.push(LinearPixel {
+            r: a.r * inv_t + b.r * t,
+            g: a.g * inv_t + b.g * t,
+            b: a.b * inv_t + b.b * t,
+            a: a.a * inv_t + b.a * t,
+        })
+    }
+    linear_buffer_from_pixels(from_buf.width, from_buf.height, move pixels) catch {
+        e => fail .Shutter(e)
+    }
+}
+
+priv fn composite_whip(
+    from_buf: LinearBuffer,
+    to_buf: LinearBuffer,
+    t: f64,
+    velocity: f64,
+) -> LinearBuffer fails { StageError } {
+    let count = validate_linear_buffer(from_buf)?
+    let w = from_buf.width
+    let h = from_buf.height
+    let w_f = w.to_f64()
+    let offset_px = std.f64.round(t * w_f).to_i64()
+
+    let vel_scale = if std.f64.is_finite(velocity) {
+        std.f64.clamp(std.f64.abs(velocity), 0.5, 2.0)
+    } else {
+        1.0
+    }
+    let blur_envelope = std.f64.sin(std.f64.PI * t)
+    let max_blur = std.f64.min(WHIP_MAX_BLUR_PX, w_f * WHIP_MAX_BLUR_RATIO)
+    let blur_radius = blur_envelope * max_blur * vel_scale
+
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(count)
+    let taps_n = WHIP_BLUR_TAPS.to_f64()
+
+    for y in 0..h {
+        for x in 0..w {
+            let base_vx = x.to_i64() + offset_px
+            if blur_radius < 0.5 {
+                pixels.push(sample_whip_seam_pixel(from_buf, to_buf, base_vx, y))
+            } else {
+                let r_acc: f64 = 0.0
+                let g_acc: f64 = 0.0
+                let b_acc: f64 = 0.0
+                let a_acc: f64 = 0.0
+                let w_sum: f64 = 0.0
+                for ti in 0..WHIP_BLUR_TAPS {
+                    let u = (ti.to_f64() / (taps_n - 1.0)) - 0.5
+                    let tap_w = 1.0 - std.f64.abs(u)
+                    let dx = std.f64.round(u * 2.0 * blur_radius).to_i64()
+                    let s = sample_whip_seam_pixel(from_buf, to_buf, base_vx + dx, y)
+                    r_acc += s.r * tap_w
+                    g_acc += s.g * tap_w
+                    b_acc += s.b * tap_w
+                    a_acc += s.a * tap_w
+                    w_sum += tap_w
+                }
+                let inv_w = 1.0 / w_sum
+                pixels.push(LinearPixel {
+                    r: r_acc * inv_w,
+                    g: g_acc * inv_w,
+                    b: b_acc * inv_w,
+                    a: a_acc * inv_w,
+                })
+            }
+        }
+    }
+
+    linear_buffer_from_pixels(w, h, move pixels) catch {
+        e => fail .Shutter(e)
+    }
+}
+
+/// Composites `from_buf` into `to_buf` in linear light according to `kind` and
+/// normalised `progress` in `[0.0, 1.0]`. Supports `Whip`, `Dissolve`, `Morph`,
+/// and `Cut`, returning bit-identical `from_buf` at `0.0` and `to_buf` at `1.0`.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn compose_scene_transition(
+    from_buf: LinearBuffer,
+    to_buf: LinearBuffer,
+    kind: blooddotdemo.timeline.TransitionKind,
+    progress: f64,
+    velocity: f64,
+) -> LinearBuffer fails { StageError } {
+    let _c1 = validate_linear_buffer(from_buf)?
+    let _c2 = validate_linear_buffer(to_buf)?
+    if from_buf.width != to_buf.width || from_buf.height != to_buf.height {
+        fail .InvalidDimensions
+    }
+    if !std.f64.is_finite(progress) {
+        fail .NonFiniteInput
+    }
+    let t = std.f64.clamp(progress, 0.0, 1.0)
+    if t <= 0.0 {
+        return LinearBuffer {
+            width: from_buf.width,
+            height: from_buf.height,
+            pixels: [px for px in from_buf.pixels],
+        }
+    }
+    if t >= 1.0 {
+        return LinearBuffer {
+            width: to_buf.width,
+            height: to_buf.height,
+            pixels: [px for px in to_buf.pixels],
+        }
+    }
+
+    match kind {
+        .Cut => LinearBuffer {
+            width: from_buf.width,
+            height: from_buf.height,
+            pixels: [px for px in from_buf.pixels],
+        },
+        .Dissolve => composite_dissolve(from_buf, to_buf, t)?,
+        .Morph => composite_dissolve(from_buf, to_buf, t * t * (3.0 - 2.0 * t))?,
+        .Whip => composite_whip(from_buf, to_buf, t, velocity)?,
+    }
+}
+
+/// Evaluates beat-locked transition compositing between `from_buf` and `to_buf`
+/// using a `blooddotdemo.timeline.FrameSchedule` on the nanosecond beat grid.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn compose_scene3d_transition_at(
+    from_buf: LinearBuffer,
+    to_buf: LinearBuffer,
+    schedule: blooddotdemo.timeline.FrameSchedule,
+) -> LinearBuffer fails { StageError } {
+    match schedule.transition {
+        .Some(tr) => compose_scene_transition(from_buf, to_buf, tr.kind, tr.progress, tr.velocity)?,
+        .None => {
+            if schedule.scene_index == 0 {
+                compose_scene_transition(from_buf, to_buf, .Cut, 0.0, 0.0)?
+            } else {
+                compose_scene_transition(from_buf, to_buf, .Cut, 1.0, 0.0)?
+            }
+        }
+    }
+}
