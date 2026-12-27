@@ -346,18 +346,20 @@ priv fn poster_frame_index_for_time(poster_time_ns: u64, fps: u32) -> u64 {
         + ((poster_time_ns % 1_000_000_000) * fps.to_u64()) / 1_000_000_000
 }
 
-/// Evaluate `evaluate_plan_frame` purely at `poster_time_ns` and write a
-/// deterministic 8-bit sRGB RGBA PNG to `staged_path`.
-pub fn render_poster_png(
+/// Evaluate `render_frame` purely at `poster_time_ns`, validate dimensions
+/// against `plan.codec.spec`, and write a deterministic 8-bit sRGB RGBA PNG to
+/// `staged_path` atomically.
+pub fn render_poster_png_with_fn(
     plan: RenderPlan,
     poster_time_ns: u64,
     staged_path: str,
+    render_frame: |u64, u64| -> std.Result<RawFrame, str> from {},
 ) -> u64 needs { std.sys.Fs } fails { PipelineError } {
     if staged_path.is_empty() {
         fail .InvalidConfig { reason: "poster staged_path must not be empty" }
     }
     let frame_idx = poster_frame_index_for_time(poster_time_ns, plan.codec.spec.fps)
-    let frame = match evaluate_plan_frame(plan.frame_spec, frame_idx, poster_time_ns) {
+    let frame = match render_frame(frame_idx, poster_time_ns) {
         .Ok(f) => f,
         .Err(msg) => fail .FrameRenderFailed { frame_index: frame_idx, message: msg },
     }
@@ -376,6 +378,22 @@ pub fn render_poster_png(
         },
     }
     byte_len
+}
+
+/// Evaluate `evaluate_plan_frame` purely at `poster_time_ns` and write a
+/// deterministic 8-bit sRGB RGBA PNG to `staged_path`.
+pub fn render_poster_png(
+    plan: RenderPlan,
+    poster_time_ns: u64,
+    staged_path: str,
+) -> u64 needs { std.sys.Fs } fails { PipelineError } {
+    let frame_spec = plan.frame_spec
+    render_poster_png_with_fn(
+        plan,
+        poster_time_ns,
+        staged_path,
+        |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
+    )?
 }
 
 priv fn default_poster_time_ns(plan: RenderPlan) -> u64 {
@@ -426,10 +444,11 @@ priv fn cleanup_staged_files(paths: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
-/// captions -> atomic `publish` using the active `MuxProcess` service layer,
-/// returning a populated `RenderTelemetry`.
-pub fn render_bundle_with_service(
+/// captions -> atomic `publish` using the active `MuxProcess` service layer and
+/// caller-supplied pure frame callback, returning a populated `RenderTelemetry`.
+pub fn render_bundle_with_service_and_fn(
     request: BundleRequest,
+    render_frame: |u64, u64| -> std.Result<RawFrame, str> from {},
 ) -> RenderTelemetry needs { MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
     let wall_start_ns = std.sys.Clock.now()
 
@@ -511,10 +530,9 @@ pub fn render_bundle_with_service(
         max_in_flight: request.plan.max_in_flight,
     }
     let collector = MuxFrameCollector.new()
-    let frame_spec = request.plan.frame_spec
     let _stats = rasterise_frames<RawFrame, MuxFrameCollector>(
         raster_cfg,
-        |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
+        render_frame,
         mut collector,
     ) catch {
         e => fail .Raster(e),
@@ -534,7 +552,7 @@ pub fn render_bundle_with_service(
 
     if poster_stage_opt is .Some(ps) {
         let poster_t_ns = request.poster_time_ns ?? default_poster_time_ns(request.plan)
-        let _ = render_poster_png(request.plan, poster_t_ns, ps)?
+        let _ = render_poster_png_with_fn(request.plan, poster_t_ns, ps, render_frame)?
     }
 
     if vtt_stage_opt is .Some(vs) {
@@ -629,11 +647,37 @@ pub fn render_bundle_with_service(
     }
 }
 
+/// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
+/// captions -> atomic `publish` using the active `MuxProcess` service layer and
+/// `evaluate_plan_frame`, returning a populated `RenderTelemetry`.
+pub fn render_bundle_with_service(
+    request: BundleRequest,
+) -> RenderTelemetry needs { MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
+    let frame_spec = request.plan.frame_spec
+    render_bundle_with_service_and_fn(
+        request,
+        |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
+    )?
+}
+
+/// Production bundle render entrypoint spawning `ffmpeg` via `SystemMuxProcess`
+/// with a caller-supplied pure frame callback.
+pub fn render_bundle_with_fn(
+    request: BundleRequest,
+    render_frame: |u64, u64| -> std.Result<RawFrame, str> from {},
+) -> RenderTelemetry needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
+    provide { SystemMuxProcess } {
+        render_bundle_with_service_and_fn(request, render_frame)?
+    }
+}
+
 /// Production bundle render entrypoint spawning `ffmpeg` via `SystemMuxProcess`.
 pub fn render_bundle(
     request: BundleRequest,
 ) -> RenderTelemetry needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
-    provide { SystemMuxProcess } {
-        render_bundle_with_service(request)?
-    }
+    let frame_spec = request.plan.frame_spec
+    render_bundle_with_fn(
+        request,
+        |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
+    )?
 }
