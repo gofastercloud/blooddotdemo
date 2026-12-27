@@ -79,16 +79,6 @@ priv fn validate_privacy_rect(rect: PrivacyBlurRect) -> PrivacyBlurRect fails { 
     }
 }
 
-priv fn clamp_u64(v: i64, lo: u64, hi: u64) -> u64 {
-    if v <= lo.to_i64() {
-        lo
-    } else if v >= hi.to_i64() {
-        hi
-    } else {
-        v.to_u64()
-    }
-}
-
 priv fn blur_region_pass(
     mut pixels: Vec<LinearPixel>,
     plate_w: u64,
@@ -104,61 +94,80 @@ priv fn blur_region_pass(
         return
     }
 
-    let r_i = radius.to_i64()
     let win_len = (2 * radius + 1).to_f64()
     let inv_win = 1.0 / win_len
+    let init_count = (radius + 1).to_f64()
     let scratch: Vec<LinearPixel> = Vec.filled(rw * rh, linear_pixel_zero())
 
-    // Horizontal pass into `scratch` (clamped strictly inside `[x0, x1)`).
+    // Horizontal O(rw * rh) sliding-window pass into `scratch` (clamped inside `[x0, x1)`).
     for y in y0..y1 {
         let row_off = y * plate_w
         let s_row = (y - y0) * rw
-        for x in x0..x1 {
-            let sum_r: f64 = 0.0
-            let sum_g: f64 = 0.0
-            let sum_b: f64 = 0.0
-            let sum_a: f64 = 0.0
-            let x_i = x.to_i64()
-            for dx in -r_i..=r_i {
-                let sx = clamp_u64(x_i + dx, x0, x1 - 1)
-                let px = pixels[row_off + sx]
-                sum_r += px.r
-                sum_g += px.g
-                sum_b += px.b
-                sum_a += px.a
-            }
-            scratch[s_row + (x - x0)] = LinearPixel {
+        let first = pixels[row_off + x0]
+        let sum_r = first.r * init_count
+        let sum_g = first.g * init_count
+        let sum_b = first.b * init_count
+        let sum_a = first.a * init_count
+        for k in 1..=radius {
+            let sx = if k < rw { x0 + k } else { x1 - 1 }
+            let px = pixels[row_off + sx]
+            sum_r += px.r
+            sum_g += px.g
+            sum_b += px.b
+            sum_a += px.a
+        }
+        for lx in 0..rw {
+            scratch[s_row + lx] = LinearPixel {
                 r: sum_r * inv_win,
                 g: sum_g * inv_win,
                 b: sum_b * inv_win,
                 a: sum_a * inv_win,
+            }
+            if lx + 1 < rw {
+                let add_lx = if lx + radius + 1 < rw { lx + radius + 1 } else { rw - 1 }
+                let sub_lx = if lx >= radius { lx - radius } else { 0 }
+                let add_px = pixels[row_off + x0 + add_lx]
+                let sub_px = pixels[row_off + x0 + sub_lx]
+                sum_r += add_px.r - sub_px.r
+                sum_g += add_px.g - sub_px.g
+                sum_b += add_px.b - sub_px.b
+                sum_a += add_px.a - sub_px.a
             }
         }
     }
 
-    // Vertical pass from `scratch` back into `pixels` (clamped inside `[y0, y1)`).
-    for y in y0..y1 {
-        let row_off = y * plate_w
-        let y_i = y.to_i64()
-        for x in x0..x1 {
-            let sum_r: f64 = 0.0
-            let sum_g: f64 = 0.0
-            let sum_b: f64 = 0.0
-            let sum_a: f64 = 0.0
-            let lx = x - x0
-            for dy in -r_i..=r_i {
-                let sy = clamp_u64(y_i + dy, y0, y1 - 1)
-                let px = scratch[(sy - y0) * rw + lx]
-                sum_r += px.r
-                sum_g += px.g
-                sum_b += px.b
-                sum_a += px.a
-            }
-            pixels[row_off + x] = LinearPixel {
+    // Vertical O(rw * rh) sliding-window pass from `scratch` back into `pixels`.
+    for lx in 0..rw {
+        let x = x0 + lx
+        let first = scratch[lx]
+        let sum_r = first.r * init_count
+        let sum_g = first.g * init_count
+        let sum_b = first.b * init_count
+        let sum_a = first.a * init_count
+        for k in 1..=radius {
+            let sy = if k < rh { k } else { rh - 1 }
+            let px = scratch[sy * rw + lx]
+            sum_r += px.r
+            sum_g += px.g
+            sum_b += px.b
+            sum_a += px.a
+        }
+        for ly in 0..rh {
+            pixels[(y0 + ly) * plate_w + x] = LinearPixel {
                 r: sum_r * inv_win,
                 g: sum_g * inv_win,
                 b: sum_b * inv_win,
                 a: sum_a * inv_win,
+            }
+            if ly + 1 < rh {
+                let add_ly = if ly + radius + 1 < rh { ly + radius + 1 } else { rh - 1 }
+                let sub_ly = if ly >= radius { ly - radius } else { 0 }
+                let add_px = scratch[add_ly * rw + lx]
+                let sub_px = scratch[sub_ly * rw + lx]
+                sum_r += add_px.r - sub_px.r
+                sum_g += add_px.g - sub_px.g
+                sum_b += add_px.b - sub_px.b
+                sum_a += add_px.a - sub_px.a
             }
         }
     }

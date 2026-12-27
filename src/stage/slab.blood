@@ -9,6 +9,10 @@ pub const MAX_SLAB_TILT_RAD: f64 = 0.6
 /// Minimum perspective focal distance (pixels) to prevent projection singularities.
 pub const MIN_PERSPECTIVE_DEPTH: f64 = 128.0
 
+priv const TRAFFIC_LIGHT_RED: LinearPixel = LinearPixel { r: 0.92, g: 0.09, b: 0.08, a: 1.0 }
+priv const TRAFFIC_LIGHT_YELLOW: LinearPixel = LinearPixel { r: 0.94, g: 0.58, b: 0.04, a: 1.0 }
+priv const TRAFFIC_LIGHT_GREEN: LinearPixel = LinearPixel { r: 0.05, g: 0.68, b: 0.11, a: 1.0 }
+
 /// Supported 2.5D presentation slab presets.
 @derive(Copy, Eq)
 pub enum SlabKind {
@@ -238,6 +242,10 @@ priv fn validate_style(style: SlabStyle) -> SlabStyle fails { SlabError } {
         || !std.f64.is_finite(style.shadow_spread_near)
         || !std.f64.is_finite(style.shadow_spread_far)
         || !std.f64.is_finite(style.opacity)
+        || !std.f64.is_finite(style.bezel_color.r)
+        || !std.f64.is_finite(style.bezel_color.g)
+        || !std.f64.is_finite(style.bezel_color.b)
+        || !std.f64.is_finite(style.bezel_color.a)
     {
         fail .InvalidStyle
     }
@@ -245,6 +253,12 @@ priv fn validate_style(style: SlabStyle) -> SlabStyle fails { SlabError } {
         fail .InvalidStyle
     }
     let max_r = 0.5 * std.f64.min(style.width, style.height)
+    let bezel_color = LinearPixel {
+        r: style.bezel_color.r,
+        g: style.bezel_color.g,
+        b: style.bezel_color.b,
+        a: std.f64.clamp(style.bezel_color.a, 0.0, 1.0),
+    }
     SlabStyle {
         kind: style.kind,
         center_x: style.center_x,
@@ -253,7 +267,7 @@ priv fn validate_style(style: SlabStyle) -> SlabStyle fails { SlabError } {
         height: style.height,
         corner_radius: std.f64.clamp(style.corner_radius, 0.0, max_r),
         bezel_thickness: std.f64.clamp(style.bezel_thickness, 0.0, max_r),
-        bezel_color: style.bezel_color,
+        bezel_color: bezel_color,
         traffic_lights: style.traffic_lights,
         titlebar_height: std.f64.clamp(style.titlebar_height, 0.0, style.height * 0.5),
         tilt_x_rad: std.f64.clamp(style.tilt_x_rad, -MAX_SLAB_TILT_RAD, MAX_SLAB_TILT_RAD),
@@ -386,14 +400,61 @@ priv fn sample_plate_bilinear(plate: LinearBuffer, u_norm: f64, v_norm: f64) -> 
     }
 }
 
-priv fn blend_over(dst: LinearPixel, src: LinearPixel, alpha: f64) -> LinearPixel {
-    let a = std.f64.clamp(alpha * src.a, 0.0, 1.0)
-    let inv = 1.0 - a
+priv fn premultiply_pixel(px: LinearPixel) -> LinearPixel {
+    let a = std.f64.clamp(px.a, 0.0, 1.0)
     LinearPixel {
-        r: src.r * a + dst.r * inv,
-        g: src.g * a + dst.g * inv,
-        b: src.b * a + dst.b * inv,
-        a: a + dst.a * inv,
+        r: px.r * a,
+        g: px.g * a,
+        b: px.b * a,
+        a: a,
+    }
+}
+
+priv fn unpremultiply_pixel(px: LinearPixel) -> LinearPixel {
+    if px.a <= 1.0e-12 {
+        LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    } else {
+        let inv_a = 1.0 / px.a
+        LinearPixel {
+            r: px.r * inv_a,
+            g: px.g * inv_a,
+            b: px.b * inv_a,
+            a: px.a,
+        }
+    }
+}
+
+priv fn blend_premul_over(dst: LinearPixel, src_premul: LinearPixel, coverage: f64) -> LinearPixel {
+    let cov = std.f64.clamp(coverage, 0.0, 1.0)
+    let src_a = std.f64.clamp(src_premul.a * cov, 0.0, 1.0)
+    let inv = 1.0 - src_a
+    LinearPixel {
+        r: src_premul.r * cov + dst.r * inv,
+        g: src_premul.g * cov + dst.g * inv,
+        b: src_premul.b * cov + dst.b * inv,
+        a: src_a + dst.a * inv,
+    }
+}
+
+priv fn eval_traffic_light_dot(
+    u: f64,
+    v: f64,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    r_pad: f64,
+    color_premul: LinearPixel,
+    base_px: LinearPixel,
+) -> LinearPixel {
+    if std.f64.abs(u - cx) >= r_pad {
+        return base_px
+    }
+    let d = std.f64.hypot(u - cx, v - cy) - radius
+    let cov = std.f64.clamp(0.5 - d, 0.0, 1.0)
+    if cov > 0.0 {
+        blend_premul_over(base_px, color_premul, cov)
+    } else {
+        base_px
     }
 }
 
@@ -409,22 +470,14 @@ priv fn eval_traffic_lights(
     let cy = -hh + bezel + titlebar_h * 0.5
     let start_x = -hw + bezel + 18.0
     let radius = std.f64.clamp(titlebar_h * 0.21, 3.0, 6.0)
-    let out = base_px
-
-    let colors: Vec<LinearPixel> = [
-        LinearPixel { r: 0.92, g: 0.09, b: 0.08, a: 1.0 },
-        LinearPixel { r: 0.94, g: 0.58, b: 0.04, a: 1.0 },
-        LinearPixel { r: 0.05, g: 0.68, b: 0.11, a: 1.0 },
-    ]
-    for k in 0..3 {
-        let cx = start_x + k.to_f64() * 20.0
-        let d = std.f64.hypot(u - cx, v - cy) - radius
-        let cov = std.f64.clamp(0.5 - d, 0.0, 1.0)
-        if cov > 0.0 {
-            out = blend_over(out, colors[k], cov)
-        }
+    let r_pad = radius + 0.5
+    if v < cy - r_pad || v > cy + r_pad || u < start_x - r_pad || u > start_x + 40.0 + r_pad {
+        return base_px
     }
-    out
+
+    let out = eval_traffic_light_dot(u, v, start_x, cy, radius, r_pad, TRAFFIC_LIGHT_RED, base_px)
+    out = eval_traffic_light_dot(u, v, start_x + 20.0, cy, radius, r_pad, TRAFFIC_LIGHT_YELLOW, out)
+    eval_traffic_light_dot(u, v, start_x + 40.0, cy, radius, r_pad, TRAFFIC_LIGHT_GREEN, out)
 }
 
 priv fn eval_shadow_alpha(
@@ -489,6 +542,7 @@ priv fn render_slab(
     let content_hh = content_h * 0.5
     let titlebar_shift = st.titlebar_height * 0.5
     let inner_r = std.f64.max(0.0, st.corner_radius - st.bezel_thickness)
+    let bezel_premul = premultiply_pixel(st.bezel_color)
     let peak_lum: f64 = 0.0
 
     for py in y_start..y_end {
@@ -519,7 +573,7 @@ priv fn render_slab(
                 continue
             }
 
-            let out_px = dst.pixels[row_off + px]
+            let out_px = premultiply_pixel(dst.pixels[row_off + px])
             if shadow_a > 0.0 {
                 let inv_s = 1.0 - shadow_a
                 out_px = LinearPixel {
@@ -531,15 +585,15 @@ priv fn render_slab(
             }
 
             if alpha_slab > 0.0 {
-                let slab_px = st.bezel_color
+                let slab_px = bezel_premul
                 if content_w > 0.0 && content_h > 0.0 {
                     let d_inner = sd_rounded_box(u, v - titlebar_shift, content_hw, content_hh, inner_r)
                     let alpha_content = std.f64.clamp(0.5 - d_inner, 0.0, 1.0)
                     if alpha_content > 0.0 {
                         let plate_u = (u + content_hw) / content_w
                         let plate_v = (v - titlebar_shift + content_hh) / content_h
-                        let sampled = sample_plate_bilinear(blurred_plate, plate_u, plate_v)
-                        slab_px = blend_over(slab_px, sampled, alpha_content)
+                        let sampled = premultiply_pixel(sample_plate_bilinear(blurred_plate, plate_u, plate_v))
+                        slab_px = blend_premul_over(slab_px, sampled, alpha_content)
                     }
                 }
                 if st.traffic_lights && st.titlebar_height > 0.0 {
@@ -553,10 +607,10 @@ priv fn render_slab(
                         slab_px,
                     )
                 }
-                out_px = blend_over(out_px, slab_px, alpha_slab * st.opacity)
+                out_px = blend_premul_over(out_px, slab_px, alpha_slab * st.opacity)
             }
 
-            dst.pixels[row_off + px] = out_px
+            dst.pixels[row_off + px] = unpremultiply_pixel(out_px)
             let lum = linear_luminance(out_px)
             if lum > peak_lum {
                 peak_lum = lum

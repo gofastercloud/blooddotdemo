@@ -154,6 +154,78 @@ test "2.5D perspective tilt clamps safely and fails closed on invalid style" {
     let bad = slab_style_default(.Frameless, std.f64.NAN, 100.0, 80.0, 60.0)
     let bad_res = try render_slab(plate, bad, mut dst)
     assert(bad_res.is_err())
+
+    // Non-finite bezel_color fails closed.
+    let bad_bezel = slab_style_default(.FloatingCard, 100.0, 100.0, 80.0, 60.0)
+    bad_bezel.bezel_color = LinearPixel { r: std.f64.NAN, g: 0.1, b: 0.1, a: 1.0 }
+    let bad_bezel_res = try render_slab(plate, bad_bezel, mut dst)
+    assert(bad_bezel_res.is_err())
+}
+
+test "semi-transparent plate, bezel, and anti-aliased Frameless edges composite without double alpha multiplication" {
+    // 1. Semi-transparent plate (alpha = 0.5) on Frameless over opaque grey bg (0.2).
+    // Expected: 0.8 * 0.5 + 0.2 * 0.5 = 0.5 (not 0.3 from double multiplication).
+    let semi_plate = make_solid_plate(16, 16, LinearPixel { r: 0.8, g: 0.4, b: 0.2, a: 0.5 })
+    let bg = LinearPixel { r: 0.2, g: 0.2, b: 0.2, a: 1.0 }
+    let dst1 = make_solid_plate(120, 100, bg)
+    let frameless = slab_style_default(.Frameless, 60.0, 50.0, 40.0, 30.0)
+    let _r1 = render_slab(semi_plate, frameless, mut dst1) catch {
+        _ => {
+            assert(false)
+            SlabRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    let mid = dst1.pixels[50 * 120 + 60]
+    assert(std.f64.abs(mid.r - 0.5) < 1.0e-6)
+    assert(std.f64.abs(mid.g - 0.3) < 1.0e-6)
+    assert(std.f64.abs(mid.b - 0.2) < 1.0e-6)
+    assert(std.f64.abs(mid.a - 1.0) < 1.0e-6)
+
+    // 2. Semi-transparent bezel (alpha = 0.5) on FloatingCard over opaque black bg.
+    // Bezel pixel at the left border (x = 40, y = 50 -> u = -19.5, inside bezel of 4.0px).
+    let opaque_plate = make_solid_plate(16, 16, LinearPixel { r: 0.8, g: 0.4, b: 0.2, a: 1.0 })
+    let dst2 = make_solid_plate(120, 100, LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    let card = slab_style_default(.FloatingCard, 60.0, 50.0, 40.0, 30.0)
+    card.bezel_thickness = 4.0
+    card.corner_radius = 0.0
+    card.shadow_opacity = 0.0
+    card.bezel_color = LinearPixel { r: 0.8, g: 0.2, b: 0.4, a: 0.5 }
+    let _r2 = render_slab(opaque_plate, card, mut dst2) catch {
+        _ => {
+            assert(false)
+            SlabRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    // u = 41.5 - 60.0 = -18.5 (strictly inside 4px bezel [-20, -16], alpha_slab = 1.0, alpha_content = 0.0).
+    let bezel_px = dst2.pixels[50 * 120 + 41]
+    assert(std.f64.abs(bezel_px.r - 0.4) < 1.0e-6)
+    assert(std.f64.abs(bezel_px.g - 0.1) < 1.0e-6)
+    assert(std.f64.abs(bezel_px.b - 0.2) < 1.0e-6)
+
+    // 3. Anti-aliased Frameless edge: width = 41.0 centred at 60.0 -> left edge at 39.5.
+    // Pixel px = 39 has sx = 39.5 -> u = -20.5 = -hw -> d_outer = d_inner = 0.0 -> alpha_slab = alpha_content = 0.5.
+    // With premultiplied compositing, slab_px = (0.4, 0.2, 0.1, 0.5) and out_px = 0.5 * slab_px = (0.2, 0.1, 0.05, 1.0).
+    let dst3 = make_solid_plate(120, 100, LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    let aa_frameless = slab_style_default(.Frameless, 60.0, 50.0, 41.0, 30.0)
+    let _r3 = render_slab(opaque_plate, aa_frameless, mut dst3) catch {
+        _ => {
+            assert(false)
+            SlabRenderResult {
+                bounds: ScreenBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 },
+                peak_luminance: 0.0,
+            }
+        }
+    }
+    let edge_px = dst3.pixels[50 * 120 + 39]
+    assert(std.f64.abs(edge_px.r - 0.2) < 1.0e-6)
+    assert(std.f64.abs(edge_px.g - 0.1) < 1.0e-6)
+    assert(std.f64.abs(edge_px.b - 0.05) < 1.0e-6)
 }
 
 test "render_slab produces bit-identical deterministic output" {
