@@ -1,0 +1,207 @@
+/// Unit tests for `SceneKind.Scene3d` JSON round-trip, default hydration,
+/// backward compatibility, and fail-closed validation.
+namespace blooddotdemo.schema
+
+fn scene3d_storyboard(kind: SceneKind) -> Storyboard {
+    let sb = Storyboard.default()
+    sb.scenes.push(Scene {
+        id: .Some("hero3d"),
+        kind: kind.clone(),
+        duration_beats: 4.0,
+        stage: StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: Transition.default(),
+        pip: .None,
+        narration: .None,
+    })
+    sb
+}
+
+fn assert_scene3d_diag(diags: Vec<Diagnostic>, path: str, code: str) {
+    for i in 0..diags.len() {
+        let d = diags[i]
+        if d.path == path && d.code == code {
+            assert(!d.message.is_empty())
+            return ()
+        }
+    }
+    assert(false)
+}
+
+test "scene3d decodes with deterministic defaults and round-trips via std.Json" {
+    let minimal_json = """
+    {
+        "schema": "blood.demo/v2",
+        "scenes": [
+            {
+                "kind": {
+                    "type": "scene3d"
+                }
+            }
+        ]
+    }
+    """
+    let sb = load_storyboard(minimal_json)?
+    assert(sb.scenes.len() == 1)
+    assert(sb.scenes[0].kind == .Scene3d {
+        model_path: .None,
+        preset: "hero_studio",
+        samples_per_pixel: 16,
+        camera_orbit_deg: 0.0,
+        exposure: 1.0,
+    })
+
+    let encoded = std.json.encode<Storyboard>(sb)
+    assert(encoded.contains("\"type\":\"scene3d\""))
+    let decoded = load_storyboard(encoded)?
+    assert(decoded == sb)
+}
+
+test "scene3d parses explicit fields and preserves v1/v2 backward compatibility" {
+    let explicit_json = """
+    {
+        "schema": "blood.demo/v2",
+        "scenes": [
+            {
+                "id": "chip",
+                "duration_beats": 6.0,
+                "kind": {
+                    "type": "scene3d",
+                    "model_path": "assets/chip.glb",
+                    "preset": "turntable_dark",
+                    "samples_per_pixel": 64,
+                    "camera_orbit_deg": -45.5,
+                    "exposure": 1.75
+                }
+            },
+            {
+                "kind": {
+                    "type": "card",
+                    "title": "Summary"
+                }
+            }
+        ]
+    }
+    """
+    let sb = load_storyboard(explicit_json)?
+    assert(sb.scenes.len() == 2)
+    assert(sb.scenes[0].kind == .Scene3d {
+        model_path: .Some("assets/chip.glb"),
+        preset: "turntable_dark",
+        samples_per_pixel: 64,
+        camera_orbit_deg: -45.5,
+        exposure: 1.75,
+    })
+    assert(sb.scenes[1].kind is .Card { title: "Summary", .. })
+
+    let v1_json = """
+    {
+        "title": "Legacy V1",
+        "scenes": [
+            {
+                "type": "card",
+                "title": "Hello",
+                "duration": 2.0
+            }
+        ]
+    }
+    """
+    let v1_sb = load_storyboard(v1_json)?
+    assert(v1_sb.schema == SCHEMA_V2)
+    assert(v1_sb.scenes.len() == 1)
+    assert(v1_sb.scenes[0].kind is .Card { title: "Hello", .. })
+}
+
+test "scene3d validation accepts boundary values and rejects out-of-range or non-finite parameters" {
+    let min_ok = scene3d_storyboard(.Scene3d {
+        model_path: .Some("models/v1..v2.glb"),
+        preset: "studio",
+        samples_per_pixel: 1,
+        camera_orbit_deg: -360.0,
+        exposure: 0.05,
+    })
+    assert(validate_storyboard(min_ok).is_empty())
+
+    let max_ok = scene3d_storyboard(.Scene3d {
+        model_path: .None,
+        preset: "hero_studio",
+        samples_per_pixel: 256,
+        camera_orbit_deg: 360.0,
+        exposure: 8.0,
+    })
+    assert(validate_storyboard(max_ok).is_empty())
+
+    let bad_low = scene3d_storyboard(.Scene3d {
+        model_path: .None,
+        preset: "   ",
+        samples_per_pixel: 0,
+        camera_orbit_deg: -360.1,
+        exposure: 0.04,
+    })
+    let low_diags = validate_storyboard(bad_low)
+    assert_scene3d_diag(low_diags, "scenes[0].kind.samples_per_pixel", "out_of_range")
+    assert_scene3d_diag(low_diags, "scenes[0].kind.camera_orbit_deg", "out_of_range")
+    assert_scene3d_diag(low_diags, "scenes[0].kind.exposure", "out_of_range")
+    assert_scene3d_diag(low_diags, "scenes[0].kind.preset", "empty_preset")
+
+    let bad_high = scene3d_storyboard(.Scene3d {
+        model_path: .None,
+        preset: "",
+        samples_per_pixel: 257,
+        camera_orbit_deg: 360.1,
+        exposure: 8.01,
+    })
+    let high_diags = validate_storyboard(bad_high)
+    assert_scene3d_diag(high_diags, "scenes[0].kind.samples_per_pixel", "out_of_range")
+    assert_scene3d_diag(high_diags, "scenes[0].kind.camera_orbit_deg", "out_of_range")
+    assert_scene3d_diag(high_diags, "scenes[0].kind.exposure", "out_of_range")
+    assert_scene3d_diag(high_diags, "scenes[0].kind.preset", "empty_preset")
+
+    let non_finite = scene3d_storyboard(.Scene3d {
+        model_path: .None,
+        preset: "hero_studio",
+        samples_per_pixel: 16,
+        camera_orbit_deg: std.f64.NAN,
+        exposure: std.f64.INFINITY,
+    })
+    let nf_diags = validate_storyboard(non_finite)
+    assert_scene3d_diag(nf_diags, "scenes[0].kind.camera_orbit_deg", "non_finite")
+    assert_scene3d_diag(nf_diags, "scenes[0].kind.exposure", "non_finite")
+}
+
+test "scene3d validation rejects unsafe model_path values fail-closed" {
+    let empty_path = scene3d_storyboard(.Scene3d {
+        model_path: .Some(""),
+        preset: "hero_studio",
+        samples_per_pixel: 16,
+        camera_orbit_deg: 0.0,
+        exposure: 1.0,
+    })
+    assert_scene3d_diag(validate_storyboard(empty_path), "scenes[0].kind.model_path", "invalid_model_path")
+
+    let unsafe_paths = [
+        "/etc/passwd",
+        "\\windows\\system32\\config",
+        "..",
+        "../secret.glb",
+        "models/../../secret.glb",
+        "models\\..\\secret.glb",
+        "models/..",
+        "models/a\0b.glb",
+        "models/a\nb.glb",
+        "models/a\rb.glb",
+    ]
+    for i in 0..unsafe_paths.len() {
+        let sb = scene3d_storyboard(.Scene3d {
+            model_path: .Some(unsafe_paths[i].clone()),
+            preset: "hero_studio",
+            samples_per_pixel: 16,
+            camera_orbit_deg: 0.0,
+            exposure: 1.0,
+        })
+        assert_scene3d_diag(validate_storyboard(sb), "scenes[0].kind.model_path", "unsafe_path")
+    }
+}

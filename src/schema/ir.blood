@@ -368,6 +368,13 @@ pub enum SceneKind {
         language: str = "blood",
         filename: Option<str>,
     },
+    Scene3d {
+        model_path: Option<str>,
+        preset: str = "hero_studio",
+        samples_per_pixel: u32 = 16,
+        camera_orbit_deg: f64 = 0.0,
+        exposure: f64 = 1.0,
+    },
 }
 
 /// A staged scene entry on the storyboard timeline.
