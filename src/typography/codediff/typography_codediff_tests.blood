@@ -181,3 +181,73 @@ test "rasterise_diff_panel is bit-identical across out-of-order t_ns evaluations
     assert(!canvas_equal(c_early, c_late))
     assert(!canvas_equal(c_early, c_mid_a))
 }
+
+test "utf8 multi-byte characters are not split mid-codepoint in inline or syntax spans" {
+    let before = "let café = ä + —"
+    let after = "let café = ö + 🚀"
+    let doc = compute_diff(before, after)
+    assert(doc.lines.len() == 1)
+    let line = doc.lines[0]
+    assert(line.kind == .Modified)
+
+    let in_spans = doc.line_inline_spans(line)
+    let prev_in_end: u64 = 0
+    let saw_added_o = false
+    for i in 0..in_spans.len() {
+        let sp = in_spans[i]
+        assert(sp.start_byte == prev_in_end)
+        assert(after.is_char_boundary(sp.start_byte))
+        assert(after.is_char_boundary(sp.end_byte))
+        let slice = after[sp.start_byte..sp.end_byte]
+        if sp.kind == .Added && slice == "ö" {
+            saw_added_o = true
+        }
+        prev_in_end = sp.end_byte
+    }
+    assert(prev_in_end == after.len())
+    assert(saw_added_o)
+
+    let syn_spans = doc.line_syntax_spans(line)
+    let prev_syn_end: u64 = 0
+    for i in 0..syn_spans.len() {
+        let sp = syn_spans[i]
+        assert(sp.start_byte == prev_syn_end)
+        assert(after.is_char_boundary(sp.start_byte))
+        assert(after.is_char_boundary(sp.end_byte))
+        let _ = after[sp.start_byte..sp.end_byte]
+        prev_syn_end = sp.end_byte
+    }
+    assert(prev_syn_end == after.len())
+
+    let font = blooddotdemo.typography.core.Font.embedded()
+    let spec = DiffPanelSpec.default(8.0, 8.0, 440.0)
+    let clear = blooddotdemo.typography.core.LinearColor.black()
+    let canvas = blooddotdemo.typography.core.LinearCanvas.new(460u32, 120u32, clear)
+    let _ = rasterise_diff_panel(mut canvas, font, doc, spec, .None, 900_000_000)
+    assert(count_non_clear_pixels(canvas, clear) > 100)
+}
+
+test "numeric syntax scanning does not consume range operators or trailing identifiers" {
+    let code = "for i in 0..prefix { let pi = 3.14 }"
+    let doc = compute_diff(code, code)
+    assert(doc.lines.len() == 1)
+    let line = doc.lines[0]
+    let spans = doc.line_syntax_spans(line)
+
+    let nums: Vec<str> = []
+    let plains: Vec<str> = []
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let tok = line.text[sp.start_byte..sp.end_byte].clone()
+        if sp.kind == .Number {
+            nums.push(tok)
+        } else if sp.kind == .Plain {
+            plains.push(tok)
+        }
+    }
+
+    assert(nums.len() == 2)
+    assert(nums[0] == "0")
+    assert(nums[1] == "3.14")
+    assert(plains.contains("prefix"))
+}

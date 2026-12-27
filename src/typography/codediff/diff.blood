@@ -1,5 +1,4 @@
-/// Deterministic flat-array line and inline token diff engine with
-/// lightweight syntax-token classification.
+/// Deterministic flat-array line and inline token diff engine.
 ///
 /// Produces flat-array `DiffDocument` structures with zero recursive ASTs,
 /// zero wall-clock reads, and zero cross-frame mutable state.
@@ -22,32 +21,12 @@ pub enum InlineChangeKind {
     Removed,
 }
 
-/// Lightweight syntax-token category for code-line colour tinting.
-@derive(Copy, Eq)
-pub enum SyntaxKind {
-    Plain,
-    Keyword,
-    StringLit,
-    Comment,
-    Number,
-    Operator,
-    Punctuation,
-}
-
 /// Byte-range `[start_byte, end_byte)` of an inline change span.
 @derive(Copy)
 pub struct InlineSpan {
     pub start_byte: u64,
     pub end_byte: u64,
     pub kind: InlineChangeKind,
-}
-
-/// Byte-range `[start_byte, end_byte)` of a syntax-highlighted token.
-@derive(Copy)
-pub struct SyntaxSpan {
-    pub start_byte: u64,
-    pub end_byte: u64,
-    pub kind: SyntaxKind,
 }
 
 /// A single line entry in a flattened `DiffDocument`.
@@ -239,110 +218,6 @@ priv fn compute_lcs_ops(
     ops
 }
 
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
-
-priv fn is_ident_start(b: u8) -> bool {
-    is_ascii_alpha(b) || b == 95u8
-}
-
-priv fn is_ident_cont(b: u8) -> bool {
-    is_ident_start(b) || is_ascii_digit(b)
-}
-
-priv fn is_whitespace(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 13u8
-}
-
-priv fn is_operator_byte(b: u8) -> bool {
-    b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8
-        || b == 61u8 || b == 60u8 || b == 62u8 || b == 33u8 || b == 38u8
-        || b == 124u8 || b == 94u8 || b == 126u8 || b == 63u8 || b == 58u8
-}
-
-priv fn is_keyword_token(tok: str) -> bool {
-    tok == "fn" || tok == "pub" || tok == "priv" || tok == "let" || tok == "mut" || tok == "move"
-        || tok == "if" || tok == "else" || tok == "match" || tok == "for" || tok == "in"
-        || tok == "loop" || tok == "while" || tok == "return" || tok == "struct" || tok == "enum"
-        || tok == "impl" || tok == "trait" || tok == "type" || tok == "const" || tok == "namespace"
-        || tok == "use" || tok == "import" || tok == "export" || tok == "from" || tok == "def"
-        || tok == "class" || tok == "async" || tok == "await" || tok == "true" || tok == "false"
-        || tok == "null" || tok == "None" || tok == "Some" || tok == "Ok" || tok == "Err"
-        || tok == "fail" || tok == "try" || tok == "catch" || tok == "defer" || tok == "provide"
-        || tok == "with" || tok == "where" || tok == "as" || tok == "is" || tok == "var"
-        || tok == "func" || tok == "package" || tok == "self" || tok == "Self" || tok == "break"
-        || tok == "continue"
-}
-
-/// Tokenises `line` into contiguous `SyntaxSpan` byte ranges appended to `out`.
-priv fn tokenise_syntax_into(line: str, mut out: Vec<SyntaxSpan>) -> (u64, u64) {
-    let start_idx = out.len()
-    let len = line.len()
-    let i: u64 = 0
-    while i < len {
-        let b = line.byte(i)
-        if is_whitespace(b) {
-            let s = i
-            while i < len && is_whitespace(line.byte(i)) {
-                i += 1
-            }
-            out.push(SyntaxSpan { start_byte: s, end_byte: i, kind: .Plain })
-        } else if (b == 47u8 && (i + 1) < len && line.byte(i + 1) == 47u8) || b == 35u8 {
-            out.push(SyntaxSpan { start_byte: i, end_byte: len, kind: .Comment })
-            i = len
-        } else if b == 34u8 || b == 39u8 {
-            let quote = b
-            let s = i
-            i += 1
-            while i < len {
-                let ch = line.byte(i)
-                if ch == 92u8 && (i + 1) < len {
-                    i += 2
-                } else if ch == quote {
-                    i += 1
-                    break
-                } else {
-                    i += 1
-                }
-            }
-            out.push(SyntaxSpan { start_byte: s, end_byte: i, kind: .StringLit })
-        } else if is_ascii_digit(b) {
-            let s = i
-            while i < len {
-                let ch = line.byte(i)
-                if is_ident_cont(ch) || ch == 46u8 {
-                    i += 1
-                } else {
-                    break
-                }
-            }
-            out.push(SyntaxSpan { start_byte: s, end_byte: i, kind: .Number })
-        } else if is_ident_start(b) {
-            let s = i
-            while i < len && is_ident_cont(line.byte(i)) {
-                i += 1
-            }
-            let kind: SyntaxKind = if is_keyword_token(line[s..i].clone()) { .Keyword } else { .Plain }
-            out.push(SyntaxSpan { start_byte: s, end_byte: i, kind: kind })
-        } else if is_operator_byte(b) {
-            let s = i
-            while i < len && is_operator_byte(line.byte(i)) {
-                i += 1
-            }
-            out.push(SyntaxSpan { start_byte: s, end_byte: i, kind: .Operator })
-        } else {
-            out.push(SyntaxSpan { start_byte: i, end_byte: i + 1, kind: .Punctuation })
-            i += 1
-        }
-    }
-    (start_idx, out.len() - start_idx)
-}
-
 @derive(Copy)
 priv struct ByteRange {
     pub start: u64,
@@ -368,8 +243,9 @@ priv fn split_inline_tokens(line: str) -> Vec<ByteRange> {
             }
             out.push(ByteRange { start: s, end: i })
         } else {
-            out.push(ByteRange { start: i, end: i + 1 })
-            i += 1
+            let next_i = advance_utf8_char(line, i)
+            out.push(ByteRange { start: i, end: next_i })
+            i = next_i
         }
     }
     out
