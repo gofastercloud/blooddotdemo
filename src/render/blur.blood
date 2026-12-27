@@ -67,15 +67,7 @@ priv fn blur_region(
     if !std.f32.is_finite(two_sigma_sq) || two_sigma_sq <= 0.0 {
         return
     }
-    let cw = canvas.width.to_i64()
-    let ch = canvas.height.to_i64()
-    if x >= cw || y >= ch {
-        return
-    }
-    let x0 = std.num.max(x, 0)
-    let y0 = std.num.max(y, 0)
-    let x1 = if x >= 0 && w > cw - x { cw } else { std.num.min(x + w, cw) }
-    let y1 = if y >= 0 && h > ch - y { ch } else { std.num.min(y + h, ch) }
+    let (x0, y0, x1, y1) = clip_rect(canvas, x, y, w, h)
     if x0 >= x1 || y0 >= y1 {
         return
     }
