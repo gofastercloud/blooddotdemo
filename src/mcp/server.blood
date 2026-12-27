@@ -47,7 +47,7 @@ priv layer HostRegistryDispatch(
     tools: Vec<RegisteredTool>,
     resources: Vec<RegisteredResource>,
     prompts: Vec<RegisteredPrompt>,
-): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost, RenderControl } {
+): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost, RenderControl } {
     fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
         if ctx.name == "check_environment" {
             return match handle_check_environment(ctx) { .Ok(res) => res, .Err(e) => fail e }
@@ -478,7 +478,7 @@ pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Std
 pub fn McpServer.handle_line_host(
     mut srv: McpServer,
     line: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
@@ -504,7 +504,7 @@ pub fn McpServer.run_stdio(mut srv: McpServer) needs { std.sys.Stdio } fails { s
 //bsq:future-use gofastercloud/blooddotdemo#5
 pub fn McpServer.run_stdio_host(
     mut srv: McpServer,
-) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()

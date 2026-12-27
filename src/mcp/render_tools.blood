@@ -364,15 +364,15 @@ pub fn handle_render_demo_with_services(
 }
 
 /// Live MCP handler for `render_demo` using `RenderControl` and `SystemMuxProcess`.
-pub fn handle_render_demo_host(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process, RenderControl } {
+pub fn handle_render_demo_host(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, RenderControl } {
     let caps = blooddotdemo.encode.probe_encoders()
-    provide { std.sys.Clock.Fixed, blooddotdemo.encode.SystemMuxProcess } {
+    provide { blooddotdemo.encode.SystemMuxProcess } {
         handle_render_demo_with_services(ctx, caps)
     }
 }
 
 /// Live MCP handler for `render_demo` with no-op progress/cancellation control.
-pub fn handle_render_demo(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process } {
+pub fn handle_render_demo(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     provide { NoopRenderControl } {
         handle_render_demo_host(ctx)
     }

@@ -50,6 +50,14 @@ priv layer MockRenderMuxProcess: blooddotdemo.encode.MuxProcess needs { std.sys.
     }
 }
 
+priv layer AdvancingClockRenderControl: RenderControl needs { std.sys.Stdio, std.sys.Clock.TestControl } {
+    fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>) {
+        std.sys.Clock.Test.advance(std.time.nanos(50_000_000))
+        let _ = try emit_progress(progress_token, progress, total, message)
+    }
+    fn is_cancelled() -> bool { false }
+}
+
 priv layer CancelAfterThreeProgress: RenderControl needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
     fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>) {
         let _ = try emit_progress(progress_token, progress, total, message)
@@ -255,6 +263,91 @@ priv fn check_full_pipeline_stdio_and_cancel(root_dir: str) needs { std.sys.Fs, 
     assert(cancel_res is .Err(_))
     assert(!std.sys.Fs.exists("${out_dir}/midcancel.mp4")?)
     assert_dir_has_no_stage_files(out_dir)?
+}
+
+priv fn check_handle_render_demo_host_clock(root_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, blooddotdemo.CaptureHost } fails { std.sys.IoError, std.Malformed, ConfinementError, std.json.Bad, std.NotFound } {
+    let out_dir = "${root_dir}/out"
+    std.sys.Fs.make_dir_all(out_dir)?
+    let confined = OutputRoot.new(out_dir)?
+    let _ = confined.write_text_atomic("storyboards/multi.json", multi_scene_storyboard_json(), false)?
+
+    // Under Process.Test (no encoders), handle_render_demo_host fails closed without spawning.
+    let no_enc = provide { std.sys.Process.Test, std.sys.Clock.Test, AdvancingClockRenderControl } {
+        std.sys.Clock.Test.reset()
+        handle_render_demo_host(make_render_ctx(
+            "render_demo",
+            "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"no-enc\"}",
+            .Some(confined.clone()),
+            .None,
+        ))
+    }
+    assert(no_enc is .Err(_))
+
+    // When ffmpeg is available on the host, handle_render_demo_host must use the
+    // provided Clock (never Clock.Fixed) so eta_ms, wall_ms, and render_fps are non-zero.
+    let caps = blooddotdemo.encode.probe_encoders()
+    if caps.h264_videotoolbox || caps.libx264 || caps.hevc_videotoolbox {
+        std.sys.Stdio.Capture.feed_text("")
+        let res = provide { std.sys.Clock.Test, AdvancingClockRenderControl } {
+            std.sys.Clock.Test.reset()
+            handle_render_demo_host(make_render_ctx(
+                "render_demo",
+                "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"host-live\"}",
+                .Some(confined.clone()),
+                .Some("tok-host"),
+            ))
+        }
+        let .Ok(ok_res) = res else { assert(false); return }
+        let doc = std.json.Value.parse(ok_res.structured_content_json ?? "")?
+        let telem = doc.get("telemetry")?
+        let wall_ms = telem.get("wall_ms")?.as_u64() ?? 0
+        let render_fps = telem.get("render_fps")?.as_f64() ?? 0.0
+        assert(wall_ms >= 500)
+        assert(render_fps > 0.0)
+        let mp4 = telem.get("paths")?.get("video")?.as_str() ?? ""
+        assert(mp4.ends_with("host-live.mp4") && std.sys.Fs.exists(mp4)?)
+
+        let stdout_str = std.sys.Stdio.Capture.stdout_text()?
+        let lines = stdout_str.lines()
+        let saw_nonzero_eta = false
+        for i in 0..lines.len() {
+            let pdoc = std.json.Value.parse(lines[i])?
+            let method_opt: Option<str> = match try pdoc.get("method") { .Ok(v) => v.as_str(), .Err(_) => .None }
+            if method_opt == .Some("notifications/progress") {
+                let msg = pdoc.get("params")?.get("message")?.as_str() ?? ""
+                if msg.contains("phase=render") && msg.contains("eta_ms=") && !msg.contains("eta_ms=0") {
+                    saw_nonzero_eta = true
+                }
+            }
+        }
+        assert(saw_nonzero_eta)
+
+        // Also exercise HostRegistryDispatch -> handle_render_demo_host via McpServer.handle_line_host.
+        let srv = McpServer.new(
+            ServerInfo { name: "host-dispatch-test", version: ENGINE_VERSION, instructions: "" },
+            .Some(confined.clone()),
+            CaptureAllowlist.empty(),
+        )
+        let rpc_resp = srv.handle_line_host("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"render_demo\",\"arguments\":{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"host-rpc\"}}}") ?? ""
+        let rpc_doc = std.json.Value.parse(rpc_resp)?
+        assert(rpc_doc.get("id")?.as_u64() == .Some(99))
+        let rpc_mp4 = rpc_doc.get("result")?.get("structuredContent")?.get("telemetry")?.get("paths")?.get("video")?.as_str() ?? ""
+        assert(rpc_mp4.ends_with("host-rpc.mp4") && std.sys.Fs.exists(rpc_mp4)?)
+    }
+}
+
+test "handle_render_demo_host uses host Clock for live ETA, wall_ms, and render_fps" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { blooddotdemo.CaptureHost.Native } {
+            let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-host-")?
+            let root_path = tmp.path().clone()
+            let res: Option<()> = provide { std.sys.Stdio.Capture } {
+                try check_handle_render_demo_host_clock(root_path)
+            }
+            tmp.close()?
+            assert(res is .Some(_))
+        }
+    }
 }
 
 test "plan_media generates deterministic SHA-256 manifests and enforces OutputRoot confinement" {

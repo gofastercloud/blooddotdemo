@@ -138,7 +138,7 @@ test "scaffold_storyboard generates valid round-trip storyboards for every templ
     assert(bad_resp.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
 }
 
-priv fn check_confined_file_roundtrip_and_escapes(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, blooddotdemo.CaptureHost } fails { std.sys.IoError, std.json.Bad, NotFound, ConfinementError } {
+priv fn check_confined_file_roundtrip_and_escapes(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } fails { std.sys.IoError, std.json.Bad, NotFound, ConfinementError } {
     let out_dir = "${root}/out"
     let outside_dir = "${root}/outside"
     std.sys.Fs.make_dir_all(out_dir)?
