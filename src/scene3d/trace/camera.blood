@@ -1,0 +1,396 @@
+/// Physical thin-lens camera, 180-degree shutter sampler, and deterministic
+/// per-pixel/per-sample PCG + low-discrepancy R2/blue-noise-inspired RNG.
+///
+/// Every function is pure and deterministic: any `(frame_seed, x, y, sample_idx)`
+/// produces bit-identical random sequences regardless of tile order or threads.
+namespace blooddotdemo.scene3d.trace
+
+priv const INV_2_POW_53: f64 = 1.1102230246251565e-16
+priv const R2_ALPHA_1: f64 = 0.7548776662466927
+priv const R2_ALPHA_2: f64 = 0.5698402909980532
+
+/// PCG32 pseudo-random number generator state.
+@derive(Copy, Eq)
+pub struct PcgRng {
+    pub state: u64,
+    pub inc: u64,
+}
+
+/// Physical thin-lens camera pose.
+///
+/// `aperture` is the lens diameter in world units (`0.0` yields a pinhole).
+/// `focus_dist` is the distance from `origin` to the focal plane.
+@derive(Eq)
+pub struct Camera {
+    pub origin: blooddotdemo.scene3d.geom.Vec3,
+    pub target: blooddotdemo.scene3d.geom.Vec3,
+    pub up: blooddotdemo.scene3d.geom.Vec3,
+    pub vfov_deg: f64,
+    pub aspect: f64,
+    pub aperture: f64,
+    pub focus_dist: f64,
+}
+
+/// Time-varying camera pose interpolated across `[start_t_ns, end_t_ns]`.
+@derive(Eq)
+pub struct AnimatedCamera {
+    pub start_t_ns: u64,
+    pub end_t_ns: u64,
+    pub start_pose: Camera,
+    pub end_pose: Camera,
+}
+
+/// Linearly interpolated TRS motion segment over `[start_t_ns, end_t_ns]`.
+@derive(Eq)
+pub struct MotionTrs {
+    pub start_t_ns: u64,
+    pub end_t_ns: u64,
+    pub start_pos: blooddotdemo.scene3d.geom.Vec3,
+    pub end_pos: blooddotdemo.scene3d.geom.Vec3,
+    pub start_euler_rad: blooddotdemo.scene3d.geom.Vec3,
+    pub end_euler_rad: blooddotdemo.scene3d.geom.Vec3,
+    pub start_scale: blooddotdemo.scene3d.geom.Vec3,
+    pub end_scale: blooddotdemo.scene3d.geom.Vec3,
+}
+
+/// Sampled primary camera ray paired with its sub-frame shutter timestamp.
+@derive(Eq)
+pub struct CameraRaySample {
+    pub ray: blooddotdemo.scene3d.geom.Ray,
+    pub subframe_t_ns: u64,
+}
+
+priv fn finite_or(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_unit(u: f64) -> f64 {
+    std.f64.clamp(finite_or(u, 0.0), 0.0, 0.999999999999)
+}
+
+/// SplitMix64 mixing function for high-avalanche deterministic seed hashing.
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Derives a deterministic 64-bit seed from `(frame_seed, x, y, sample_idx)`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+@overflow(wrap)
+pub fn seed_for(frame_seed: u64, x: u64, y: u64, sample_idx: u64) -> u64 {
+    let h0 = splitmix64(frame_seed ^ 0x243F6A8885A308D3)
+    let h1 = splitmix64(h0 ^ (x * 0xD6E8FEB86659FD93))
+    let h2 = splitmix64(h1 ^ (y * 0xA5A3564E27F8862D))
+    splitmix64(h2 ^ (sample_idx * 0x9E3779B97F4A7C15))
+}
+
+/// Initialises a PCG32 generator from a 64-bit seed.
+//bsq:future-use gofastercloud/blooddotdemo#109
+@overflow(wrap)
+pub fn pcg_init(seed: u64) -> PcgRng {
+    let inc = (splitmix64(seed ^ 0x517CC1B727220A95) << 1) | 1
+    let state = (0 + inc) * 6364136223846793005 + inc
+    let mixed = state + splitmix64(seed)
+    PcgRng {
+        state: mixed * 6364136223846793005 + inc,
+        inc: inc,
+    }
+}
+
+/// Advances `rng` and returns a uniformly distributed `u32`.
+@overflow(wrap)
+pub fn pcg_next_u32(mut rng: PcgRng) -> u32 {
+    let old_state = rng.state
+    rng.state = old_state * 6364136223846793005 + rng.inc
+    let xorshifted = (((old_state >> 18) ^ old_state) >> 27).to_u32()
+    let rot = (old_state >> 59).to_u32()
+    let inv_rot = (0 - rot) & 31
+    (xorshifted >> rot) | (xorshifted << inv_rot)
+}
+
+/// Advances `rng` and returns a uniformly distributed `u64`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+@overflow(wrap)
+pub fn pcg_next_u64(mut rng: PcgRng) -> u64 {
+    let hi = pcg_next_u32(mut rng).to_u64()
+    let lo = pcg_next_u32(mut rng).to_u64()
+    (hi << 32) | lo
+}
+
+/// Advances `rng` and returns a 53-bit uniform `f64` in `[0.0, 1.0)`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn pcg_next_f64(mut rng: PcgRng) -> f64 {
+    let bits = pcg_next_u64(mut rng) >> 11
+    clamp_unit(bits.to_f64() * INV_2_POW_53)
+}
+
+/// Computes a blue-noise-inspired spatial Cranley-Patterson shift for `(x, y)`.
+///
+/// Combines interleaved gradient noise with a per-frame hash so neighbouring
+/// pixels have decorrelated high-frequency phase offsets.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn blue_noise_shift(frame_seed: u64, x: u64, y: u64) -> (f64, f64) {
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let ign_x = std.f64.fract(52.9829189 * std.f64.fract(0.06711056 * fx + 0.00583715 * fy))
+    let ign_y = std.f64.fract(52.9829189 * std.f64.fract(0.06711056 * (fx + 17.0) + 0.00583715 * (fy + 31.0)))
+    let rng = pcg_init(seed_for(frame_seed, x ^ 0x1357, y ^ 0x2468, 0))
+    let jx = pcg_next_f64(mut rng)
+    let jy = pcg_next_f64(mut rng)
+    (std.f64.fract(ign_x + 0.5 * jx), std.f64.fract(ign_y + 0.5 * jy))
+}
+
+/// Evaluates the 2D Roberts R2 low-discrepancy sequence shifted by `shift`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn r2_sample(sample_idx: u64, shift: (f64, f64)) -> (f64, f64) {
+    let (sx, sy) = shift
+    let n = (sample_idx + 1).to_f64()
+    let u = clamp_unit(std.f64.fract(sx + n * R2_ALPHA_1))
+    let v = clamp_unit(std.f64.fract(sy + n * R2_ALPHA_2))
+    (u, v)
+}
+
+/// Constructs a validated physical thin-lens `Camera`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn camera_new(
+    origin: blooddotdemo.scene3d.geom.Vec3,
+    target: blooddotdemo.scene3d.geom.Vec3,
+    up: blooddotdemo.scene3d.geom.Vec3,
+    vfov_deg: f64,
+    aspect: f64,
+    aperture: f64,
+    focus_dist: f64,
+) -> Camera {
+    let orig = blooddotdemo.scene3d.geom.vec3_sanitise(origin)
+    let tgt = blooddotdemo.scene3d.geom.vec3_sanitise(target)
+    let up_s = blooddotdemo.scene3d.geom.vec3_normalise_or(
+        up,
+        blooddotdemo.scene3d.geom.vec3(0.0, 1.0, 0.0),
+    )
+    let dist_to_target = blooddotdemo.scene3d.geom.vec3_length(
+        blooddotdemo.scene3d.geom.vec3_sub(tgt, orig),
+    )
+    let safe_focus = if std.f64.is_finite(focus_dist) && focus_dist > 1.0e-4 {
+        focus_dist
+    } else if dist_to_target > 1.0e-4 {
+        dist_to_target
+    } else {
+        1.0
+    }
+    Camera {
+        origin: orig,
+        target: tgt,
+        up: up_s,
+        vfov_deg: std.f64.clamp(finite_or(vfov_deg, 45.0), 1.0, 175.0),
+        aspect: std.f64.max(1.0e-4, finite_or(aspect, 16.0 / 9.0)),
+        aperture: std.f64.max(0.0, finite_or(aperture, 0.0)),
+        focus_dist: safe_focus,
+    }
+}
+
+/// Wraps a static `Camera` as an `AnimatedCamera`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn camera_static(cam: Camera) -> AnimatedCamera {
+    AnimatedCamera {
+        start_t_ns: 0,
+        end_t_ns: 0,
+        start_pose: cam.clone(),
+        end_pose: cam.clone(),
+    }
+}
+
+/// Constructs an `AnimatedCamera` interpolating between `start_pose` and `end_pose`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn camera_animated(
+    start_t_ns: u64,
+    end_t_ns: u64,
+    start_pose: Camera,
+    end_pose: Camera,
+) -> AnimatedCamera {
+    AnimatedCamera {
+        start_t_ns: start_t_ns,
+        end_t_ns: end_t_ns,
+        start_pose: start_pose.clone(),
+        end_pose: end_pose.clone(),
+    }
+}
+
+priv fn time_alpha(start_t_ns: u64, end_t_ns: u64, t_ns: u64) -> f64 {
+    if end_t_ns <= start_t_ns || t_ns <= start_t_ns {
+        return 0.0
+    }
+    if t_ns >= end_t_ns {
+        return 1.0
+    }
+    let num = (t_ns - start_t_ns).to_f64()
+    let den = (end_t_ns - start_t_ns).to_f64()
+    std.f64.clamp(num / den, 0.0, 1.0)
+}
+
+/// Evaluates `anim` at timestamp `t_ns`.
+priv fn camera_eval_at(anim: AnimatedCamera, t_ns: u64) -> Camera {
+    let a = time_alpha(anim.start_t_ns, anim.end_t_ns, t_ns)
+    if a <= 0.0 {
+        return anim.start_pose.clone()
+    }
+    if a >= 1.0 {
+        return anim.end_pose.clone()
+    }
+    let p0 = anim.start_pose
+    let p1 = anim.end_pose
+    camera_new(
+        blooddotdemo.scene3d.geom.vec3_lerp(p0.origin, p1.origin, a),
+        blooddotdemo.scene3d.geom.vec3_lerp(p0.target, p1.target, a),
+        blooddotdemo.scene3d.geom.vec3_lerp(p0.up, p1.up, a),
+        std.f64.lerp(p0.vfov_deg, p1.vfov_deg, a),
+        std.f64.lerp(p0.aspect, p1.aspect, a),
+        std.f64.lerp(p0.aperture, p1.aperture, a),
+        std.f64.lerp(p0.focus_dist, p1.focus_dist, a),
+    )
+}
+
+/// Constructs a linear translation motion segment over `[start_t_ns, end_t_ns]`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn motion_trs_linear(
+    start_t_ns: u64,
+    end_t_ns: u64,
+    start_pos: blooddotdemo.scene3d.geom.Vec3,
+    end_pos: blooddotdemo.scene3d.geom.Vec3,
+) -> MotionTrs {
+    MotionTrs {
+        start_t_ns: start_t_ns,
+        end_t_ns: end_t_ns,
+        start_pos: blooddotdemo.scene3d.geom.vec3_sanitise(start_pos),
+        end_pos: blooddotdemo.scene3d.geom.vec3_sanitise(end_pos),
+        start_euler_rad: blooddotdemo.scene3d.geom.vec3_zero(),
+        end_euler_rad: blooddotdemo.scene3d.geom.vec3_zero(),
+        start_scale: blooddotdemo.scene3d.geom.vec3_one(),
+        end_scale: blooddotdemo.scene3d.geom.vec3_one(),
+    }
+}
+
+/// Evaluates `motion` at `t_ns` into a world `Transform`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn motion_eval_transform(motion: MotionTrs, t_ns: u64) -> blooddotdemo.scene3d.geom.Transform {
+    let a = time_alpha(motion.start_t_ns, motion.end_t_ns, t_ns)
+    let pos = blooddotdemo.scene3d.geom.vec3_lerp(motion.start_pos, motion.end_pos, a)
+    let rot = blooddotdemo.scene3d.geom.vec3_lerp(motion.start_euler_rad, motion.end_euler_rad, a)
+    let scl = blooddotdemo.scene3d.geom.vec3_lerp(motion.start_scale, motion.end_scale, a)
+    blooddotdemo.scene3d.geom.transform_from_trs(pos, rot, scl)
+}
+
+/// Maps frame timestamp `t_ns`, shutter duration `shutter_ns`, and `u_time` in `[0, 1)`
+/// to a sub-frame timestamp within `[t_ns, t_ns + shutter_ns)`.
+priv fn shutter_sample_time(t_ns: u64, shutter_ns: u64, u_time: f64) -> u64 {
+    if shutter_ns == 0 {
+        return t_ns
+    }
+    let u = clamp_unit(u_time)
+    let offset = std.f64.floor(u * shutter_ns.to_f64()).to_u64()
+    t_ns + offset
+}
+
+/// Shirley-Chiu concentric mapping from `[0, 1)^2` to the unit disk.
+priv fn sample_concentric_disk(u1: f64, u2: f64) -> (f64, f64) {
+    let sx = 2.0 * clamp_unit(u1) - 1.0
+    let sy = 2.0 * clamp_unit(u2) - 1.0
+    if sx == 0.0 && sy == 0.0 {
+        return (0.0, 0.0)
+    }
+    let r: f64 = 0.0
+    let theta: f64 = 0.0
+    if std.f64.abs(sx) > std.f64.abs(sy) {
+        r = sx
+        theta = (std.f64.PI * 0.25) * (sy / sx)
+    } else {
+        r = sy
+        theta = (std.f64.PI * 0.5) - (std.f64.PI * 0.25) * (sx / sy)
+    }
+    let (s, c) = std.f64.sin_cos(theta)
+    (r * c, r * s)
+}
+
+/// Generates a primary ray from `anim` at `t_ns` with thin-lens DoF and shutter motion blur.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn camera_sample_ray(
+    anim: AnimatedCamera,
+    t_ns: u64,
+    shutter_ns: u64,
+    px: u64,
+    py: u64,
+    width: u64,
+    height: u64,
+    u_px: f64,
+    u_py: f64,
+    u_lens1: f64,
+    u_lens2: f64,
+    u_time: f64,
+) -> CameraRaySample {
+    let sub_t = shutter_sample_time(t_ns, shutter_ns, u_time)
+    let cam = camera_eval_at(anim, sub_t)
+
+    let w_dir = blooddotdemo.scene3d.geom.vec3_normalise_or(
+        blooddotdemo.scene3d.geom.vec3_sub(cam.origin, cam.target),
+        blooddotdemo.scene3d.geom.vec3(0.0, 0.0, 1.0),
+    )
+    let u_dir = blooddotdemo.scene3d.geom.vec3_normalise_or(
+        blooddotdemo.scene3d.geom.vec3_cross(cam.up, w_dir),
+        blooddotdemo.scene3d.geom.vec3(1.0, 0.0, 0.0),
+    )
+    let v_dir = blooddotdemo.scene3d.geom.vec3_cross(w_dir, u_dir)
+
+    let theta = cam.vfov_deg * (std.f64.PI / 180.0)
+    let half_h = std.f64.tan(theta * 0.5)
+    let vp_h = 2.0 * half_h * cam.focus_dist
+    let vp_w = vp_h * cam.aspect
+
+    let horiz = blooddotdemo.scene3d.geom.vec3_scale(u_dir, vp_w)
+    let vert = blooddotdemo.scene3d.geom.vec3_scale(v_dir, vp_h)
+    let lower_left = blooddotdemo.scene3d.geom.vec3_sub(
+        blooddotdemo.scene3d.geom.vec3_sub(
+            blooddotdemo.scene3d.geom.vec3_sub(cam.origin, blooddotdemo.scene3d.geom.vec3_scale(horiz, 0.5)),
+            blooddotdemo.scene3d.geom.vec3_scale(vert, 0.5),
+        ),
+        blooddotdemo.scene3d.geom.vec3_scale(w_dir, cam.focus_dist),
+    )
+
+    let w_f = if width > 0 { width.to_f64() } else { 1.0 }
+    let h_f = if height > 0 { height.to_f64() } else { 1.0 }
+    let s = (px.to_f64() + clamp_unit(u_px)) / w_f
+    // Image y=0 is top row; flip vertical coordinate to +v upward.
+    let t = 1.0 - (py.to_f64() + clamp_unit(u_py)) / h_f
+
+    let p_focus = blooddotdemo.scene3d.geom.vec3_add(
+        lower_left,
+        blooddotdemo.scene3d.geom.vec3_add(
+            blooddotdemo.scene3d.geom.vec3_scale(horiz, s),
+            blooddotdemo.scene3d.geom.vec3_scale(vert, t),
+        ),
+    )
+
+    let lens_r = cam.aperture * 0.5
+    let ray_origin = if lens_r > 1.0e-8 {
+        let (dx, dy) = sample_concentric_disk(u_lens1, u_lens2)
+        blooddotdemo.scene3d.geom.vec3_add(
+            cam.origin,
+            blooddotdemo.scene3d.geom.vec3_add(
+                blooddotdemo.scene3d.geom.vec3_scale(u_dir, dx * lens_r),
+                blooddotdemo.scene3d.geom.vec3_scale(v_dir, dy * lens_r),
+            ),
+        )
+    } else {
+        cam.origin
+    }
+
+    let ray_dir = blooddotdemo.scene3d.geom.vec3_normalise_or(
+        blooddotdemo.scene3d.geom.vec3_sub(p_focus, ray_origin),
+        blooddotdemo.scene3d.geom.vec3_neg(w_dir),
+    )
+    CameraRaySample {
+        ray: blooddotdemo.scene3d.geom.ray_new(ray_origin, ray_dir, 1.0e-4, 1.0e12),
+        subframe_t_ns: sub_t,
+    }
+}
