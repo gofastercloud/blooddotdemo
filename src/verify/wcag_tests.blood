@@ -1,0 +1,232 @@
+/// Unit tests for WCAG 2.3.1 flash safety analyser and unified CPU verifier (`verify_frames`).
+namespace blooddotdemo.verify
+
+fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= tol
+}
+
+fn lum_sample(frame_index: u64, t_ns: u64, luminance: f64) -> FrameLuminanceSample {
+    FrameLuminanceSample.from_luminance(frame_index, t_ns, luminance)
+}
+
+fn srgb_sample(frame_index: u64, t_ns: u64, r: f64, g: f64, b: f64) -> FrameLuminanceSample {
+    FrameLuminanceSample.from_srgb(frame_index, t_ns, r, g, b)
+}
+
+fn linear_sample(frame_index: u64, t_ns: u64, r: f64, g: f64, b: f64) -> FrameLuminanceSample {
+    FrameLuminanceSample.from_linear(frame_index, t_ns, r, g, b)
+}
+
+test "relative luminance matches WCAG 2.3.1 reference values" {
+    assert(approx_eq(relative_luminance_srgb_u8(0u8, 0u8, 0u8), 0.0, 0.0001))
+    assert(approx_eq(relative_luminance_srgb_u8(255u8, 255u8, 255u8), 1.0, 0.0001))
+    assert(approx_eq(relative_luminance_srgb(1.0, 0.0, 0.0), 0.2126, 0.0001))
+    assert(approx_eq(relative_luminance_srgb(0.0, 1.0, 0.0), 0.7152, 0.0001))
+    assert(approx_eq(relative_luminance_srgb(0.0, 0.0, 1.0), 0.0722, 0.0001))
+    // Mid-grey sRGB 0.5 -> linear ~0.214041
+    assert(approx_eq(relative_luminance_srgb(0.5, 0.5, 0.5), 0.214041, 0.0005))
+}
+
+test "2 opposing general flashes within 1 second pass CLEAN" {
+    // Cycle 1: 0 -> 100ms -> 200ms; Cycle 2: 400ms -> 500ms -> 600ms
+    let samples: Vec<FrameLuminanceSample> = [
+        lum_sample(0, 0, 0.05),
+        lum_sample(1, 100_000_000, 0.85),
+        lum_sample(2, 200_000_000, 0.05),
+        lum_sample(3, 400_000_000, 0.85),
+        lum_sample(4, 500_000_000, 0.05),
+    ]
+    let report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(report.status == "CLEAN")
+    assert(report.error_count == 0)
+    assert(report.defects.is_empty())
+}
+
+test "3 opposing general flashes within 1 second fail with WcagFlash" {
+    // 3 full flash pairs at 200ms, 500ms, 800ms (all within 1_000_000_000 ns)
+    let samples: Vec<FrameLuminanceSample> = [
+        lum_sample(0, 0, 0.05),
+        lum_sample(1, 100_000_000, 0.90),
+        lum_sample(2, 200_000_000, 0.05),
+        lum_sample(3, 350_000_000, 0.90),
+        lum_sample(4, 500_000_000, 0.05),
+        lum_sample(5, 650_000_000, 0.90),
+        lum_sample(6, 800_000_000, 0.05),
+    ]
+    let report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(report.status == "FAILED")
+    assert(report.error_count == 1)
+    assert(report.defects.len() == 1)
+    assert(report.defects[0].kind == .WcagFlash)
+    assert(report.defects[0].severity == .Error)
+    assert(report.defects[0].frame_index == 6)
+    assert(report.defects[0].t_ns == 800_000_000)
+}
+
+test "high-luminance transitions where darker state >= 0.8 are exempt" {
+    // Delta is 0.15 >= 0.1, but darker state is 0.82 >= 0.8 -> WCAG exempt.
+    let samples: Vec<FrameLuminanceSample> = [
+        lum_sample(0, 0, 0.82),
+        lum_sample(1, 100_000_000, 0.97),
+        lum_sample(2, 200_000_000, 0.82),
+        lum_sample(3, 300_000_000, 0.97),
+        lum_sample(4, 400_000_000, 0.82),
+        lum_sample(5, 500_000_000, 0.97),
+        lum_sample(6, 600_000_000, 0.82),
+    ]
+    let report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(report.status == "CLEAN")
+    assert(report.error_count == 0)
+    assert(report.defects.is_empty())
+}
+
+test "saturated-red flashes fail even when luminance delta is below 0.1" {
+    // Linear (0.1, 0, 0) has L = 0.02126 (< 0.1 delta vs black),
+    // R/(R+G+B) = 1.0 >= 0.8, and (R-G-B)*320 = 32.0 >= 20.0.
+    let samples: Vec<FrameLuminanceSample> = [
+        linear_sample(0, 0, 0.0, 0.0, 0.0),
+        linear_sample(1, 100_000_000, 0.1, 0.0, 0.0),
+        linear_sample(2, 200_000_000, 0.0, 0.0, 0.0),
+        linear_sample(3, 300_000_000, 0.1, 0.0, 0.0),
+        linear_sample(4, 400_000_000, 0.0, 0.0, 0.0),
+        linear_sample(5, 500_000_000, 0.1, 0.0, 0.0),
+        linear_sample(6, 600_000_000, 0.0, 0.0, 0.0),
+    ]
+    let report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(report.status == "FAILED")
+    assert(report.error_count == 1)
+    assert(report.defects[0].kind == .WcagFlash)
+    assert(report.defects[0].severity == .Error)
+}
+
+test "mixed FPS windows (24/30/60/120 FPS) enforce 1-second nanosecond boundary" {
+    // 2 flashes in [0, 0.5s) at 24 FPS (~41.67ms), then 2 flashes in [1.0s, 1.5s) at 120 FPS (~8.33ms).
+    // Each 1-second window has <= 2 flashes -> CLEAN.
+    let samples: Vec<FrameLuminanceSample> = [
+        // 24 FPS segment: flashes complete at t=83_333_333 and t=250_000_000
+        lum_sample(0, 0, 0.05),
+        lum_sample(1, 41_666_667, 0.90),
+        lum_sample(2, 83_333_333, 0.05),
+        lum_sample(3, 166_666_667, 0.90),
+        lum_sample(4, 250_000_000, 0.05),
+        // Hold through 30/60 FPS transition until t=1_100_000_000
+        lum_sample(5, 500_000_000, 0.05),
+        lum_sample(6, 1_100_000_000, 0.05),
+        // 120 FPS segment: multi-frame ramp + flash completing at 1_133_333_333 and 1_300_000_000
+        lum_sample(7, 1_108_333_333, 0.08),
+        lum_sample(8, 1_116_666_667, 0.50),
+        lum_sample(9, 1_125_000_000, 0.90),
+        lum_sample(10, 1_133_333_333, 0.05),
+        lum_sample(11, 1_283_333_333, 0.90),
+        lum_sample(12, 1_300_000_000, 0.05),
+    ]
+    let clean_report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(clean_report.status == "CLEAN")
+    assert(clean_report.error_count == 0)
+
+    // Adding a 3rd flash at 120 FPS (t=1_400_000_000) within 1s of 1_133_333_333 must FAIL.
+    samples.push(lum_sample(13, 1_383_333_333, 0.90))
+    samples.push(lum_sample(14, 1_400_000_000, 0.05))
+    let fail_report = verify_wcag_flash(samples, VerifyConfig.default())
+    assert(fail_report.status == "FAILED")
+    assert(fail_report.error_count == 1)
+    assert(fail_report.defects[0].kind == .WcagFlash)
+}
+
+test "verify_frames aggregates layout, pacing, transition, and WCAG flash passes" {
+    let f0 = LayoutSnapshot {
+        frame_index: 0,
+        t_ns: 0,
+        viewport_w: 1920,
+        viewport_h: 1080,
+        scene_id: "intro",
+        boxes: [
+            LayoutBox {
+                id: "headline",
+                kind: .Text,
+                parent_id: .None,
+                group_id: .None,
+                bounds: BoxBounds { min_x: 200.0, min_y: 120.0, max_x: 800.0, max_y: 220.0 },
+            },
+        ],
+        visual_hash: .None,
+    }
+    let f1 = LayoutSnapshot {
+        frame_index: 1,
+        t_ns: 500_000_000,
+        viewport_w: 1920,
+        viewport_h: 1080,
+        scene_id: "intro",
+        boxes: [
+            LayoutBox {
+                id: "headline",
+                kind: .Text,
+                parent_id: .None,
+                group_id: .None,
+                bounds: BoxBounds { min_x: 210.0, min_y: 120.0, max_x: 810.0, max_y: 220.0 },
+            },
+        ],
+        visual_hash: .None,
+    }
+    let tl = blooddotdemo.timeline.Timeline {
+        fps: 60,
+        bpm: 120,
+        scenes: [
+            blooddotdemo.timeline.SceneEntry {
+                id: "intro",
+                duration_ns: 2_000_000_000,
+                hold_duration_ns: 500_000_000,
+                transition_in_kind: .Dissolve,
+                transition_in_ns: 500_000_000,
+            },
+        ],
+        beat_markers: [],
+        cues: [],
+    }
+    let clean_lums: Vec<FrameLuminanceSample> = [
+        srgb_sample(0, 0, 0.1, 0.1, 0.1),
+        srgb_sample(1, 500_000_000, 0.2, 0.2, 0.2),
+    ]
+    let clean_report = verify_frames([f0, f1], clean_lums, .Some(tl.clone()), VerifyConfig.default())
+    assert(clean_report.status == "CLEAN")
+    assert(clean_report.total_frames == 2)
+    assert(clean_report.error_count == 0)
+    assert(clean_report.warning_count == 0)
+    assert(clean_report.defects.is_empty())
+
+    // Now combine a layout overflow defect with a WCAG flash defect in one pass.
+    let bad_snap = LayoutSnapshot {
+        frame_index: 0,
+        t_ns: 0,
+        viewport_w: 1920,
+        viewport_h: 1080,
+        scene_id: "intro",
+        boxes: [
+            LayoutBox {
+                id: "overflow",
+                kind: .Text,
+                parent_id: .None,
+                group_id: .None,
+                bounds: BoxBounds { min_x: 1800.0, min_y: 120.0, max_x: 1960.0, max_y: 220.0 },
+            },
+        ],
+        visual_hash: .None,
+    }
+    let flash_lums: Vec<FrameLuminanceSample> = [
+        lum_sample(0, 0, 0.05),
+        lum_sample(1, 100_000_000, 0.90),
+        lum_sample(2, 200_000_000, 0.05),
+        lum_sample(3, 300_000_000, 0.90),
+        lum_sample(4, 400_000_000, 0.05),
+        lum_sample(5, 500_000_000, 0.90),
+        lum_sample(6, 600_000_000, 0.05),
+    ]
+    let combined = verify_frames([bad_snap], flash_lums, .Some(tl), VerifyConfig.default())
+    assert(combined.status == "FAILED")
+    assert(combined.total_frames == 7)
+    assert(combined.error_count == 2)
+    assert(combined.defects.len() == 2)
+    assert(combined.defects[0].kind == .CanvasOverflow)
+    assert(combined.defects[1].kind == .WcagFlash)
+}

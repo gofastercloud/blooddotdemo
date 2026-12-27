@@ -31,6 +31,7 @@ pub enum DefectKind {
     DeadAir,
     TransitionOverlap,
     TransitionExceedsScene,
+    WcagFlash,
 }
 
 /// Role of a `LayoutBox` within a frame snapshot.
