@@ -1,0 +1,513 @@
+/// Deterministic offline VT-replay and session runner unit test suite.
+///
+/// Exports zero `pub` items and verifies 16-colour, 256-colour, and 24-bit
+/// TrueColor SGR sequences, text attributes, CSI cursor movement and erase
+/// operations, `Hide`/`Show` gating, pure `snapshot_at` lookups, and
+/// fail-closed `cwd`/`env`/timeout validation with zero live-shell flakiness.
+namespace blooddotdemo
+
+priv fn bytes_of_str_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn out_event(t_ns: u64, s: str) -> VtStreamEvent {
+    .Output { t_ns: t_ns, bytes: bytes_of_str_vec(s) }
+}
+
+priv fn cp(c: u32) -> u32 {
+    c
+}
+
+priv fn make_test_config(cwd: str, env: Map<str, str>) -> TerminalSessionConfig {
+    TerminalSessionConfig {
+        cols: 40,
+        rows: 10,
+        cwd: cwd.clone(),
+        env: env.clone(),
+        step_timeout_ns: 2_000_000_000,
+        total_timeout_ns: 10_000_000_000,
+        seed: 123,
+        cadence: .Smooth,
+    }
+}
+
+test "sgr 16-colour, 256-colour, 24-bit truecolor, and attributes" {
+    let seq = "\x1b[1;3;4;7;31;42mA\x1b[91;104mB\x1b[22;23;24;27;38;5;208;48;5;234mC\x1b[38;2;12;34;56;48;2;200;210;220mD\x1b[0mE"
+
+    let rec = record_vt_stream(40, 10, [out_event(100, seq)])?
+    let .Some(snap) = snapshot_at(rec, 100) else {
+        assert(false)
+        return
+    }
+
+    let .Some(a) = TerminalSnapshot.cell_at(snap, 0, 0) else {
+        assert(false)
+        return
+    }
+    assert(a.codepoint == cp('A'))
+    assert(a.attr.bold && a.attr.italic && a.attr.underline && a.attr.inverse)
+    assert(a.fg == TerminalColor.Indexed { index: 1 })
+    assert(a.bg == TerminalColor.Indexed { index: 2 })
+
+    let .Some(b) = TerminalSnapshot.cell_at(snap, 1, 0) else {
+        assert(false)
+        return
+    }
+    assert(b.codepoint == cp('B'))
+    assert(b.fg == TerminalColor.Indexed { index: 9 })
+    assert(b.bg == TerminalColor.Indexed { index: 12 })
+
+    let .Some(c) = TerminalSnapshot.cell_at(snap, 2, 0) else {
+        assert(false)
+        return
+    }
+    assert(c.codepoint == cp('C'))
+    assert(!c.attr.bold && !c.attr.italic && !c.attr.underline && !c.attr.inverse)
+    assert(c.fg == TerminalColor.Indexed { index: 208 })
+    assert(c.bg == TerminalColor.Indexed { index: 234 })
+
+    let .Some(d) = TerminalSnapshot.cell_at(snap, 3, 0) else {
+        assert(false)
+        return
+    }
+    assert(d.codepoint == cp('D'))
+    assert(d.fg == TerminalColor.Rgb { r: 12, g: 34, b: 56 })
+    assert(d.bg == TerminalColor.Rgb { r: 200, g: 210, b: 220 })
+
+    let .Some(e) = TerminalSnapshot.cell_at(snap, 4, 0) else {
+        assert(false)
+        return
+    }
+    assert(e.codepoint == cp('E'))
+    assert(e.fg == TerminalColor.Default && e.bg == TerminalColor.Default)
+    assert(e.attr == CellAttr.none())
+}
+
+test "csi cursor movement, cr/lf, and erase display/line operations" {
+    let events: Vec<VtStreamEvent> = [
+        out_event(10, "ABCDE\r\nFGHIJ"),
+        // Move to row 1 col 3 (1-based) -> (2, 0), overwrite 'X', then move down/right/up/left.
+        out_event(20, "\x1b[1;3HX\x1b[1B\x1b[1CY\x1b[1A\x1b[2DZ"),
+        // Erase from cursor to end of line 0, then move to (2, 2) via 'f' and erase to end of display.
+        out_event(30, "\x1b[1;4H\x1b[0K\x1b[2;3f\x1b[0J"),
+    ]
+    let rec = record_vt_stream(20, 4, events)?
+
+    let .Some(s20) = snapshot_at(rec, 20) else {
+        assert(false)
+        return
+    }
+    let .Some(c_x) = TerminalSnapshot.cell_at(s20, 2, 0) else {
+        assert(false)
+        return
+    }
+    assert(c_x.codepoint == cp('X'))
+    let .Some(c_y) = TerminalSnapshot.cell_at(s20, 4, 1) else {
+        assert(false)
+        return
+    }
+    assert(c_y.codepoint == cp('Y'))
+    let .Some(c_z) = TerminalSnapshot.cell_at(s20, 3, 0) else {
+        assert(false)
+        return
+    }
+    assert(c_z.codepoint == cp('Z'))
+
+    let .Some(s30) = snapshot_at(rec, 30) else {
+        assert(false)
+        return
+    }
+    // Line 0 cols 0..=2 preserved ('A', 'B', 'X'), cols >= 3 erased by CSI 0 K.
+    let .Some(kept) = TerminalSnapshot.cell_at(s30, 2, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(erased_k) = TerminalSnapshot.cell_at(s30, 3, 0) else {
+        assert(false)
+        return
+    }
+    assert(kept.codepoint == cp('X'))
+    assert(erased_k.codepoint == 0x20)
+
+    // Line 1 cols 0..=1 preserved ('F', 'G'), cols >= 2 erased by CSI 0 J.
+    let .Some(kept_l1) = TerminalSnapshot.cell_at(s30, 1, 1) else {
+        assert(false)
+        return
+    }
+    let .Some(erased_j) = TerminalSnapshot.cell_at(s30, 2, 1) else {
+        assert(false)
+        return
+    }
+    assert(kept_l1.codepoint == cp('G'))
+    assert(erased_j.codepoint == 0x20)
+}
+
+test "hide/show visibility gating and pure snapshot_at evaluation order" {
+    let events: Vec<VtStreamEvent> = [
+        out_event(100_000_000, "public"),
+        .Hide { t_ns: 200_000_000 },
+        out_event(250_000_000, "\r\nsecret"),
+        .Show { t_ns: 400_000_000 },
+        out_event(500_000_000, "\r\nready"),
+    ]
+    let rec = record_vt_stream(40, 6, events)?
+
+    let .Some(s0) = snapshot_at(rec, 0) else {
+        assert(false)
+        return
+    }
+    assert(!s0.hidden)
+
+    let .Some(s_mid_hidden) = snapshot_at(rec, 300_000_000) else {
+        assert(false)
+        return
+    }
+    assert(s_mid_hidden.hidden)
+    assert(s_mid_hidden.t_ns == 250_000_000)
+
+    let .Some(s_shown) = snapshot_at(rec, 450_000_000) else {
+        assert(false)
+        return
+    }
+    assert(!s_shown.hidden)
+    assert(s_shown.t_ns == 400_000_000)
+
+    // Out-of-order lookups return bit-identical snapshots.
+    let .Some(s_late) = snapshot_at(rec, 999_999_999) else {
+        assert(false)
+        return
+    }
+    let .Some(s_mid_again) = snapshot_at(rec, 300_000_000) else {
+        assert(false)
+        return
+    }
+    assert(s_late.t_ns == 500_000_000)
+    assert(!s_late.hidden)
+    assert(s_mid_again == s_mid_hidden)
+
+    // Empty recording returns .None.
+    let empty_rec = TerminalRecording {
+        cols: 40,
+        rows: 6,
+        total_duration_ns: 0,
+        snapshots: [],
+    }
+    assert(snapshot_at(empty_rec, 0).is_none())
+}
+
+test "split utf8 chunks across events and scrollback eviction" {
+    // Split 'λ' (0xCE 0xBB) across two consecutive output chunks.
+    let c1: VtStreamEvent = .Output { t_ns: 10, bytes: [0xce] }
+    let c2: VtStreamEvent = .Output { t_ns: 20, bytes: [0xbb] }
+    let rec = record_vt_stream(20, 4, [c1, c2])?
+    let .Some(snap) = snapshot_at(rec, 20) else {
+        assert(false)
+        return
+    }
+    let .Some(cell) = TerminalSnapshot.cell_at(snap, 0, 0) else {
+        assert(false)
+        return
+    }
+    assert(cell.codepoint == 0x03bb)
+
+    // Scroll past 4 rows: line 0 becomes "L2", line 3 becomes "L5".
+    let scroll_rec = record_vt_stream(20, 4, [
+        out_event(10, "L1\r\nL2\r\nL3\r\nL4\r\nL5"),
+    ])?
+    let .Some(scrolled) = snapshot_at(scroll_rec, 10) else {
+        assert(false)
+        return
+    }
+    let .Some(top) = TerminalSnapshot.cell_at(scrolled, 1, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(bottom) = TerminalSnapshot.cell_at(scrolled, 1, 3) else {
+        assert(false)
+        return
+    }
+    assert(top.codepoint == cp('2'))
+    assert(bottom.codepoint == cp('5'))
+}
+
+test "fail-closed cwd, env allowlist, and timeout validation" {
+    let env: Map<str, str> = Map.new()
+    env.insert("TERM", "xterm-256color")
+    let cfg = make_test_config("/tmp", env)
+
+    let cmd = build_session_command("/bin/echo", ["hello"], cfg)?
+    assert(cmd.cwd == "/tmp")
+    assert(cmd.timeout_ns == cfg.total_timeout_ns)
+    let .Some(env_list) = cmd.env else {
+        assert(false)
+        return
+    }
+    assert(env_list.len() == 1)
+    assert(env_list[0] == "TERM=xterm-256color")
+
+    // Empty env still sets .Some([]) to clear ambient host environment.
+    let empty_env_cfg = make_test_config("/tmp", Map.new())
+    let clean_cmd = build_session_command("/bin/true", [], empty_env_cfg)?
+    let .Some(clean_list) = clean_cmd.env else {
+        assert(false)
+        return
+    }
+    assert(clean_list.is_empty())
+
+    // Invalid program, cwd, env key, and step timeout are rejected fail-closed.
+    let bad_prog = try build_session_command("  ", [], cfg)
+    assert(bad_prog.is_err())
+
+    let bad_cwd_cfg = make_test_config("", env)
+    let bad_cwd = try build_session_command("/bin/echo", [], bad_cwd_cfg)
+    assert(bad_cwd.is_err())
+
+    let bad_env: Map<str, str> = Map.new()
+    bad_env.insert("BAD=KEY", "1")
+    let bad_env_cfg = make_test_config("/tmp", bad_env)
+    let r_env = try build_session_command("/bin/echo", [], bad_env_cfg)
+    assert(r_env.is_err())
+
+    let bad_wait: Vec<TerminalStep> = [
+        .Wait { pattern: "never", timeout_ns: cfg.step_timeout_ns + 1 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let r_wait = try run_pty_session("/bin/true", [], cfg, bad_wait)
+        assert(r_wait.is_err())
+    }
+}
+
+priv fn snapshot_row_text(snap: TerminalSnapshot, row: u32) -> str {
+    let out = ""
+    for col in 0..snap.cols {
+        let .Some(cell) = TerminalSnapshot.cell_at(snap, col, row) else {
+            continue
+        }
+        if cell.codepoint >= 0x20 && cell.codepoint <= 0x7e {
+            let b: Vec<u8> = [cell.codepoint.to_u8()]
+            let s = std.text.from_utf8(b) catch {
+                Malformed => "?",
+            }
+            out.push(s)
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+priv fn snapshot_contains(snap: TerminalSnapshot, needle: str) -> bool {
+    for row in 0..snap.rows {
+        if snapshot_row_text(snap, row).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "utf8 decoder rejects overlong, surrogate, and out-of-range sequences" {
+    let bad_chunks: VtStreamEvent = .Output {
+        t_ns: 10,
+        bytes: [
+            // Overlong 2-byte NUL (0xC0 0x80) -> U+FFFD
+            0xc0, 0x80,
+            // Overlong 3-byte '/' (0xE0 0x80 0xAF) -> U+FFFD
+            0xe0, 0x80, 0xaf,
+            // Overlong 4-byte '/' (0xF0 0x80 0x80 0xAF) -> U+FFFD
+            0xf0, 0x80, 0x80, 0xaf,
+            // UTF-16 surrogates U+D800 (0xED 0xA0 0x80) and U+DFFF (0xED 0xBF 0xBF) -> U+FFFD
+            0xed, 0xa0, 0x80,
+            0xed, 0xbf, 0xbf,
+            // Above U+10FFFF: U+110000 (0xF4 0x90 0x80 0x80) -> U+FFFD
+            0xf4, 0x90, 0x80, 0x80,
+            // Valid boundary codepoints: U+0080, U+0800, U+10FFFF
+            0xc2, 0x80,
+            0xe0, 0xa0, 0x80,
+            0xf4, 0x8f, 0xbf, 0xbf,
+        ],
+    }
+    let rec = record_vt_stream(20, 4, [bad_chunks])?
+    let .Some(snap) = snapshot_at(rec, 10) else {
+        assert(false)
+        return
+    }
+    for col in 0..6 {
+        let .Some(cell) = TerminalSnapshot.cell_at(snap, col.to_u32(), 0) else {
+            assert(false)
+            return
+        }
+        assert(cell.codepoint == 0xfffd)
+    }
+    let .Some(c6) = TerminalSnapshot.cell_at(snap, 6, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(c7) = TerminalSnapshot.cell_at(snap, 7, 0) else {
+        assert(false)
+        return
+    }
+    let .Some(c8) = TerminalSnapshot.cell_at(snap, 8, 0) else {
+        assert(false)
+        return
+    }
+    assert(c6.codepoint == 0x0080)
+    assert(c7.codepoint == 0x0800)
+    assert(c8.codepoint == 0x10ffff)
+}
+
+test "pty session spawns real tty with cols/rows and allowlisted env" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    env.insert("ALLOW_CHECK", "blood_pty")
+    let cfg = TerminalSessionConfig {
+        cols: 52,
+        rows: 14,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 2_000_000_000,
+        total_timeout_ns: 5_000_000_000,
+        seed: 7,
+        cadence: .Brisk,
+    }
+    let steps: Vec<TerminalStep> = [
+        .Wait { pattern: "TTY_OK", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "stty size; echo ENV=$$ALLOW_CHECK:$$HOME; test -t 0 && echo TTY_OK",
+            ],
+            cfg,
+            steps,
+        )?
+        assert(res.exit == .Code { code: 0 })
+        let .Some(snap) = snapshot_at(res.recording, res.recording.total_duration_ns) else {
+            assert(false)
+            return
+        }
+        assert(snapshot_contains(snap, "14 52"))
+        assert(snapshot_contains(snap, "ENV=blood_pty:"))
+        assert(snapshot_contains(snap, "TTY_OK"))
+    }
+}
+
+test "pty wait consumes matched output and does not match stale prompts" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    let cfg = make_test_config("/tmp", env)
+
+    // Positive: two identical "PROMPT>" markers separated by input/output both succeed.
+    let steps_ok: Vec<TerminalStep> = [
+        .Wait { pattern: "PROMPT>", timeout_ns: 2_000_000_000 },
+        .Type { text: "alpha" },
+        .Enter,
+        .Wait { pattern: "PROMPT>", timeout_ns: 2_000_000_000 },
+        .Hide,
+        .Type { text: "beta" },
+        .Enter,
+        .Pause { duration_ns: 25_000_000 },
+        .Show,
+        .Wait { pattern: "DONE:beta", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "printf 'PROMPT>'; read a; printf 'GOT:%s\\nPROMPT>' \"$$a\"; read b; printf 'DONE:%s\\n' \"$$b\"",
+            ],
+            cfg,
+            steps_ok,
+        )?
+        assert(res.exit == .Code { code: 0 })
+        let .Some(snap) = snapshot_at(res.recording, res.recording.total_duration_ns) else {
+            assert(false)
+            return
+        }
+        assert(!snap.hidden)
+        assert(snapshot_contains(snap, "GOT:alpha"))
+        assert(snapshot_contains(snap, "DONE:beta"))
+    }
+
+    // Negative: a second Wait for "PROMPT>" must time out instead of matching the first one.
+    let short_cfg = TerminalSessionConfig {
+        cols: 40,
+        rows: 10,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 80_000_000,
+        total_timeout_ns: 1_000_000_000,
+        seed: 1,
+        cadence: .Brisk,
+    }
+    let steps_stale: Vec<TerminalStep> = [
+        .Wait { pattern: "PROMPT>", timeout_ns: 80_000_000 },
+        .Wait { pattern: "PROMPT>", timeout_ns: 50_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let timer = std.time.Timer.start()
+        let res = try run_pty_session(
+            "/bin/sh",
+            ["-c", "printf 'PROMPT>'; sleep 2"],
+            short_cfg,
+            steps_stale,
+        )
+        let elapsed = timer.elapsed_ns()
+        assert(elapsed < 1_000_000_000)
+        assert(res is .Err(.StepTimedOut { step_index: 1, pattern: _ }))
+    }
+}
+
+test "pty keystroke cadence pacing holds despite early echo and handles large wait tail" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin:/usr/bin")
+    let cfg = TerminalSessionConfig {
+        cols: 80,
+        rows: 24,
+        cwd: "/tmp",
+        env: env,
+        step_timeout_ns: 2_000_000_000,
+        total_timeout_ns: 5_000_000_000,
+        seed: 9,
+        cadence: .Smooth,
+    }
+    // 5 keystrokes ('a','b','c','d', Enter) at .Smooth (~42ms each -> ~200ms).
+    // Even though the PTY echoes each character immediately, send_next_keystroke
+    // must wait the full cadence delta between keystrokes.
+    let steps: Vec<TerminalStep> = [
+        .Type { text: "abcd" },
+        .Enter,
+        .Wait { pattern: "READ:abcd", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let timer = std.time.Timer.start()
+        let res = run_pty_session(
+            "/bin/sh",
+            ["-c", "read line; printf 'READ:%s\\n' \"$$line\""],
+            cfg,
+            steps,
+        )?
+        let elapsed = timer.elapsed_ns()
+        assert(res.exit == .Code { code: 0 })
+        assert(elapsed >= 120_000_000)
+    }
+
+    // Large output (> 64 KiB MAX_WAIT_TAIL_BYTES) followed by marker exercises tail trimming.
+    let tail_steps: Vec<TerminalStep> = [
+        .Wait { pattern: "TAIL_END_MARKER", timeout_ns: 2_000_000_000 },
+    ]
+    provide { std.sys.Host, PtyFfi } {
+        let res = run_pty_session(
+            "/bin/sh",
+            [
+                "-c",
+                "head -c 70000 /dev/zero | tr '\\0' 'x'; printf '\\nTAIL_END_MARKER\\n'",
+            ],
+            cfg,
+            tail_steps,
+        )?
+        assert(res.exit == .Code { code: 0 })
+    }
+}

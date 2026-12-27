@@ -1,0 +1,553 @@
+/// Deterministic pure-Blood VT100/ANSI SGR state-machine recorder.
+///
+/// Consumes timestamped raw ANSI/VT byte chunks and `Hide`/`Show` markers
+/// into a virtual cell grid and emits a deterministic `TerminalRecording`
+/// without spawning any shell or reading any wall-clock.
+namespace blooddotdemo
+
+/// Maximum CSI parameter buffer length to prevent unbounded accumulation.
+priv const MAX_CSI_BYTES: u64 = 64
+
+/// Timestamped input event fed to `record_vt_stream`.
+@derive(Eq)
+pub enum VtStreamEvent {
+    Output { t_ns: u64, bytes: Vec<u8> },
+    Hide { t_ns: u64 },
+    Show { t_ns: u64 },
+}
+
+@derive(Copy, Eq)
+enum ParseState {
+    Ground,
+    Escape,
+    CsiEntry,
+    OscString,
+    OscEscape,
+    Charset,
+}
+
+struct VtMachine {
+    cols: u32,
+    rows: u32,
+    cells: Vec<TerminalCell>,
+    cursor: TerminalCursor,
+    saved_col: u32,
+    saved_row: u32,
+    pending_wrap: bool,
+    fg: TerminalColor,
+    bg: TerminalColor,
+    attr: CellAttr,
+    hidden: bool,
+    state: ParseState,
+    csi_buf: Vec<u8>,
+    utf8_buf: Vec<u8>,
+    utf8_expected: u64,
+}
+
+priv fn new_vt_machine(cols: u32, rows: u32) -> VtMachine {
+    let total = cols.to_u64() * rows.to_u64()
+    let cells = Vec.filled(total, TerminalCell.blank())
+    VtMachine {
+        cols: cols,
+        rows: rows,
+        cells: cells,
+        cursor: TerminalCursor { col: 0, row: 0, visible: true },
+        saved_col: 0,
+        saved_row: 0,
+        pending_wrap: false,
+        fg: .Default,
+        bg: .Default,
+        attr: CellAttr.none(),
+        hidden: false,
+        state: .Ground,
+        csi_buf: [],
+        utf8_buf: [],
+        utf8_expected: 0,
+    }
+}
+
+priv fn cell_index(m: VtMachine, col: u32, row: u32) -> u64 {
+    row.to_u64() * m.cols.to_u64() + col.to_u64()
+}
+
+priv fn clear_range(mut m: VtMachine, start_idx: u64, end_idx: u64) {
+    let blank = TerminalCell.blank_with_bg(m.bg)
+    let limit = m.cells.len()
+    let hi = if end_idx > limit { limit } else { end_idx }
+    for idx in start_idx..hi {
+        m.cells[idx] = blank
+    }
+}
+
+priv fn scroll_up_one(mut m: VtMachine) {
+    let cols_u64 = m.cols.to_u64()
+    let total = m.cells.len()
+    if total <= cols_u64 {
+        clear_range(mut m, 0, total)
+        return
+    }
+    let movable = total - cols_u64
+    for i in 0..movable {
+        m.cells[i] = m.cells[i + cols_u64]
+    }
+    clear_range(mut m, movable, total)
+}
+
+priv fn line_feed(mut m: VtMachine) {
+    m.pending_wrap = false
+    if m.cursor.row + 1 >= m.rows {
+        scroll_up_one(mut m)
+        m.cursor.row = m.rows - 1
+    } else {
+        m.cursor.row += 1
+    }
+}
+
+priv fn put_codepoint(mut m: VtMachine, cp: u32) {
+    if m.pending_wrap {
+        m.cursor.col = 0
+        line_feed(mut m)
+    }
+    let idx = cell_index(m, m.cursor.col, m.cursor.row)
+    if idx < m.cells.len() {
+        m.cells[idx] = TerminalCell {
+            codepoint: cp,
+            fg: m.fg,
+            bg: m.bg,
+            attr: m.attr,
+        }
+    }
+    if m.cursor.col + 1 >= m.cols {
+        m.pending_wrap = true
+    } else {
+        m.cursor.col += 1
+    }
+}
+
+priv fn flush_invalid_utf8(mut m: VtMachine) {
+    if !m.utf8_buf.is_empty() {
+        m.utf8_buf.clear()
+        m.utf8_expected = 0
+        put_codepoint(mut m, 0xfffd)
+    }
+}
+
+priv fn decode_utf8_buf(buf: [u8]) -> u32 {
+    if buf.len() == 2 {
+        let b0 = buf[0]
+        let b1 = buf[1]
+        if b0 < 0xc2 || (b1 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x1f).to_u32() << 6) | (b1 & 0x3f).to_u32()
+        return if cp < 0x80 { 0xfffd } else { cp }
+    }
+    if buf.len() == 3 {
+        let b0 = buf[0]
+        let b1 = buf[1]
+        let b2 = buf[2]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x0f).to_u32() << 12) | ((b1 & 0x3f).to_u32() << 6) | (b2 & 0x3f).to_u32()
+        if cp < 0x0800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return 0xfffd
+        }
+        return cp
+    }
+    if buf.len() == 4 {
+        let b0 = buf[0]
+        let b1 = buf[1]
+        let b2 = buf[2]
+        let b3 = buf[3]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return 0xfffd
+        }
+        let cp = ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3f).to_u32() << 12)
+            | ((b2 & 0x3f).to_u32() << 6)
+            | (b3 & 0x3f).to_u32()
+        if cp < 0x10000 || cp > 0x10ffff {
+            return 0xfffd
+        }
+        return cp
+    }
+    0xfffd
+}
+
+priv fn feed_ground_byte(mut m: VtMachine, b: u8) {
+    if b == 0x1b {
+        m.utf8_buf.clear()
+        m.utf8_expected = 0
+        m.state = .Escape
+        return
+    }
+
+    // Handle continuation bytes for an active multi-byte UTF-8 sequence.
+    if m.utf8_expected > 0 {
+        if (b & 0xc0) == 0x80 {
+            m.utf8_buf.push(b)
+            if m.utf8_buf.len() == m.utf8_expected {
+                let cp = decode_utf8_buf(m.utf8_buf)
+                m.utf8_buf.clear()
+                m.utf8_expected = 0
+                put_codepoint(mut m, cp)
+            }
+            return
+        }
+        flush_invalid_utf8(mut m)
+    }
+
+    if b == 0x0d {
+        m.cursor.col = 0
+        m.pending_wrap = false
+        return
+    }
+    if b == 0x0a {
+        line_feed(mut m)
+        return
+    }
+    if b == 0x08 {
+        m.pending_wrap = false
+        if m.cursor.col > 0 {
+            m.cursor.col -= 1
+        }
+        return
+    }
+    if b == 0x09 {
+        m.pending_wrap = false
+        let next_tab = ((m.cursor.col / 8) + 1) * 8
+        m.cursor.col = if next_tab >= m.cols { m.cols - 1 } else { next_tab }
+        return
+    }
+    if b < 0x20 || b == 0x7f {
+        return
+    }
+    if b < 0x80 {
+        put_codepoint(mut m, b.to_u32())
+        return
+    }
+    if (b & 0xe0) == 0xc0 {
+        m.utf8_buf.push(b)
+        m.utf8_expected = 2
+        return
+    }
+    if (b & 0xf0) == 0xe0 {
+        m.utf8_buf.push(b)
+        m.utf8_expected = 3
+        return
+    }
+    if (b & 0xf8) == 0xf0 {
+        m.utf8_buf.push(b)
+        m.utf8_expected = 4
+        return
+    }
+    put_codepoint(mut m, 0xfffd)
+}
+
+priv fn parse_csi_params(buf: [u8]) -> (bool, Vec<u32>) {
+    let is_private = !buf.is_empty() && buf[0] == '?'
+    let start: u64 = if is_private { 1 } else { 0 }
+    let params: Vec<u32> = []
+    if start >= buf.len() {
+        return (is_private, params)
+    }
+    let acc: u32 = 0
+    let has_digits = false
+    for i in start..buf.len() {
+        let b = buf[i]
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u32()
+            acc = if acc > 6553 { 65535 } else { acc * 10 + d }
+            has_digits = true
+        } else if b == ';' {
+            params.push(if has_digits { acc } else { 0 })
+            acc = 0
+            has_digits = false
+        }
+    }
+    params.push(if has_digits { acc } else { 0 })
+    (is_private, params)
+}
+
+priv fn csi_param_or(params: [u32], idx: u64, fallback: u32) -> u32 {
+    if idx >= params.len() {
+        return fallback
+    }
+    let v = params[idx]
+    if v == 0 { fallback } else { v }
+}
+
+priv fn apply_sgr(mut m: VtMachine, params: [u32]) {
+    if params.is_empty() {
+        m.fg = .Default
+        m.bg = .Default
+        m.attr = CellAttr.none()
+        return
+    }
+    let i: u64 = 0
+    while i < params.len() {
+        let p = params[i]
+        if p == 0 {
+            m.fg = .Default
+            m.bg = .Default
+            m.attr = CellAttr.none()
+        } else if p == 1 {
+            m.attr.bold = true
+        } else if p == 3 {
+            m.attr.italic = true
+        } else if p == 4 {
+            m.attr.underline = true
+        } else if p == 7 {
+            m.attr.inverse = true
+        } else if p == 22 {
+            m.attr.bold = false
+        } else if p == 23 {
+            m.attr.italic = false
+        } else if p == 24 {
+            m.attr.underline = false
+        } else if p == 27 {
+            m.attr.inverse = false
+        } else if p >= 30 && p <= 37 {
+            m.fg = .Indexed { index: (p - 30).to_u8() }
+        } else if p == 39 {
+            m.fg = .Default
+        } else if p >= 40 && p <= 47 {
+            m.bg = .Indexed { index: (p - 40).to_u8() }
+        } else if p == 49 {
+            m.bg = .Default
+        } else if p >= 90 && p <= 97 {
+            m.fg = .Indexed { index: (p - 90 + 8).to_u8() }
+        } else if p >= 100 && p <= 107 {
+            m.bg = .Indexed { index: (p - 100 + 8).to_u8() }
+        } else if p == 38 || p == 48 {
+            let is_fg = p == 38
+            if i + 2 < params.len() && params[i + 1] == 5 {
+                let idx_val = params[i + 2]
+                if idx_val <= 255 {
+                    let c = TerminalColor.Indexed { index: idx_val.to_u8() }
+                    if is_fg { m.fg = c } else { m.bg = c }
+                }
+                i += 2
+            } else if i + 4 < params.len() && params[i + 1] == 2 {
+                let r = params[i + 2]
+                let g = params[i + 3]
+                let b_val = params[i + 4]
+                if r <= 255 && g <= 255 && b_val <= 255 {
+                    let c = TerminalColor.Rgb {
+                        r: r.to_u8(),
+                        g: g.to_u8(),
+                        b: b_val.to_u8(),
+                    }
+                    if is_fg { m.fg = c } else { m.bg = c }
+                }
+                i += 4
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn dispatch_csi(mut m: VtMachine, final_byte: u8) {
+    let (is_private, params) = parse_csi_params(m.csi_buf)
+    if is_private {
+        if (final_byte == 'h' || final_byte == 'l') && !params.is_empty() && params[0] == 25 {
+            m.cursor.visible = final_byte == 'h'
+        }
+        return
+    }
+    if final_byte == 'A' {
+        let n = csi_param_or(params, 0, 1)
+        m.cursor.row = if n >= m.cursor.row { 0 } else { m.cursor.row - n }
+        m.pending_wrap = false
+    } else if final_byte == 'B' {
+        let n = csi_param_or(params, 0, 1)
+        let target = m.cursor.row + n
+        m.cursor.row = if target >= m.rows { m.rows - 1 } else { target }
+        m.pending_wrap = false
+    } else if final_byte == 'C' {
+        let n = csi_param_or(params, 0, 1)
+        let target = m.cursor.col + n
+        m.cursor.col = if target >= m.cols { m.cols - 1 } else { target }
+        m.pending_wrap = false
+    } else if final_byte == 'D' {
+        let n = csi_param_or(params, 0, 1)
+        m.cursor.col = if n >= m.cursor.col { 0 } else { m.cursor.col - n }
+        m.pending_wrap = false
+    } else if final_byte == 'G' {
+        let col1 = csi_param_or(params, 0, 1)
+        let col0 = col1 - 1
+        m.cursor.col = if col0 >= m.cols { m.cols - 1 } else { col0 }
+        m.pending_wrap = false
+    } else if final_byte == 'H' || final_byte == 'f' {
+        let row1 = csi_param_or(params, 0, 1)
+        let col1 = csi_param_or(params, 1, 1)
+        let row0 = row1 - 1
+        let col0 = col1 - 1
+        m.cursor.row = if row0 >= m.rows { m.rows - 1 } else { row0 }
+        m.cursor.col = if col0 >= m.cols { m.cols - 1 } else { col0 }
+        m.pending_wrap = false
+    } else if final_byte == 'J' {
+        let mode = if params.is_empty() { 0 } else { params[0] }
+        let cur = cell_index(m, m.cursor.col, m.cursor.row)
+        let total = m.cells.len()
+        if mode == 0 {
+            clear_range(mut m, cur, total)
+        } else if mode == 1 {
+            clear_range(mut m, 0, cur + 1)
+        } else if mode == 2 || mode == 3 {
+            clear_range(mut m, 0, total)
+        }
+    } else if final_byte == 'K' {
+        let mode = if params.is_empty() { 0 } else { params[0] }
+        let row_start = cell_index(m, 0, m.cursor.row)
+        let row_end = row_start + m.cols.to_u64()
+        let cur = cell_index(m, m.cursor.col, m.cursor.row)
+        if mode == 0 {
+            clear_range(mut m, cur, row_end)
+        } else if mode == 1 {
+            clear_range(mut m, row_start, cur + 1)
+        } else if mode == 2 {
+            clear_range(mut m, row_start, row_end)
+        }
+    } else if final_byte == 'm' {
+        apply_sgr(mut m, params)
+    }
+}
+
+priv fn feed_byte(mut m: VtMachine, b: u8) {
+    match m.state {
+        .Ground => {
+            feed_ground_byte(mut m, b)
+        },
+        .Escape => {
+            if b == '[' {
+                m.csi_buf.clear()
+                m.state = .CsiEntry
+            } else if b == ']' {
+                m.state = .OscString
+            } else if b == '(' || b == ')' {
+                m.state = .Charset
+            } else if b == '7' {
+                m.saved_col = m.cursor.col
+                m.saved_row = m.cursor.row
+                m.state = .Ground
+            } else if b == '8' {
+                m.cursor.col = if m.saved_col >= m.cols { m.cols - 1 } else { m.saved_col }
+                m.cursor.row = if m.saved_row >= m.rows { m.rows - 1 } else { m.saved_row }
+                m.pending_wrap = false
+                m.state = .Ground
+            } else {
+                m.state = .Ground
+            }
+        },
+        .CsiEntry => {
+            if b >= 0x30 && b <= 0x3f {
+                if m.csi_buf.len() < MAX_CSI_BYTES {
+                    m.csi_buf.push(b)
+                }
+            } else if b >= 0x20 && b <= 0x2f {
+                // Intermediate bytes ignored.
+            } else if b >= 0x40 && b <= 0x7e {
+                dispatch_csi(mut m, b)
+                m.state = .Ground
+            } else if b == 0x1b {
+                m.csi_buf.clear()
+                m.state = .Escape
+            } else {
+                m.state = .Ground
+            }
+        },
+        .OscString => {
+            if b == 0x07 {
+                m.state = .Ground
+            } else if b == 0x1b {
+                m.state = .OscEscape
+            }
+        },
+        .OscEscape => {
+            if b == '\\' {
+                m.state = .Ground
+            } else {
+                m.state = .OscString
+            }
+        },
+        .Charset => {
+            m.state = .Ground
+        },
+    }
+}
+
+priv fn capture_snapshot(m: VtMachine, t_ns: u64) -> TerminalSnapshot {
+    TerminalSnapshot {
+        t_ns: t_ns,
+        cols: m.cols,
+        rows: m.rows,
+        cells: m.cells.clone(),
+        cursor: m.cursor,
+        hidden: m.hidden,
+    }
+}
+
+priv fn push_snapshot(mut snapshots: Vec<TerminalSnapshot>, m: VtMachine, t_ns: u64) {
+    let snap = capture_snapshot(m, t_ns)
+    if !snapshots.is_empty() {
+        let last_idx = snapshots.len() - 1
+        if snapshots[last_idx].t_ns == t_ns {
+            snapshots[last_idx] = snap
+            return
+        }
+    }
+    snapshots.push(snap)
+}
+
+/// Feeds timestamped raw ANSI/VT byte chunks and `Hide`/`Show` markers into a
+/// virtual cell grid and emits a deterministic `TerminalRecording`.
+///
+/// Pure function with zero wall-clock reads and zero external dependencies.
+//bsq:future-use gofastercloud/blooddotdemo#11
+pub fn record_vt_stream(
+    cols: u32,
+    rows: u32,
+    events: [VtStreamEvent],
+) -> TerminalRecording fails { TerminalScriptError } {
+    if cols < MIN_COLS || cols > MAX_COLS || rows < MIN_ROWS || rows > MAX_ROWS {
+        fail .InvalidDimensions
+    }
+    let machine = new_vt_machine(cols, rows)
+    let snapshots: Vec<TerminalSnapshot> = []
+    let current_t_ns: u64 = 0
+    push_snapshot(mut snapshots, machine, 0)
+
+    for i in 0..events.len() {
+        match events[i] {
+            .Output { t_ns, bytes } => {
+                let ts = if t_ns > current_t_ns { t_ns } else { current_t_ns }
+                current_t_ns = ts
+                for j in 0..bytes.len() {
+                    feed_byte(mut machine, bytes[j])
+                }
+                push_snapshot(mut snapshots, machine, ts)
+            },
+            .Hide { t_ns } => {
+                let ts = if t_ns > current_t_ns { t_ns } else { current_t_ns }
+                current_t_ns = ts
+                machine.hidden = true
+                push_snapshot(mut snapshots, machine, ts)
+            },
+            .Show { t_ns } => {
+                let ts = if t_ns > current_t_ns { t_ns } else { current_t_ns }
+                current_t_ns = ts
+                machine.hidden = false
+                push_snapshot(mut snapshots, machine, ts)
+            },
+        }
+    }
+
+    TerminalRecording {
+        cols: cols,
+        rows: rows,
+        total_duration_ns: current_t_ns,
+        snapshots: snapshots,
+    }
+}
