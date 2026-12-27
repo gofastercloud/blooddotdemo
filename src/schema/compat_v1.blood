@@ -167,14 +167,15 @@ priv fn parse_transition_kind(name: str, off: u64) -> TransitionKind fails { Par
     }
 }
 
-priv fn parse_v1_frame(root: std.json.Cursor, mode: Option<str>, src: [u8]) -> (Canvas, StageConfig) fails { ParseError } {
+priv fn parse_v1_frame(root: std.json.Cursor, mode: Option<str>, src: [u8]) -> (Canvas, StageConfig, bool) fails { ParseError } {
     let canvas = Canvas.default()
     let stage = StageConfig.default()
     stage.device = default_device_for_mode(mode)
+    let explicit_device = false
     if opt_u32(root, "width", src)? is .Some(w) { canvas.width = w }
     if opt_u32(root, "height", src)? is .Some(h) { canvas.height = h }
     if opt_u32(root, "fps", src)? is .Some(f) { canvas.fps = f }
-    let .Some(frame) = opt_cur(root, "frame", src)? else { return (canvas, stage) }
+    let .Some(frame) = opt_cur(root, "frame", src)? else { return (canvas, stage, explicit_device) }
     if (frame.kind() catch { b => fail bad_json(b, src) }) != .Object {
         fail err(.DecodeFailed, "field \"frame\" must be an object", frame.offset(), .Some("frame"))
     }
@@ -183,13 +184,16 @@ priv fn parse_v1_frame(root: std.json.Cursor, mode: Option<str>, src: [u8]) -> (
     if opt_u32(frame, "fps", src)? is .Some(f) { canvas.fps = f }
     if opt_bool(frame, "deep", src)? is .Some(d) { canvas.deep = d }
     if opt_str(frame, "aspect", src)? is .Some(a) { canvas.aspect = a }
-    if opt_str(frame, "device", src)? is .Some(dev) { stage.device = parse_device(dev, frame.offset())? }
+    if opt_str(frame, "device", src)? is .Some(dev) {
+        stage.device = parse_device(dev, frame.offset())?
+        explicit_device = true
+    }
     if opt_f64_any(frame, "tilt_x_deg", "tilt_x", src)? is .Some(tx) { stage.tilt_x_deg = tx }
     if opt_f64_any(frame, "tilt_y_deg", "tilt_y", src)? is .Some(ty) { stage.tilt_y_deg = ty }
     if opt_f64(frame, "elevation", src)? is .Some(el) { stage.elevation = el }
     if opt_f64_any(frame, "corner_radius", "radius", src)? is .Some(cr) { stage.corner_radius = cr }
     if opt_bool(frame, "shadow", src)? is .Some(sh) { stage.shadow = sh }
-    (canvas, stage)
+    (canvas, stage, explicit_device)
 }
 
 priv fn parse_zoom_obj(obj: std.json.Cursor, src: [u8]) -> CameraKeyframe fails { ParseError } {
@@ -391,6 +395,7 @@ priv fn parse_v1_scene(
     obj: std.json.Cursor,
     default_mode: Option<str>,
     default_stage: StageConfig,
+    explicit_device: bool,
     term_defaults: TerminalDefaults,
     sb_title: Option<str>,
     bpm: f64,
@@ -405,7 +410,7 @@ priv fn parse_v1_scene(
         },
     }
     let stage = default_stage
-    if default_mode is .None { stage.device = default_device_for_mode(.Some(mode.clone())) }
+    if !explicit_device { stage.device = default_device_for_mode(.Some(mode.clone())) }
     let local_td = term_defaults.clone()
     if opt_cur(obj, "cadence", src)? is .Some(cad) { apply_cadence(mut local_td, cad, src)? }
 
@@ -520,7 +525,7 @@ pub fn parse_v1(input: str) -> Storyboard fails { ParseError } {
     if opt_str(root, "export", src)? is .Some(ex) { sb.export = parse_export(ex, root.offset())? }
 
     let mode = opt_str(root, "mode", src)?
-    let (canvas, stage) = parse_v1_frame(root, mode, src)?
+    let (canvas, stage, explicit_device) = parse_v1_frame(root, mode, src)?
     sb.canvas = canvas
     if opt_cur(root, "narration", src)? is .Some(nc) { sb.audio.narration = .Some(parse_v1_narration(nc, src)?) }
     if opt_cur(root, "music", src)? is .Some(mc) { sb.audio.music = .Some(parse_v1_music(mc, src)?) }
@@ -537,10 +542,10 @@ pub fn parse_v1(input: str) -> Storyboard fails { ParseError } {
             if (elem.kind() catch { b => fail bad_json(b, src) }) != .Object {
                 fail err(.DecodeFailed, "scene entry must be an object", elem.offset(), .Some("scenes"))
             }
-            sb.scenes.push(parse_v1_scene(elem, mode, stage, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
+            sb.scenes.push(parse_v1_scene(elem, mode, stage, explicit_device, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
         }
     } else if mode is .Some(_) {
-        sb.scenes.push(parse_v1_scene(root, mode, stage, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
+        sb.scenes.push(parse_v1_scene(root, mode, stage, explicit_device, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
     } else {
         fail err(.DecodeFailed, "v1 storyboard requires \"mode\", \"scenes\", or \"steps\"", root.offset(), .None)
     }

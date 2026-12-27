@@ -284,3 +284,55 @@ test "parse_v1 enforces size, nesting, array caps, and rejects invalid inputs" {
     expect_v1_err("{\"mode\":\"terminal\",\"terminal\":{\"cadence\":\"warp\"}}", .DecodeFailed)
     expect_v1_err("{\"mode\":\"card\",\"title\":\"x\",\"scenes\":[]}", .DecodeFailed)
 }
+
+test "parse_v1 preserves explicit frame.device and resolves per-scene default devices" {
+    // Explicit root frame.device without root mode must not be clobbered by scene modes.
+    let explicit_no_root_mode = """
+    {
+        "frame": { "device": "macbook_pro", "shadow": false },
+        "scenes": [
+            { "mode": "browser", "url": "https://blood-lang.org" },
+            { "mode": "terminal", "lines": ["ok"] },
+            { "mode": "card", "title": "Summary" }
+        ]
+    }
+    """
+    let sb1 = parse_v1(explicit_no_root_mode)?
+    assert(sb1.scenes.len() == 3)
+    assert(sb1.scenes[0].stage.device == .MacbookPro && !sb1.scenes[0].stage.shadow)
+    assert(sb1.scenes[1].stage.device == .MacbookPro && !sb1.scenes[1].stage.shadow)
+    assert(sb1.scenes[2].stage.device == .MacbookPro && !sb1.scenes[2].stage.shadow)
+
+    // Root mode without frame.device: scenes overriding mode get their own mode's default device.
+    let root_mode_override = """
+    {
+        "mode": "browser",
+        "scenes": [
+            { "url": "https://blood-lang.org" },
+            { "mode": "terminal", "lines": ["ok"] },
+            { "mode": "card", "title": "Summary" }
+        ]
+    }
+    """
+    let sb2 = parse_v1(root_mode_override)?
+    assert(sb2.scenes.len() == 3)
+    assert(sb2.scenes[0].stage.device == .BrowserWindow)
+    assert(sb2.scenes[1].stage.device == .TerminalWindow)
+    assert(sb2.scenes[2].stage.device == .FloatingSlab)
+
+    // Mixed-mode without root mode or frame.device: each scene gets its mode's default device.
+    let mixed_no_root = """
+    {
+        "scenes": [
+            { "mode": "browser", "url": "https://blood-lang.org" },
+            { "mode": "terminal", "lines": ["ok"] },
+            { "mode": "card", "title": "Summary" }
+        ]
+    }
+    """
+    let sb3 = parse_v1(mixed_no_root)?
+    assert(sb3.scenes.len() == 3)
+    assert(sb3.scenes[0].stage.device == .BrowserWindow)
+    assert(sb3.scenes[1].stage.device == .TerminalWindow)
+    assert(sb3.scenes[2].stage.device == .FloatingSlab)
+}
