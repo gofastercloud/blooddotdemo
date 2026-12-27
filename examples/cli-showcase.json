@@ -1,0 +1,217 @@
+{
+  "schema": "blood.demo/v2",
+  "title": "Native CLI Verification & Render",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "deep": true,
+    "aspect": "16:9"
+  },
+  "theme": "midnight",
+  "beat_grid": {
+    "bpm": 124.0,
+    "time_signature": "4/4"
+  },
+  "export": "web",
+  "audio": {
+    "foley_kit": "mechanical-tactile",
+    "lufs_target": -14.0
+  },
+  "captions": {
+    "enabled": true,
+    "style": "clean",
+    "position": "bottom",
+    "burn_in": false,
+    "export_vtt": true,
+    "export_srt": true
+  },
+  "scenes": [
+    {
+      "id": "cli-verify",
+      "duration_beats": 6.0,
+      "kind": {
+        "type": "terminal",
+        "command": "blood-demo verify --json examples/cli-showcase.json",
+        "lines": [
+          "status: CLEAN",
+          "total_frames: 523",
+          "error_count: 0, warning_count: 0"
+        ],
+        "shell": "zsh",
+        "cwd": "~/blooddotdemo"
+      },
+      "stage": {
+        "device": "terminal_window",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": -2.0,
+        "elevation": 24.0,
+        "corner_radius": 14.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.14,
+          "pan_x": 0.0,
+          "pan_y": 0.02,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "callout",
+          "x": 0.5,
+          "y": 0.48,
+          "width": 0.52,
+          "height": 0.14,
+          "label": "Zero-defect gate",
+          "at_beat": 2.0,
+          "duration_beats": 3.0
+        }
+      ],
+      "transition": {
+        "kind": "dissolve",
+        "duration_beats": 0.5
+      },
+      "narration": "Run zero-render verification to confirm layout, pacing, and flash safety."
+    },
+    {
+      "id": "cli-inspect",
+      "duration_beats": 6.0,
+      "kind": {
+        "type": "terminal",
+        "command": "blood-demo inspect examples/cli-showcase.json --at f60 --json",
+        "lines": [
+          "frame: f60 (1000000000 ns)",
+          "scene: cli-verify (beat=2, phase=0.066)",
+          "boxes: slab + active callout"
+        ],
+        "shell": "zsh",
+        "cwd": "~/blooddotdemo"
+      },
+      "stage": {
+        "device": "terminal_window",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 2.0,
+        "elevation": 24.0,
+        "corner_radius": 14.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.02,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.5,
+          "zoom": 1.16,
+          "pan_x": -0.03,
+          "pan_y": 0.04,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "ring",
+          "x": 0.48,
+          "y": 0.54,
+          "width": 0.46,
+          "height": 0.12,
+          "label": "Exact frame telemetry",
+          "at_beat": 2.0,
+          "duration_beats": 3.0
+        }
+      ],
+      "transition": {
+        "kind": "whip",
+        "duration_beats": 0.5
+      },
+      "narration": "Inspect any frame index or timestamp to audit camera state and bounding boxes."
+    },
+    {
+      "id": "cli-render",
+      "duration_beats": 6.0,
+      "kind": {
+        "type": "terminal",
+        "command": "blood-demo render examples/cli-showcase.json --output-dir dist --preset web",
+        "lines": [
+          "timeline: 3 scenes, 18.0 beats",
+          "synthesising foley & loudness pass (-14.0 LUFS)",
+          "wrote dist/cli-showcase.mp4 + captions.vtt"
+        ],
+        "shell": "zsh",
+        "cwd": "~/blooddotdemo"
+      },
+      "stage": {
+        "device": "terminal_window",
+        "tilt_x_deg": 0.0,
+        "tilt_y_deg": 0.0,
+        "elevation": 24.0,
+        "corner_radius": 14.0,
+        "shadow": true
+      },
+      "camera": [
+        {
+          "at_beat": 0.0,
+          "zoom": 1.0,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        },
+        {
+          "at_beat": 2.0,
+          "zoom": 1.1,
+          "pan_x": 0.0,
+          "pan_y": 0.0,
+          "dolly": 0.0,
+          "motion": "spring",
+          "stiffness": 180.0,
+          "damping": 22.0
+        }
+      ],
+      "highlights": [
+        {
+          "kind": "spotlight",
+          "x": 0.5,
+          "y": 0.58,
+          "width": 0.5,
+          "height": 0.14,
+          "label": "Confined output",
+          "at_beat": 2.0,
+          "duration_beats": 3.0
+        }
+      ],
+      "transition": {
+        "kind": "cut",
+        "duration_beats": 0.0
+      },
+      "narration": "Render offline with confined output paths and deterministic audio mastering."
+    }
+  ]
+}
