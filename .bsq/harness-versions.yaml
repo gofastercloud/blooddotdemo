@@ -1,0 +1,9 @@
+schema_version: 1
+harnesses:
+  agy:
+    last_conformant_version: "1.6.2"
+    supported_range:
+      min: "1.5.25"
+      max_exclusive: "2.0.0"
+      tested: ["1.5.25", "1.6.2"]
+    receipt_sha256: "731054bb2bdf7686f6e74d1dd2b85a2a3b3950e5d1f1d7618f44b97a4cd18516"
