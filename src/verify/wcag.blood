@@ -1,0 +1,410 @@
+/// WCAG 2.3.1 flash safety analyser and unified CPU verifier entrypoint (`src/verify/`).
+///
+/// Evaluates frame luminance and linear-RGB sequences in `O(N)` time using a
+/// nanosecond sliding window (`1_000_000_000 ns`) with zero mutable global
+/// state, wall-clock reads, or unseeded RNG.
+namespace blooddotdemo.verify
+
+/// Sliding-window duration for WCAG 2.3.1 flash counting (1 second in ns).
+pub const WCAG_FLASH_WINDOW_NS: u64 = 1_000_000_000
+
+/// Maximum permitted opposing flash pairs within any 1-second window.
+pub const WCAG_MAX_FLASHES_PER_SECOND: u64 = 3
+
+/// Minimum opposing relative-luminance delta for a general flash transition.
+pub const WCAG_MIN_LUMINANCE_DELTA: f64 = 0.1
+
+/// Maximum relative luminance of the darker state for a general flash.
+pub const WCAG_MAX_DARK_LUMINANCE: f64 = 0.8
+
+/// Minimum red chromaticity ratio `R / (R + G + B)` for a saturated-red state.
+pub const WCAG_SATURATED_RED_RATIO: f64 = 0.8
+
+/// Scale factor applied to clamped `(R - G - B)` for saturated-red transitions.
+pub const WCAG_SATURATED_RED_SCALE: f64 = 320.0
+
+/// Minimum opposing saturated-red metric delta for a saturated-red transition.
+pub const WCAG_MIN_RED_DELTA: f64 = 20.0
+
+/// Frame-level linear-RGB and relative-luminance sample at timestamp `t_ns`.
+@derive(Copy, Eq, std.Json)
+pub struct FrameLuminanceSample {
+    pub frame_index: u64,
+    pub t_ns: u64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub luminance: f64,
+}
+
+priv fn clamp_unit_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return 0.0
+    }
+    std.num.clamp(v, 0.0, 1.0)
+}
+
+/// Converts a normalised sRGB channel `[0.0, 1.0]` to linear light using the
+/// IEC 61966-2-1 transfer function.
+pub fn srgb_channel_to_linear(channel: f64) -> f64 {
+    let c = clamp_unit_f64(channel)
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        clamp_unit_f64(std.f64.pow((c + 0.055) / 1.055, 2.4))
+    }
+}
+
+/// Computes WCAG 2.3.1 relative luminance from linear-light RGB channels
+/// clamped to `[0.0, 1.0]`.
+pub fn relative_luminance_linear(r: f64, g: f64, b: f64) -> f64 {
+    let rl = clamp_unit_f64(r)
+    let gl = clamp_unit_f64(g)
+    let bl = clamp_unit_f64(b)
+    clamp_unit_f64(0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+}
+
+/// Computes WCAG 2.3.1 relative luminance from normalised sRGB channels
+/// `[0.0, 1.0]`.
+pub fn relative_luminance_srgb(r: f64, g: f64, b: f64) -> f64 {
+    relative_luminance_linear(
+        srgb_channel_to_linear(r),
+        srgb_channel_to_linear(g),
+        srgb_channel_to_linear(b),
+    )
+}
+
+/// Computes WCAG 2.3.1 relative luminance from 8-bit sRGB channels `0..=255`.
+pub fn relative_luminance_srgb_u8(r: u8, g: u8, b: u8) -> f64 {
+    relative_luminance_srgb(
+        r.to_u64().to_f64() / 255.0,
+        g.to_u64().to_f64() / 255.0,
+        b.to_u64().to_f64() / 255.0,
+    )
+}
+
+/// Constructs a `FrameLuminanceSample` from normalised sRGB channels `[0.0, 1.0]`.
+pub fn FrameLuminanceSample.from_srgb(
+    frame_index: u64,
+    t_ns: u64,
+    r: f64,
+    g: f64,
+    b: f64,
+) -> FrameLuminanceSample {
+    let rl = srgb_channel_to_linear(r)
+    let gl = srgb_channel_to_linear(g)
+    let bl = srgb_channel_to_linear(b)
+    FrameLuminanceSample {
+        frame_index: frame_index,
+        t_ns: t_ns,
+        r: rl,
+        g: gl,
+        b: bl,
+        luminance: relative_luminance_linear(rl, gl, bl),
+    }
+}
+
+/// Constructs a `FrameLuminanceSample` from 8-bit sRGB channels `0..=255`.
+pub fn FrameLuminanceSample.from_srgb_u8(
+    frame_index: u64,
+    t_ns: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> FrameLuminanceSample {
+    FrameLuminanceSample.from_srgb(
+        frame_index,
+        t_ns,
+        r.to_u64().to_f64() / 255.0,
+        g.to_u64().to_f64() / 255.0,
+        b.to_u64().to_f64() / 255.0,
+    )
+}
+
+/// Constructs a `FrameLuminanceSample` from linear-light RGB channels `[0.0, 1.0]`.
+pub fn FrameLuminanceSample.from_linear(
+    frame_index: u64,
+    t_ns: u64,
+    r: f64,
+    g: f64,
+    b: f64,
+) -> FrameLuminanceSample {
+    let rl = clamp_unit_f64(r)
+    let gl = clamp_unit_f64(g)
+    let bl = clamp_unit_f64(b)
+    FrameLuminanceSample {
+        frame_index: frame_index,
+        t_ns: t_ns,
+        r: rl,
+        g: gl,
+        b: bl,
+        luminance: relative_luminance_linear(rl, gl, bl),
+    }
+}
+
+/// Constructs an achromatic `FrameLuminanceSample` from a precomputed relative
+/// luminance value `[0.0, 1.0]`.
+pub fn FrameLuminanceSample.from_luminance(
+    frame_index: u64,
+    t_ns: u64,
+    luminance: f64,
+) -> FrameLuminanceSample {
+    let lum = clamp_unit_f64(luminance)
+    FrameLuminanceSample {
+        frame_index: frame_index,
+        t_ns: t_ns,
+        r: lum,
+        g: lum,
+        b: lum,
+        luminance: lum,
+    }
+}
+
+priv fn is_saturated_red_state(r: f64, g: f64, b: f64) -> bool {
+    let rc = clamp_unit_f64(r)
+    let gc = clamp_unit_f64(g)
+    let bc = clamp_unit_f64(b)
+    let sum = rc + gc + bc
+    if sum <= 0.0 {
+        return false
+    }
+    (rc / sum) >= WCAG_SATURATED_RED_RATIO
+}
+
+priv fn saturated_red_metric(r: f64, g: f64, b: f64) -> f64 {
+    let rc = clamp_unit_f64(r)
+    let gc = clamp_unit_f64(g)
+    let bc = clamp_unit_f64(b)
+    let diff = rc - gc - bc
+    if diff <= 0.0 {
+        0.0
+    } else {
+        diff * WCAG_SATURATED_RED_SCALE
+    }
+}
+
+@derive(Copy)
+priv struct GeneralFlashTracker {
+    dir: i64,
+    min_lum: f64,
+    max_lum: f64,
+}
+
+priv fn GeneralFlashTracker.new(initial_lum: f64) -> GeneralFlashTracker {
+    let lum = clamp_unit_f64(initial_lum)
+    GeneralFlashTracker {
+        dir: 0,
+        min_lum: lum,
+        max_lum: lum,
+    }
+}
+
+priv fn GeneralFlashTracker.step(mut tracker: GeneralFlashTracker, raw_lum: f64) -> bool {
+    let lum = clamp_unit_f64(raw_lum)
+    if lum < tracker.min_lum {
+        tracker.min_lum = lum
+    }
+    if lum > tracker.max_lum {
+        tracker.max_lum = lum
+    }
+
+    if tracker.dir == 0 {
+        if (lum - tracker.min_lum) >= WCAG_MIN_LUMINANCE_DELTA && tracker.min_lum < WCAG_MAX_DARK_LUMINANCE {
+            tracker.dir = 1
+            tracker.min_lum = lum
+            tracker.max_lum = lum
+        } else if (tracker.max_lum - lum) >= WCAG_MIN_LUMINANCE_DELTA && lum < WCAG_MAX_DARK_LUMINANCE {
+            tracker.dir = -1
+            tracker.min_lum = lum
+            tracker.max_lum = lum
+        }
+        return false
+    }
+
+    if tracker.dir == 1 {
+        if (tracker.max_lum - lum) >= WCAG_MIN_LUMINANCE_DELTA && lum < WCAG_MAX_DARK_LUMINANCE {
+            tracker.dir = 0
+            tracker.min_lum = lum
+            tracker.max_lum = lum
+            return true
+        }
+        return false
+    }
+
+    if (lum - tracker.min_lum) >= WCAG_MIN_LUMINANCE_DELTA && tracker.min_lum < WCAG_MAX_DARK_LUMINANCE {
+        tracker.dir = 0
+        tracker.min_lum = lum
+        tracker.max_lum = lum
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct RedFlashTracker {
+    dir: i64,
+    min_metric: f64,
+    max_metric: f64,
+    min_is_sat: bool,
+    max_is_sat: bool,
+}
+
+priv fn RedFlashTracker.new(sample: FrameLuminanceSample) -> RedFlashTracker {
+    let m = saturated_red_metric(sample.r, sample.g, sample.b)
+    let sat = is_saturated_red_state(sample.r, sample.g, sample.b)
+    RedFlashTracker {
+        dir: 0,
+        min_metric: m,
+        max_metric: m,
+        min_is_sat: sat,
+        max_is_sat: sat,
+    }
+}
+
+priv fn RedFlashTracker.step(mut tracker: RedFlashTracker, sample: FrameLuminanceSample) -> bool {
+    let m = saturated_red_metric(sample.r, sample.g, sample.b)
+    let sat = is_saturated_red_state(sample.r, sample.g, sample.b)
+
+    if m < tracker.min_metric {
+        tracker.min_metric = m
+        tracker.min_is_sat = sat
+    } else if m == tracker.min_metric && sat {
+        tracker.min_is_sat = true
+    }
+
+    if m > tracker.max_metric {
+        tracker.max_metric = m
+        tracker.max_is_sat = sat
+    } else if m == tracker.max_metric && sat {
+        tracker.max_is_sat = true
+    }
+
+    if tracker.dir == 0 {
+        if (m - tracker.min_metric) >= WCAG_MIN_RED_DELTA && (sat || tracker.min_is_sat) {
+            tracker.dir = 1
+            tracker.min_metric = m
+            tracker.max_metric = m
+            tracker.min_is_sat = sat
+            tracker.max_is_sat = sat
+        } else if (tracker.max_metric - m) >= WCAG_MIN_RED_DELTA && (sat || tracker.max_is_sat) {
+            tracker.dir = -1
+            tracker.min_metric = m
+            tracker.max_metric = m
+            tracker.min_is_sat = sat
+            tracker.max_is_sat = sat
+        }
+        return false
+    }
+
+    if tracker.dir == 1 {
+        if (tracker.max_metric - m) >= WCAG_MIN_RED_DELTA && (sat || tracker.max_is_sat) {
+            tracker.dir = 0
+            tracker.min_metric = m
+            tracker.max_metric = m
+            tracker.min_is_sat = sat
+            tracker.max_is_sat = sat
+            return true
+        }
+        return false
+    }
+
+    if (m - tracker.min_metric) >= WCAG_MIN_RED_DELTA && (sat || tracker.min_is_sat) {
+        tracker.dir = 0
+        tracker.min_metric = m
+        tracker.max_metric = m
+        tracker.min_is_sat = sat
+        tracker.max_is_sat = sat
+        return true
+    }
+    false
+}
+
+priv fn zero_wcag_bounds() -> BoxBounds {
+    BoxBounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+    }
+}
+
+priv fn check_wcag_flash(
+    mut report: VerifyReport,
+    samples: Vec<FrameLuminanceSample>,
+    cap: u64,
+) {
+    if samples.len() < 3 {
+        return ()
+    }
+
+    let general = GeneralFlashTracker.new(samples[0].luminance)
+    let red = RedFlashTracker.new(samples[0])
+    let flash_times: Vec<u64> = []
+    let win_start: u64 = 0
+
+    for i in 1..samples.len() {
+        let s = samples[i]
+        let gen_flash = general.step(s.luminance)
+        let red_flash = red.step(s)
+
+        if gen_flash || red_flash {
+            flash_times.push(s.t_ns)
+            while win_start < flash_times.len() && s.t_ns.saturating_sub(flash_times[win_start]) >= WCAG_FLASH_WINDOW_NS {
+                win_start += 1
+            }
+            let win_count = flash_times.len() - win_start
+            if win_count > WCAG_MAX_FLASHES_PER_SECOND {
+                let kind_label = if gen_flash && red_flash {
+                    "general and saturated-red"
+                } else if red_flash {
+                    "saturated-red"
+                } else {
+                    "general"
+                }
+                report.record(
+                    Defect {
+                        frame_index: s.frame_index,
+                        t_ns: s.t_ns,
+                        severity: .Error,
+                        kind: .WcagFlash,
+                        element_id: "wcag-flash",
+                        other_element_id: .None,
+                        overlap_area: .None,
+                        bounds: zero_wcag_bounds(),
+                        message: "WCAG 2.3.1 ${kind_label} flash violation: ${win_count} flashes within 1s window ending at ${s.t_ns} ns (limit: ${WCAG_MAX_FLASHES_PER_SECOND})",
+                    },
+                    cap,
+                )
+            }
+        }
+    }
+}
+
+/// Evaluates WCAG 2.3.1 general and saturated-red flash safety across `samples`
+/// in `O(N)` time using a 1-second (`1_000_000_000 ns`) sliding window.
+pub fn verify_wcag_flash(
+    samples: Vec<FrameLuminanceSample>,
+    config: VerifyConfig,
+) -> VerifyReport {
+    let report = VerifyReport.new(samples.len())
+    let cap = effective_max_defects(config)
+    check_wcag_flash(mut report, samples, cap)
+    report
+}
+
+/// Unified zero-render CPU verifier entrypoint combining layout, pacing,
+/// transition, and WCAG 2.3.1 flash safety passes into a single deterministic
+/// `VerifyReport` (capped at `MAX_REPORT_DEFECTS = 64`).
+pub fn verify_frames(
+    snapshots: Vec<LayoutSnapshot>,
+    luminance_samples: Vec<FrameLuminanceSample>,
+    timeline: Option<blooddotdemo.timeline.Timeline>,
+    config: VerifyConfig,
+) -> VerifyReport {
+    let total_frames = std.num.max(snapshots.len(), luminance_samples.len())
+    let report = verify_sequence(snapshots, timeline, config)
+    report.total_frames = total_frames
+    let cap = effective_max_defects(config)
+    check_wcag_flash(mut report, luminance_samples, cap)
+    report
+}
