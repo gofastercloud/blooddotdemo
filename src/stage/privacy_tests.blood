@@ -1,0 +1,112 @@
+namespace blooddotdemo
+
+priv fn make_secret_plate(width: u64, height: u64) -> LinearBuffer {
+    let pixels: Vec<LinearPixel> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            // Sharp high-contrast checkerboard inside the central secret region [0.25..0.75].
+            let in_x = x >= width / 4 && x < (width * 3) / 4
+            let in_y = y >= height / 4 && y < (height * 3) / 4
+            if in_x && in_y {
+                let is_bright = ((x + y) % 2) == 0
+                let v = if is_bright { 1.0 } else { 0.0 }
+                pixels.push(LinearPixel { r: v, g: v, b: v, a: 1.0 })
+            } else {
+                // Distinct border sentinel colour outside the masked bounds.
+                pixels.push(LinearPixel { r: 0.2, g: 0.4, b: 0.8, a: 1.0 })
+            }
+        }
+    }
+    LinearBuffer { width: width, height: height, pixels: pixels }
+}
+
+test "privacy blur obscures masked pixels in linear light without leaking unblurred corners" {
+    let w: u64 = 32
+    let h: u64 = 32
+    let plate = make_secret_plate(w, h)
+    let rect = privacy_blur_rect_new(0.25, 0.25, 0.5, 0.5, 4.0)
+
+    let blurred = apply_privacy_blurs(move plate, [rect]) catch {
+        _ => {
+            assert(false)
+            LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+
+    assert(blurred.width == w)
+    assert(blurred.height == h)
+
+    // Every pixel inside the masked bounds [8..24) must be smoothed away from binary 0.0/1.0.
+    for y in 8..24 {
+        for x in 8..24 {
+            let px = blurred.pixels[y * w + x]
+            assert(px.r > 0.2 && px.r < 0.8)
+            assert(px.g > 0.2 && px.g < 0.8)
+            assert(px.b > 0.2 && px.b < 0.8)
+        }
+    }
+
+    // Pixels outside the masked bounds must remain untouched.
+    let outside = blurred.pixels[2 * w + 2]
+    assert(std.f64.abs(outside.r - 0.2) < 1.0e-12)
+    assert(std.f64.abs(outside.g - 0.4) < 1.0e-12)
+    assert(std.f64.abs(outside.b - 0.8) < 1.0e-12)
+}
+
+test "privacy blur validation fails closed on non-finite, inverted, out-of-range, and invalid radius" {
+    let nan_rect = privacy_blur_rect_new(std.f64.NAN, 0.1, 0.2, 0.2, 4.0)
+    let nan_res = try validate_privacy_rect(nan_rect)
+    assert(nan_res.is_err())
+
+    let inv_rect = privacy_blur_rect_new(0.5, 0.5, -0.1, 0.2, 4.0)
+    let inv_res = try validate_privacy_rect(inv_rect)
+    assert(inv_res.is_err())
+
+    let zero_rect = privacy_blur_rect_new(0.5, 0.5, 0.0, 0.2, 4.0)
+    let zero_res = try validate_privacy_rect(zero_rect)
+    assert(zero_res.is_err())
+
+    let oor_rect = privacy_blur_rect_new(0.8, 0.2, 0.3, 0.2, 4.0)
+    let oor_res = try validate_privacy_rect(oor_rect)
+    assert(oor_res.is_err())
+
+    let neg_origin = privacy_blur_rect_new(-0.01, 0.2, 0.2, 0.2, 4.0)
+    let neg_res = try validate_privacy_rect(neg_origin)
+    assert(neg_res.is_err())
+
+    let bad_rad = privacy_blur_rect_new(0.1, 0.1, 0.2, 0.2, 0.0)
+    let rad_res = try validate_privacy_rect(bad_rad)
+    assert(rad_res.is_err())
+
+    // Applying an invalid rect fails closed without panicking.
+    let plate = make_secret_plate(8, 8)
+    let apply_res = try apply_privacy_blurs(move plate, [oor_rect])
+    assert(apply_res.is_err())
+}
+
+test "privacy blur is bit-identical across repeated evaluations" {
+    let rect = privacy_blur_rect_new(0.25, 0.25, 0.5, 0.5, 3.0)
+    let p1 = make_secret_plate(24, 24)
+    let p2 = make_secret_plate(24, 24)
+
+    let b1 = apply_privacy_blurs(move p1, [rect]) catch {
+        _ => {
+            assert(false)
+            LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+    let b2 = apply_privacy_blurs(move p2, [rect]) catch {
+        _ => {
+            assert(false)
+            LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+
+    assert(b1.pixels.len() == b2.pixels.len())
+    for i in 0..b1.pixels.len() {
+        assert(std.f64.to_bits(b1.pixels[i].r) == std.f64.to_bits(b2.pixels[i].r))
+        assert(std.f64.to_bits(b1.pixels[i].g) == std.f64.to_bits(b2.pixels[i].g))
+        assert(std.f64.to_bits(b1.pixels[i].b) == std.f64.to_bits(b2.pixels[i].b))
+        assert(std.f64.to_bits(b1.pixels[i].a) == std.f64.to_bits(b2.pixels[i].a))
+    }
+}

@@ -1,0 +1,215 @@
+/// Pre-transform privacy blur in normalised source-plate coordinates (`0..1`).
+///
+/// Privacy masks are bound structurally to source-plate coordinates and execute
+/// strictly prior to 2.5D slab projection or camera pan/zoom transforms, so
+/// masked pixels remain obscured across every camera move.
+namespace blooddotdemo
+
+/// Maximum permitted privacy blur radius in source pixels.
+pub const MAX_PRIVACY_BLUR_RADIUS: f64 = 64.0
+
+/// Number of separable box-blur passes (3 passes approximate a Gaussian kernel).
+priv const PRIVACY_BLUR_PASSES: u64 = 3
+
+/// Normalised (`0..1`) source-plate rectangle and blur radius for privacy masking.
+@derive(Copy, Eq)
+pub struct PrivacyBlurRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius_px: f64,
+}
+
+/// Errors raised by fail-closed privacy mask validation and application.
+@derive(Copy, Eq)
+pub enum PrivacyError {
+    InvalidDimensions,
+    NonFiniteRect,
+    InvertedRect,
+    OutOfRangeRect,
+    InvalidRadius,
+}
+
+/// Constructs a `PrivacyBlurRect` in normalised `0..1` source-plate coordinates.
+priv fn privacy_blur_rect_new(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius_px: f64,
+) -> PrivacyBlurRect {
+    PrivacyBlurRect {
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        radius_px: radius_px,
+    }
+}
+
+/// Validates a `PrivacyBlurRect` fail-closed.
+///
+/// Rejects non-finite values, inverted/zero-area rectangles, out-of-range
+/// normalised coordinates outside `[0, 1]`, and non-positive blur radii.
+priv fn validate_privacy_rect(rect: PrivacyBlurRect) -> PrivacyBlurRect fails { PrivacyError } {
+    if !std.f64.is_finite(rect.x)
+        || !std.f64.is_finite(rect.y)
+        || !std.f64.is_finite(rect.width)
+        || !std.f64.is_finite(rect.height)
+    {
+        fail .NonFiniteRect
+    }
+    if !std.f64.is_finite(rect.radius_px) || rect.radius_px <= 0.0 {
+        fail .InvalidRadius
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        fail .InvertedRect
+    }
+    if rect.x < 0.0 || rect.y < 0.0 || rect.x + rect.width > 1.0 || rect.y + rect.height > 1.0 {
+        fail .OutOfRangeRect
+    }
+    let clamped_radius = std.f64.clamp(rect.radius_px, 1.0, MAX_PRIVACY_BLUR_RADIUS)
+    PrivacyBlurRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        radius_px: clamped_radius,
+    }
+}
+
+priv fn clamp_u64(v: i64, lo: u64, hi: u64) -> u64 {
+    if v <= lo.to_i64() {
+        lo
+    } else if v >= hi.to_i64() {
+        hi
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn blur_region_pass(
+    mut pixels: Vec<LinearPixel>,
+    plate_w: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    radius: u64,
+) {
+    let rw = x1 - x0
+    let rh = y1 - y0
+    if rw == 0 || rh == 0 || radius == 0 {
+        return
+    }
+
+    let r_i = radius.to_i64()
+    let win_len = (2 * radius + 1).to_f64()
+    let inv_win = 1.0 / win_len
+    let scratch: Vec<LinearPixel> = Vec.filled(rw * rh, linear_pixel_zero())
+
+    // Horizontal pass into `scratch` (clamped strictly inside `[x0, x1)`).
+    for y in y0..y1 {
+        let row_off = y * plate_w
+        let s_row = (y - y0) * rw
+        for x in x0..x1 {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let x_i = x.to_i64()
+            for dx in -r_i..=r_i {
+                let sx = clamp_u64(x_i + dx, x0, x1 - 1)
+                let px = pixels[row_off + sx]
+                sum_r += px.r
+                sum_g += px.g
+                sum_b += px.b
+                sum_a += px.a
+            }
+            scratch[s_row + (x - x0)] = LinearPixel {
+                r: sum_r * inv_win,
+                g: sum_g * inv_win,
+                b: sum_b * inv_win,
+                a: sum_a * inv_win,
+            }
+        }
+    }
+
+    // Vertical pass from `scratch` back into `pixels` (clamped inside `[y0, y1)`).
+    for y in y0..y1 {
+        let row_off = y * plate_w
+        let y_i = y.to_i64()
+        for x in x0..x1 {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let lx = x - x0
+            for dy in -r_i..=r_i {
+                let sy = clamp_u64(y_i + dy, y0, y1 - 1)
+                let px = scratch[(sy - y0) * rw + lx]
+                sum_r += px.r
+                sum_g += px.g
+                sum_b += px.b
+                sum_a += px.a
+            }
+            pixels[row_off + x] = LinearPixel {
+                r: sum_r * inv_win,
+                g: sum_g * inv_win,
+                b: sum_b * inv_win,
+                a: sum_a * inv_win,
+            }
+        }
+    }
+}
+
+/// Applies multi-pass separable linear-light privacy blurs onto an owned source plate.
+///
+/// Executes strictly in source-plate coordinates (`0..1`) prior to any 2.5D
+/// projection or camera transform. Fails closed on invalid plate dimensions
+/// or invalid `PrivacyBlurRect` entries.
+priv fn apply_privacy_blurs(
+    move plate: LinearBuffer,
+    rects: Vec<PrivacyBlurRect>,
+) -> LinearBuffer fails { PrivacyError } {
+    if plate.width == 0 || plate.height == 0 || plate.width > std.u64.MAX / plate.height {
+        fail .InvalidDimensions
+    }
+    if plate.pixels.len() != plate.width * plate.height {
+        fail .InvalidDimensions
+    }
+
+    let validated: Vec<PrivacyBlurRect> = Vec.with_capacity(rects.len())
+    for i in 0..rects.len() {
+        validated.push(validate_privacy_rect(rects[i])?)
+    }
+
+    if validated.is_empty() {
+        return plate
+    }
+
+    let w_f = plate.width.to_f64()
+    let h_f = plate.height.to_f64()
+    let pixels = plate.pixels
+
+    for i in 0..validated.len() {
+        let r = validated[i]
+        let x0 = std.f64.clamp(std.f64.floor(r.x * w_f), 0.0, w_f).to_u64()
+        let x1 = std.f64.clamp(std.f64.ceil((r.x + r.width) * w_f), 0.0, w_f).to_u64()
+        let y0 = std.f64.clamp(std.f64.floor(r.y * h_f), 0.0, h_f).to_u64()
+        let y1 = std.f64.clamp(std.f64.ceil((r.y + r.height) * h_f), 0.0, h_f).to_u64()
+        if x1 > x0 && y1 > y0 {
+            let rad = std.f64.max(1.0, std.f64.round(r.radius_px)).to_u64()
+            for _pass in 0..PRIVACY_BLUR_PASSES {
+                blur_region_pass(mut pixels, plate.width, x0, y0, x1, y1, rad)
+            }
+        }
+    }
+
+    LinearBuffer {
+        width: plate.width,
+        height: plate.height,
+        pixels: pixels,
+    }
+}
