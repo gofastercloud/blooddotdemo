@@ -34,6 +34,7 @@ flowchart TD
   Stage --> Encode
   Audio --> Encode
   Media --> Encode
+  Verify --> Encode
   Verify --> CLI
   Verify --> MCP
   Encode --> CLI
@@ -42,7 +43,7 @@ flowchart TD
   Schema --> MCP
 ```
 
-Lower layers **never** import higher layers. Shared pure math/types belong in Layer 1 (`src/schema/`, `src/timeline/`) or official Blood packages (`pkg/math`, `pkg/color`, `pkg/motion`, `pkg/timeline`).
+Lower layers **never** import higher layers. Within Layer 4, `src/encode` may invoke pure storyboard canvas helpers in `src/verify` (for example, `render_storyboard_raw_frame` calling `blooddotdemo.verify.render_storyboard_canvas`), while `src/verify` **never** imports `src/encode` so the DAG remains strictly acyclic. Shared pure math/types belong in Layer 1 (`src/schema/`, `src/timeline/`) or official Blood packages (`pkg/math`, `pkg/color`, `pkg/motion`, `pkg/timeline`).
 
 ## Core Engine Guarantees
 

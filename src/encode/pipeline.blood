@@ -448,6 +448,29 @@ priv fn ensure_stage_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Pi
     }
 }
 
+priv fn stage_optional_artefact(
+    output_dir: str,
+    rel_opt: Option<str>,
+    stage_tag: str,
+    kind: str,
+    mut staged_paths: Vec<str>,
+) -> Option<PublishArtefact> needs { std.sys.Fs } fails { PipelineError } {
+    match rel_opt {
+        .Some(rel) => {
+            let staged = stage_path_for(output_dir, rel, stage_tag) catch {
+                e => fail .Publish(e),
+            }
+            staged_paths.push(staged.clone())
+            .Some(PublishArtefact {
+                kind: kind.clone(),
+                staged_path: staged,
+                target_rel_path: rel.clone(),
+            })
+        }
+        .None => .None,
+    }
+}
+
 /// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
 /// captions -> atomic `publish` using the active `MuxProcess` service layer and
 /// caller-supplied pure frame callback, returning a populated `RenderTelemetry`.
@@ -461,68 +484,49 @@ pub fn render_bundle_with_service_and_fn(
     validate_render_plan(request.plan)?
 
     let spec = request.plan.codec.spec.clone()
-    let video_rel = "${request.bundle_name}${spec.container_ext}"
-    let video_stage = stage_path_for(request.output_dir, video_rel, request.stage_tag) catch {
+    let rel = bundle_rel_paths(
+        request.bundle_name,
+        spec.container_ext,
+        BundleArtefactFlags {
+            webm: request.plan.codec.webm is .Some(_),
+            poster: request.emit_poster,
+            vtt: request.plan.export_vtt,
+            srt: request.plan.export_srt,
+        },
+    )
+    let video_stage = stage_path_for(request.output_dir, rel.video, request.stage_tag) catch {
         e => fail .Publish(e),
     }
 
-    let webm_rel_opt: Option<str> = .None
-    let webm_stage_opt: Option<str> = .None
-    if request.plan.codec.webm is .Some(_) {
-        let wr = "${request.bundle_name}.webm"
-        let ws = stage_path_for(request.output_dir, wr, request.stage_tag) catch {
-            e => fail .Publish(e),
-        }
-        webm_rel_opt = .Some(wr)
-        webm_stage_opt = .Some(ws)
-    }
-
-    let poster_rel_opt: Option<str> = .None
-    let poster_stage_opt: Option<str> = .None
-    if request.emit_poster {
-        let pr = "${request.bundle_name}.png"
-        let ps = stage_path_for(request.output_dir, pr, request.stage_tag) catch {
-            e => fail .Publish(e),
-        }
-        poster_rel_opt = .Some(pr)
-        poster_stage_opt = .Some(ps)
-    }
-
-    let vtt_rel_opt: Option<str> = .None
-    let vtt_stage_opt: Option<str> = .None
-    if request.plan.export_vtt {
-        let vr = "${request.bundle_name}.vtt"
-        let vs = stage_path_for(request.output_dir, vr, request.stage_tag) catch {
-            e => fail .Publish(e),
-        }
-        vtt_rel_opt = .Some(vr)
-        vtt_stage_opt = .Some(vs)
-    }
-
-    let srt_rel_opt: Option<str> = .None
-    let srt_stage_opt: Option<str> = .None
-    if request.plan.export_srt {
-        let sr = "${request.bundle_name}.srt"
-        let ss = stage_path_for(request.output_dir, sr, request.stage_tag) catch {
-            e => fail .Publish(e),
-        }
-        srt_rel_opt = .Some(sr)
-        srt_stage_opt = .Some(ss)
-    }
-
     let staged_paths: Vec<str> = [video_stage.clone()]
-    if webm_stage_opt is .Some(ws) {
-        staged_paths.push(ws.clone())
-    }
-    if poster_stage_opt is .Some(ps) {
-        staged_paths.push(ps.clone())
-    }
-    if vtt_stage_opt is .Some(vs) {
-        staged_paths.push(vs.clone())
-    }
-    if srt_stage_opt is .Some(ss) {
-        staged_paths.push(ss.clone())
-    }
+    let webm_art = stage_optional_artefact(
+        request.output_dir,
+        rel.webm,
+        request.stage_tag,
+        "webm",
+        mut staged_paths,
+    )?
+    let poster_art = stage_optional_artefact(
+        request.output_dir,
+        rel.poster,
+        request.stage_tag,
+        "poster",
+        mut staged_paths,
+    )?
+    let vtt_art = stage_optional_artefact(
+        request.output_dir,
+        rel.vtt,
+        request.stage_tag,
+        "vtt",
+        mut staged_paths,
+    )?
+    let srt_art = stage_optional_artefact(
+        request.output_dir,
+        rel.srt,
+        request.stage_tag,
+        "srt",
+        mut staged_paths,
+    )?
 
     // Create the confined target directory only after all confinement checks succeed.
     ensure_stage_parent_dir(video_stage)?
@@ -543,76 +547,48 @@ pub fn render_bundle_with_service_and_fn(
         e => fail .Raster(e),
     }
 
+    let webm_stage_opt: Option<str> = if webm_art is .Some(wa) {
+        .Some(wa.staged_path.clone())
+    } else {
+        .None
+    }
     let mux_req = MuxRequest {
         plan: request.plan.codec.clone(),
         frames: collector.frames,
         audio: request.plan.audio.clone(),
         primary_staging_path: video_stage.clone(),
-        webm_staging_path: webm_stage_opt.clone(),
+        webm_staging_path: webm_stage_opt,
         audio_staging_path: .None,
     }
     let mux_res = mux_media_with_service(mux_req) catch {
         e => fail .Mux(e),
     }
 
-    if poster_stage_opt is .Some(ps) {
+    if poster_art is .Some(pa) {
         let poster_t_ns = request.poster_time_ns ?? default_poster_time_ns(request.plan)
-        let _ = render_poster_png_with_fn(request.plan, poster_t_ns, ps, render_frame)?
+        let _ = render_poster_png_with_fn(request.plan, poster_t_ns, pa.staged_path, render_frame)?
     }
 
-    if vtt_stage_opt is .Some(vs) {
+    if vtt_art is .Some(va) {
         let vtt_text = format_webvtt(request.plan.captions)?
-        std.sys.Fs.write_atomic(vs, std.bytes.of_str(vtt_text).view_of()) catch {
+        std.sys.Fs.write_atomic(va.staged_path, std.bytes.of_str(vtt_text).view_of()) catch {
             e => fail .IoFailure {
                 operation: "write_vtt",
-                path: vs.clone(),
+                path: va.staged_path.clone(),
                 message: e.kind.message(),
             },
         }
     }
 
-    if srt_stage_opt is .Some(ss) {
+    if srt_art is .Some(sa) {
         let srt_text = format_srt(request.plan.captions)?
-        std.sys.Fs.write_atomic(ss, std.bytes.of_str(srt_text).view_of()) catch {
+        std.sys.Fs.write_atomic(sa.staged_path, std.bytes.of_str(srt_text).view_of()) catch {
             e => fail .IoFailure {
                 operation: "write_srt",
-                path: ss.clone(),
+                path: sa.staged_path.clone(),
                 message: e.kind.message(),
             },
         }
-    }
-
-    let webm_art: Option<PublishArtefact> = match (webm_stage_opt, webm_rel_opt) {
-        (.Some(ws), .Some(wr)) => .Some(PublishArtefact {
-            kind: "webm",
-            staged_path: ws,
-            target_rel_path: wr,
-        }),
-        _ => .None,
-    }
-    let poster_art: Option<PublishArtefact> = match (poster_stage_opt, poster_rel_opt) {
-        (.Some(ps), .Some(pr)) => .Some(PublishArtefact {
-            kind: "poster",
-            staged_path: ps,
-            target_rel_path: pr,
-        }),
-        _ => .None,
-    }
-    let vtt_art: Option<PublishArtefact> = match (vtt_stage_opt, vtt_rel_opt) {
-        (.Some(vs), .Some(vr)) => .Some(PublishArtefact {
-            kind: "vtt",
-            staged_path: vs,
-            target_rel_path: vr,
-        }),
-        _ => .None,
-    }
-    let srt_art: Option<PublishArtefact> = match (srt_stage_opt, srt_rel_opt) {
-        (.Some(ss), .Some(sr)) => .Some(PublishArtefact {
-            kind: "srt",
-            staged_path: ss,
-            target_rel_path: sr,
-        }),
-        _ => .None,
     }
 
     let pub_req = PublishRequest {
@@ -622,7 +598,7 @@ pub fn render_bundle_with_service_and_fn(
         video: PublishArtefact {
             kind: "video",
             staged_path: video_stage,
-            target_rel_path: video_rel,
+            target_rel_path: rel.video,
         },
         webm: webm_art,
         poster: poster_art,
