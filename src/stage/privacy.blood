@@ -173,15 +173,11 @@ priv fn blur_region_pass(
     }
 }
 
-/// Applies multi-pass separable linear-light privacy blurs onto an owned source plate.
-///
-/// Executes strictly in source-plate coordinates (`0..1`) prior to any 2.5D
-/// projection or camera transform. Fails closed on invalid plate dimensions
-/// or invalid `PrivacyBlurRect` entries.
-priv fn apply_privacy_blurs(
-    move plate: LinearBuffer,
+/// Validates a source plate's dimensions and all `PrivacyBlurRect` masks fail-closed.
+priv fn validate_privacy_inputs(
+    plate: LinearBuffer,
     rects: Vec<PrivacyBlurRect>,
-) -> LinearBuffer fails { PrivacyError } {
+) -> Vec<PrivacyBlurRect> fails { PrivacyError } {
     if plate.width == 0 || plate.height == 0 || plate.width > std.u64.MAX / plate.height {
         fail .InvalidDimensions
     }
@@ -193,6 +189,19 @@ priv fn apply_privacy_blurs(
     for i in 0..rects.len() {
         validated.push(validate_privacy_rect(rects[i])?)
     }
+    validated
+}
+
+/// Applies multi-pass separable linear-light privacy blurs onto an owned source plate.
+///
+/// Executes strictly in source-plate coordinates (`0..1`) prior to any 2.5D
+/// projection or camera transform. Fails closed on invalid plate dimensions
+/// or invalid `PrivacyBlurRect` entries.
+priv fn apply_privacy_blurs(
+    move plate: LinearBuffer,
+    rects: Vec<PrivacyBlurRect>,
+) -> LinearBuffer fails { PrivacyError } {
+    let validated = validate_privacy_inputs(plate, rects)?
 
     if validated.is_empty() {
         return plate
