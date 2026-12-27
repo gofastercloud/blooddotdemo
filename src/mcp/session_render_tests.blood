@@ -1,0 +1,179 @@
+/// Unit tests for pure Layer 5 `render_session_frame`, dirty-tile comparison,
+/// crop PNG base64 round-trip, `flicker_score`/`valid`, and 2 MiB inline PNG cap.
+namespace blooddotdemo.mcp
+
+fn test_storyboard_json(width: u32, height: u32, theme: str, title: str) -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Test\",\"theme\":\"${theme}\",\"canvas\":{\"width\":${width},\"height\":${height},\"fps\":60},\"scenes\":[{\"kind\":{\"type\":\"card\",\"title\":\"${title}\",\"subtitle\":\"Subtitle\",\"badge\":\"v1\",\"body\":\"Body text\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0}]}]}"
+}
+
+fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24)
+        | (bytes[off + 1].to_u32() << 16)
+        | (bytes[off + 2].to_u32() << 8)
+        | bytes[off + 3].to_u32()
+}
+
+fn decode_png_ihdr_dims(b64: str) -> (u32, u32) {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        _ => {
+            assert(false)
+            return (0, 0)
+        }
+    }
+    assert(raw.len() > 24)
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8 {
+        assert(raw[i] == sig[i])
+    }
+    let w = read_u32_be(raw.view_of(), 16)
+    let h = read_u32_be(raw.view_of(), 20)
+    (w, h)
+}
+
+@overflow(wrap)
+fn next_noise(s: u64) -> u64 {
+    let z = s + 0x9E37_79B9_7F4A_7C15
+    let x = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let y = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    y ^ (y >> 31)
+}
+
+test "render_session_frame is pure and deterministic across repeat renders" {
+    let store = SessionStore.default()
+    let sid = store.open_inline(test_storyboard_json(160, 96, "midnight", "Hello"))?
+
+    let (sel_a, frame_a, lum_a) = render_session_frame(store.get(sid)?, "f0")?
+    let (sel_b, frame_b, lum_b) = render_session_frame(store.get(sid)?, "f60")?
+    let (sel_c, frame_c, lum_c) = render_session_frame(store.get(sid)?, "0ms")?
+
+    assert(sel_a.frame_index == 0)
+    assert(sel_b.frame_index == 60)
+    assert(sel_c == sel_a)
+    assert(frame_a.width == 160 && frame_a.height == 96)
+    assert(frame_a.pixels == frame_c.pixels)
+    assert(lum_a == lum_c)
+    assert(lum_a > 0.0 && lum_a < 1.0)
+    assert(frame_b.pixels == frame_a.pixels)
+    assert(lum_b == lum_a)
+
+    // Repeat render via SessionStore.render_frame yields delta_rms == 0.0 and changed_bbox == .None
+    let r1 = store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })?
+    assert(r1.telemetry.delta_rms == 0.0 + 1.0)
+    assert(r1.telemetry.changed_bbox == .Some(DirtyRect { x: 0, y: 0, w: 160, h: 96 }))
+    assert(r1.telemetry.dirty_tile_count == 15)
+    assert(r1.telemetry.total_tile_count == 15)
+    assert(r1.telemetry.valid)
+    assert(r1.png_base64.is_some())
+
+    let r2 = store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })?
+    assert(r2.telemetry.delta_rms == 0.0)
+    assert(r2.telemetry.changed_bbox == .None)
+    assert(r2.telemetry.dirty_tile_count == 0)
+    assert(r2.telemetry.total_tile_count == 15)
+    assert(r2.telemetry.flicker_score == 0.0)
+    assert(r2.telemetry.valid)
+    assert(r2.png_base64 == r1.png_base64)
+}
+
+test "post-mutation dirty bbox, delta_rms > 0, flicker_score, and crop PNG round-trip" {
+    let store = SessionStore.default()
+    let sid = store.open_inline(test_storyboard_json(160, 96, "midnight", "Short"))?
+
+    let _r0 = store.render_frame(sid, RenderRequest { at: "f0", include_png: false, crop: .None, crop_to_dirty: false })?
+
+    // Mutate only the card badge/title locally without resizing canvas;
+    // note set_field clears last_frame, so test direct render_frame after theme/title change
+    // by rendering f0 then mutating camera/scene at a different frame or keeping cached last_frame.
+    // First test set_field clearing last_frame -> full baseline again, then test camera pan/zoom
+    // across two render_frame calls in the same session.
+    store.set_field(sid, "theme", "\"sunset\"")?
+    let r_sunset = store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })?
+    assert(r_sunset.telemetry.valid)
+
+    // Now add a camera keyframe at beat 2.0 via open_inline with 2 keyframes and compare f0 vs f120
+    let cam_json = "{\"schema\":\"blood.demo/v2\",\"title\":\"Cam\",\"theme\":\"midnight\",\"canvas\":{\"width\":160,\"height\":96,\"fps\":60},\"scenes\":[{\"kind\":{\"type\":\"card\",\"title\":\"Cam\",\"badge\":\"B\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0},{\"at_beat\":2.0,\"zoom\":1.4,\"pan_x\":0.1}]}]}"
+    let sid2 = store.open_inline(cam_json)?
+    let f0_res = store.render_frame(sid2, RenderRequest { at: "f0", include_png: false, crop: .None, crop_to_dirty: false })?
+    let f120_res = store.render_frame(sid2, RenderRequest { at: "1.0s", include_png: true, crop: .None, crop_to_dirty: true })?
+
+    assert(f120_res.telemetry.delta_rms > 0.0)
+    assert(f120_res.telemetry.dirty_tile_count > 0)
+    assert(f120_res.telemetry.flicker_score >= 0.0)
+    assert(f120_res.telemetry.valid)
+    let .Some(bbox) = f120_res.telemetry.changed_bbox else {
+        assert(false)
+        return
+    }
+    assert(bbox.w > 0 && bbox.h > 0)
+    assert(f120_res.cropped_region == .Some(bbox))
+    let .Some(dirty_b64) = f120_res.png_base64 else {
+        assert(false)
+        return
+    }
+    let (cw, ch) = decode_png_ihdr_dims(dirty_b64)
+    assert(cw.to_u64() == bbox.w && ch.to_u64() == bbox.h)
+    assert(f0_res.mean_luminance > 0.0)
+
+    // Explicit crop extraction and fail-closed out-of-bounds crop rejection
+    let explicit_rect = DirtyRect { x: 16, y: 12, w: 64, h: 48 }
+    let crop_res = store.render_frame(sid2, RenderRequest { at: "1.0s", include_png: true, crop: .Some(explicit_rect), crop_to_dirty: false })?
+    assert(crop_res.cropped_region == .Some(explicit_rect))
+    let .Some(crop_b64) = crop_res.png_base64 else {
+        assert(false)
+        return
+    }
+    let (ew, eh) = decode_png_ihdr_dims(crop_b64)
+    assert(ew == 64 && eh == 48)
+
+    let bad_crop = try store.render_frame(sid2, RenderRequest { at: "1.0s", include_png: true, crop: .Some(DirtyRect { x: 150, y: 0, w: 32, h: 32 }), crop_to_dirty: false })
+    assert(bad_crop is .Err(.InvalidCropRect { .. }))
+    let bad_sel = try store.render_frame(sid2, RenderRequest { at: "not-a-selector", include_png: false, crop: .None, crop_to_dirty: false })
+    assert(bad_sel is .Err(.InvalidSelector { .. }))
+}
+
+test "2 MiB inline PNG cap fails closed and memory accounting triggers LRU eviction" {
+    assert(MAX_INLINE_PNG_BYTES == 2_097_152)
+
+    // Build an incompressible 1024x1024 noisy plate (~4 MiB raw RGBA -> > 2 MiB PNG)
+    let w: u64 = 1024
+    let h: u64 = 1024
+    let px = Vec.with_capacity<blooddotdemo.render.LinearRgba>(w * h)
+    let seed: u64 = 0x1234_5678_9ABC_DEF0
+    for _ in 0..(w * h) {
+        seed = next_noise(seed)
+        let r = (seed & 0xFF).to_f32() / 255.0
+        let g = ((seed >> 8) & 0xFF).to_f32() / 255.0
+        let b = ((seed >> 16) & 0xFF).to_f32() / 255.0
+        px.push(blooddotdemo.render.LinearRgba { r, g, b, a: 1.0 })
+    }
+    let plate_canvas = blooddotdemo.render.LinearCanvas { width: w, height: h, pixels: px }
+    let pf = blooddotdemo.PlateFrame.new(move plate_canvas, 1.0, 0)?
+    let pstore = blooddotdemo.TimedPlateStore.from_frames([pf], blooddotdemo.PlateLimits.default())?
+
+    let plate_sb_json = "{\"schema\":\"blood.demo/v2\",\"title\":\"Big\",\"canvas\":{\"width\":1280,\"height\":1024,\"fps\":60},\"scenes\":[{\"kind\":{\"type\":\"plate\",\"path\":\"noise.png\"},\"duration_beats\":4.0,\"stage\":{\"device\":\"none\",\"shadow\":false}}]}"
+    let store = SessionStore.default()
+    let sid = store.open_inline(plate_sb_json)?
+    // Attach cached noisy plate to session
+    store.sessions[0].plates.push(CachedPlate { path: "noise.png", store: pstore })
+
+    let big_res = try store.render_frame(sid, RenderRequest { at: "f0", include_png: true, crop: .None, crop_to_dirty: false })
+    assert(big_res is .Err(.InlinePngTooLarge { .. }))
+    if big_res is .Err(.InlinePngTooLarge { byte_len, max_bytes }) {
+        assert(byte_len > MAX_INLINE_PNG_BYTES)
+        assert(max_bytes == MAX_INLINE_PNG_BYTES)
+    }
+    // Fail-closed: last_frame must remain .None
+    assert(store.get(sid)?.last_frame.is_none())
+
+    // Memory accounting + LRU eviction when last_frame pushes total memory over budget
+    let tight = SessionStore.new(SessionLimits { max_concurrent_sessions: 4, max_session_memory_bytes: 140_000, max_undo_depth: 8 })?
+    let s1 = tight.open_inline(test_storyboard_json(160, 160, "midnight", "One"))?
+    let s2 = tight.open_inline(test_storyboard_json(160, 160, "blood", "Two"))?
+    assert(tight.len() == 2)
+    // Rendering s1 then s2 caches 160*160*4 = 102,400 bytes each; s2's render evicts s1 to stay <= 140,000
+    let _ok1 = tight.render_frame(s1, RenderRequest { at: "f0", include_png: false, crop: .None, crop_to_dirty: false })?
+    let _ok2 = tight.render_frame(s2, RenderRequest { at: "f0", include_png: false, crop: .None, crop_to_dirty: false })?
+    assert(tight.len() == 1)
+    assert((try tight.get(s1)) is .Err(.SessionNotFound { .. }))
+    assert(tight.get(s2)?.last_frame.is_some())
+}
