@@ -109,6 +109,8 @@ pub fn ms_to_ns(ms: u64) -> u64 fails { ChoreographyError } {
 }
 
 /// Converts a beat offset at `bpm` to nanoseconds using `blooddotdemo.timeline`.
+/// Supports fractional BPMs to milli-BPM precision and carries rounded fractional
+/// beats cleanly into whole beats.
 pub fn beat_offset_to_ns(beat: f64, bpm: f64) -> u64 fails { ChoreographyError } {
     if !std.f64.is_finite(beat) || !std.f64.is_finite(bpm) {
         fail .NonFiniteInput
@@ -119,19 +121,32 @@ pub fn beat_offset_to_ns(beat: f64, bpm: f64) -> u64 fails { ChoreographyError }
     if bpm <= 0.0 {
         fail .InvalidBpm
     }
-    let whole_bpm = std.f64.round(bpm * 1000.0).to_u64()
-    if whole_bpm == 0 {
+    if beat >= 1.0e15 || bpm >= 1.0e15 {
+        fail .Overflow
+    }
+    let milli_bpm = std.f64.round(bpm * 1000.0).to_u64()
+    if milli_bpm == 0 {
         fail .InvalidBpm
     }
-    let whole_beats = std.f64.floor(beat).to_u64()
-    let frac = beat - std.f64.floor(beat)
+    let floor_beats = std.f64.floor(beat)
+    let whole_beats = floor_beats.to_u64()
+    let frac = beat - floor_beats
     let sub_den: u64 = 1_000_000
-    let sub_num = std.f64.round(frac * sub_den.to_f64()).to_u64()
-    let bpm_u64 = std.f64.round(bpm).to_u64()
-    if bpm_u64 == 0 {
-        fail .InvalidBpm
+    let raw_sub = std.f64.round(frac * sub_den.to_f64()).to_u64()
+    let carry_beats = raw_sub / sub_den
+    let sub_num = raw_sub % sub_den
+    let total_whole = std.u64.checked_add(whole_beats, carry_beats) catch {
+        std.Overflow => fail .Overflow,
     }
-    blooddotdemo.timeline.subbeat_to_ns(whole_beats, sub_num, sub_den, bpm_u64) catch {
+    let scaled_sub = sub_num * 1000
+    let scaled_whole_base = std.u64.checked_mul(total_whole, 1000) catch {
+        std.Overflow => fail .Overflow,
+    }
+    let scaled_whole = std.u64.checked_add(scaled_whole_base, scaled_sub / sub_den) catch {
+        std.Overflow => fail .Overflow,
+    }
+    let rem_sub = scaled_sub % sub_den
+    blooddotdemo.timeline.subbeat_to_ns(scaled_whole, rem_sub, sub_den, milli_bpm) catch {
         blooddotdemo.timeline.TimelineError.Overflow => fail .Overflow,
         _ => fail .InvalidBpm,
     }
@@ -224,9 +239,7 @@ pub fn ChoreographyRecorder.record_hover(
     if t_end_ns < t_start_ns || t_start_ns < rec.last_t_ns {
         fail .NonMonotonicTimestamp
     }
-    if t_start_ns > rec.last_t_ns {
-        push_keyframe(mut rec, t_start_ns, x, y, .Whip, 0.35)?
-    }
+    push_keyframe(mut rec, t_start_ns, x, y, .Whip, 0.35)?
     push_keyframe(mut rec, t_end_ns, x, y, .Hold, 0.55)?
     rec.hover_spans.push(HoverSpan {
         start_ns: t_start_ns,
@@ -362,6 +375,16 @@ pub fn BrowserChoreography.to_cursor_track(
                 max_radius_px: trig.max_radius_px * 1.15,
                 color: ring_color,
             })
+        }
+    }
+
+    clicks.sort_by { a, b =>
+        if a.t_ns < b.t_ns {
+            .Less
+        } else if a.t_ns > b.t_ns {
+            .Greater
+        } else {
+            .Equal
         }
     }
 

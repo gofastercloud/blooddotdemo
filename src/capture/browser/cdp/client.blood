@@ -205,6 +205,58 @@ pub fn CdpClient.discover_targets<T: CdpTransport>(mut client: CdpClient<T>) -> 
     parse_target_list(body, client.max_payload_bytes) catch { e => fail .Codec(e) }
 }
 
+/// Yields or sleeps for `ms` milliseconds between polling attempts on the transport.
+pub fn CdpClient.poll_delay_ms<T: CdpTransport>(mut client: CdpClient<T>, ms: u64) {
+    client.transport.poll_delay_ms(ms)
+}
+
+/// Waits for an event whose `method` matches `expected_method` up to `timeout_ms`,
+/// polling with `poll_delay_ms` when the transport queue is temporarily empty.
+/// Returns `.None` if `timeout_ms` elapses without receiving the event.
+pub fn CdpClient.wait_for_event_timeout<T: CdpTransport>(
+    mut client: CdpClient<T>,
+    expected_method: str,
+    timeout_ms: u64,
+) -> Option<CdpEvent> fails { ClientError } {
+    let retained: Vec<CdpEvent> = []
+    let found: Option<CdpEvent> = .None
+    let buffered = client.drain_events()
+    for i in 0..buffered.len() {
+        let ev = buffered[i].clone()
+        if found.is_none() && ev.method == expected_method {
+            found = .Some(move ev)
+        } else {
+            retained.push(move ev)
+        }
+    }
+    for i in 0..retained.len() {
+        push_buffered_event(mut client, retained[i].clone())?
+    }
+    if found is .Some(ev) { return .Some(ev) }
+
+    let step_ms: u64 = if timeout_ms < 50 { std.num.max(1, timeout_ms) } else { 50 }
+    let elapsed_ms: u64 = 0
+    loop {
+        let frame = try recv_and_decode(mut client)
+        match frame {
+            .Ok(.Event(ev)) => {
+                if ev.method == expected_method { return .Some(ev) }
+                push_buffered_event(mut client, move ev)?
+            }
+            .Ok(.Response(resp)) => fail .UnexpectedResponseId { expected: 0, actual: resp.id },
+            .Err(.Transport(.QueueEmpty)) => {
+                if elapsed_ms >= timeout_ms {
+                    return .None
+                }
+                let wait_ms = std.num.min(step_ms, timeout_ms - elapsed_ms)
+                client.poll_delay_ms(wait_ms)
+                elapsed_ms += wait_ms
+            }
+            .Err(err) => fail err,
+        }
+    }
+}
+
 /// Closes the underlying `CdpTransport`.
 pub fn CdpClient.close<T: CdpTransport>(mut client: CdpClient<T>) fails { ClientError } {
     client.transport.close() catch { e => fail .Transport(e) }

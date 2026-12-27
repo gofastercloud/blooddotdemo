@@ -347,3 +347,103 @@ test "runner fails closed on PlateLimits exceeded, eval exception, and empty sto
     let eval_res = try run_browser_storyboard(mut eval_client, eval_sb)
     assert(eval_res.err() == .Some(.EvalException("Runtime.evaluate raised exceptionDetails")))
 }
+
+test "choreography handles sequential hover, fractional bpm, beat carry, and click ordering" {
+    // 1. Fractional BPM (120.5 and 0.4) and near-integer beat carry (1.9999999).
+    let frac_bpm_ns = beat_offset_to_ns(1.0, 120.5)?
+    assert(frac_bpm_ns == 497_925_311)
+    let sub_one_bpm_ns = beat_offset_to_ns(1.0, 0.4)?
+    assert(sub_one_bpm_ns == 150_000_000_000)
+    let carry_ns = beat_offset_to_ns(1.9999999, 120.0)?
+    assert(carry_ns == 1_000_000_000)
+
+    // 2. Sequential record_hover (t_start_ns == rec.last_t_ns and t_start_ns == 0) emits start keyframe.
+    let rec0 = ChoreographyRecorder.new(0.0, 0.0)?
+    rec0.record_hover(0, 200_000_000, 320.0, 180.0, .Some("#hero"), .None)?
+    let choreo0 = rec0.finish(200_000_000)?
+    assert(choreo0.keyframes.len() == 3)
+    assert(choreo0.keyframes[1].t_ns == 0)
+    assert(browser_approx_eq(choreo0.keyframes[1].x, 320.0, 1.0e-6))
+    assert(browser_approx_eq(choreo0.keyframes[1].y, 180.0, 1.0e-6))
+
+    let rec_seq = ChoreographyRecorder.new(10.0, 10.0)?
+    rec_seq.record_move(0, 100_000_000, 50.0, 50.0, .Linear)?
+    rec_seq.record_hover(100_000_000, 300_000_000, 250.0, 150.0, .Some("#card"), .None)?
+    let choreo_seq = rec_seq.finish(300_000_000)?
+    // Keyframes: [0: (10,10), 1: (50,50)@100ms, 2: (250,150)@100ms, 3: (250,150)@300ms]
+    assert(choreo_seq.keyframes.len() == 4)
+    assert(choreo_seq.keyframes[2].t_ns == 100_000_000)
+    assert(browser_approx_eq(choreo_seq.keyframes[2].x, 250.0, 1.0e-6))
+
+    // 3. Direct ChoreographyRecorder dblclick followed by click < 120ms later still yields sorted ClickEvents.
+    let rec_clk = ChoreographyRecorder.new(0.0, 0.0)?
+    rec_clk.record_click(100_000_000, 10.0, 10.0, true)?
+    rec_clk.record_click(150_000_000, 20.0, 20.0, false)?
+    let choreo_clk = rec_clk.finish(300_000_000)?
+    let white = LinearPixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let track = BrowserChoreography.to_cursor_track(choreo_clk, 1.0, white, white)?
+    assert(track.clicks.len() == 3)
+    assert(track.clicks[0].t_ns == 100_000_000)
+    assert(track.clicks[1].t_ns == 150_000_000)
+    assert(track.clicks[2].t_ns == 220_000_000)
+}
+
+test "runner honours default_timeout_ms, poll_delay_ms, and dblclick ripple gap" {
+    // 1. WaitFor with timeout_ms=0 falls back to default_timeout_ms and invokes poll_delay_ms.
+    let mock = MockCdpTransport.new("ws://127.0.0.1:9222/devtools/page/1", DEFAULT_MAX_PAYLOAD_BYTES)?
+    let id: u64 = 1
+    mock.push_inbound_frame(ok_frame(id, viewport_json(800, 600, "1.0")))
+    id += 1
+    // WaitFor poll 1 misses, poll 2 hits.
+    mock.push_inbound_frame(ok_frame(id, "{\"root\":{\"nodeId\":1}}"))
+    id += 1
+    mock.push_inbound_frame(ok_frame(id, "{\"nodeId\":0}"))
+    id += 1
+    mock.push_inbound_frame(ok_frame(id, "{\"root\":{\"nodeId\":1}}"))
+    id += 1
+    mock.push_inbound_frame(ok_frame(id, "{\"nodeId\":7}"))
+    id += 1
+    // DblClick (5 frames) + Click (3 frames) + fallback screenshot when frames.is_empty().
+    for _k in 0..8 {
+        mock.push_inbound_frame(ok_frame(id, "{}"))
+        id += 1
+    }
+    push_screenshot_reply(mut mock, id, make_solid_png_b64(4, 4, 0, 0, 0, 255))
+
+    let sb = BrowserStoryboard {
+        actions: [
+            .WaitFor { selector: "#ready", timeout_ms: 0 },
+            .DblClick { target: .Point { x: 40.0, y: 40.0 }, button: .Left, duration_ms: 50 },
+            .Click { target: .Point { x: 80.0, y: 80.0 }, button: .Left, duration_ms: 50 },
+        ],
+        capture_after_each_action: false,
+        capture_initial_frame: false,
+        default_timeout_ms: 400,
+        bpm: 120.0,
+        session_id: .None,
+        limits: PlateLimits.default(),
+    }
+    let client = CdpClient.new(move mock, DEFAULT_MAX_PAYLOAD_BYTES)
+    let res = run_browser_storyboard(mut client, sb)?
+    assert(client.transport_view().total_delayed_ms() >= 100)
+    assert(res.choreography.click_triggers.len() == 2)
+    let second_min_t = res.choreography.click_triggers[0].t_ns + DEFAULT_DOUBLE_CLICK_GAP_NS
+    assert(res.choreography.click_triggers[1].t_ns >= second_min_t)
+
+    // 2. Goto(wait_until_load: true) times out via default_timeout_ms when loadEventFired never arrives.
+    let goto_mock = MockCdpTransport.new("ws://127.0.0.1:9222/devtools/page/1", DEFAULT_MAX_PAYLOAD_BYTES)?
+    goto_mock.push_inbound_frame(ok_frame(1, viewport_json(800, 600, "1.0")))
+    goto_mock.push_inbound_frame(ok_frame(2, "{\"frameId\":\"F1\"}"))
+    let goto_sb = BrowserStoryboard {
+        actions: [.Goto { url: "http://127.0.0.1:8080/", wait_until_load: true }],
+        capture_after_each_action: false,
+        capture_initial_frame: false,
+        default_timeout_ms: 120,
+        bpm: 120.0,
+        session_id: .None,
+        limits: PlateLimits.default(),
+    }
+    let goto_client = CdpClient.new(move goto_mock, DEFAULT_MAX_PAYLOAD_BYTES)
+    let goto_res = try run_browser_storyboard(mut goto_client, goto_sb)
+    assert(goto_res.err() == .Some(.TimeoutExceeded { action: "goto(http://127.0.0.1:8080/)", timeout_ms: 120 }))
+}

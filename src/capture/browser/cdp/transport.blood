@@ -21,6 +21,7 @@ pub trait CdpTransport {
     fn send_frame(mut t: Self, payload: str) fails { TransportError };
     fn recv_frame(mut t: Self, max_bytes: u64) -> str fails { TransportError };
     fn http_get(mut t: Self, path: str, max_bytes: u64) -> str fails { TransportError };
+    fn poll_delay_ms(mut t: Self, ms: u64);
     fn close(mut t: Self) fails { TransportError };
 }
 
@@ -43,6 +44,7 @@ pub struct MockCdpTransport {
     priv inbound_cursor: u64,
     priv version_reply: Option<MockReply>,
     priv target_list_reply: Option<MockReply>,
+    priv delayed_ms: u64,
 }
 
 priv fn parse_checked_endpoint(url: str, expected: CdpScheme) -> CdpEndpoint fails { TransportError } {
@@ -80,6 +82,7 @@ priv fn init_mock(move http_ep: CdpEndpoint, move ws_ep: CdpEndpoint, max_payloa
         inbound_cursor: 0,
         version_reply: .None,
         target_list_reply: .None,
+        delayed_ms: 0,
     }
 }
 
@@ -161,6 +164,11 @@ pub fn MockCdpTransport.ws_endpoint(t: MockCdpTransport) -> CdpEndpoint {
     t.ws_endpoint.clone()
 }
 
+/// Returns the cumulative simulated poll delay in milliseconds recorded by `poll_delay_ms`.
+pub fn MockCdpTransport.total_delayed_ms(t: MockCdpTransport) -> u64 {
+    t.delayed_ms
+}
+
 impl CdpTransport for MockCdpTransport {
     fn send_frame(mut t: MockCdpTransport, payload: str) fails { TransportError } {
         if t.closed { fail .Closed }
@@ -191,6 +199,10 @@ impl CdpTransport for MockCdpTransport {
             .None => fail .Io("no scripted discovery response for ${path}"),
         }
         resolve_reply(move reply, max_bytes, t.max_payload_bytes)?
+    }
+
+    fn poll_delay_ms(mut t: MockCdpTransport, ms: u64) {
+        t.delayed_ms += ms
     }
 
     fn close(mut t: MockCdpTransport) fails { TransportError } {
