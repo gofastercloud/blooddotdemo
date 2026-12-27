@@ -1,0 +1,105 @@
+/// Fail-closed confined filesystem loader for GLB 2.0 assets.
+///
+/// Confines all filesystem reads to `asset_root` using canonical path checks,
+/// rejecting traversal, out-of-root absolute paths, and directory/leaf symlinks,
+/// then delegates container decoding to `parse_glb_bytes`.
+namespace blooddotdemo.scene3d
+
+priv fn trim_slashes(p: str) -> str {
+    let out = p.clone()
+    while out.len() > 1 && (out.ends_with("/") || out.ends_with("\\")) { out = out[0..(out.len() - 1)].clone() }
+    out
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    if p.len() >= 2 {
+        let b = p.byte(0)
+        if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) && p.byte(1) == 58 { return true }
+    }
+    false
+}
+
+priv fn validate_path_chars(p: str, label: str) fails { GlbError } {
+    if p.is_empty() { fail .InvalidPath { path: p.clone(), reason: "${label} must not be empty" } }
+    if p.contains("\0") || p.contains("\n") || p.contains("\r") {
+        fail .InvalidPath { path: p.clone(), reason: "${label} contains control characters" }
+    }
+    for part in p.split("/") {
+        for seg in part.split("\\") {
+            if seg == ".." { fail .PathTraversal { path: p.clone() } }
+        }
+    }
+}
+
+priv fn exists_or_link(p: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(p)) is .Ok(true) { return true }
+    (try std.sys.Fs.lstat(p)) is .Ok(_)
+}
+
+priv fn is_under_root(cand: str, canon_root: str) -> bool {
+    let c = trim_slashes(cand)
+    let r = trim_slashes(canon_root)
+    if c == r { return true }
+    if r == "/" { return c.starts_with("/") }
+    c.starts_with("${r}/") || c.starts_with("${r}\\")
+}
+
+priv fn resolve_existing_dir(p: str, op: str) -> str needs { std.sys.Fs } fails { GlbError } {
+    let norm = std.path.normalize_in(std.path.host_flavor(), p)
+    let res = std.sys.Fs.resolve(norm) catch {
+        e => fail .IoFailure { operation: op.clone(), path: p.clone(), message: e.kind.message() },
+    }
+    trim_slashes(res)
+}
+
+priv fn resolve_confined_path(asset_root: str, candidate: str) -> str needs { std.sys.Fs } fails { GlbError } {
+    validate_path_chars(asset_root, "asset_root")?
+    validate_path_chars(candidate, "candidate")?
+    let canon_root = resolve_existing_dir(asset_root, "resolve_asset_root")?
+    let st = std.sys.Fs.stat(canon_root) catch { e => fail .IoFailure { operation: "stat_asset_root", path: canon_root.clone(), message: e.kind.message() } }
+    if st.kind != .Dir { fail .InvalidPath { path: asset_root.clone(), reason: "asset_root must be a directory" } }
+    let rel_input = if is_abs_path(candidate) {
+        let norm_cand = std.path.normalize_in(std.path.host_flavor(), candidate)
+        let resolved_cand = if exists_or_link(norm_cand) {
+            resolve_existing_dir(norm_cand, "resolve_absolute_path")?
+        } else {
+            trim_slashes(norm_cand)
+        }
+        if !is_under_root(resolved_cand, canon_root) { fail .AbsoluteEscape { path: candidate.clone() } }
+        if resolved_cand == canon_root { fail .InvalidPath { path: candidate.clone(), reason: "candidate must name a file" } }
+        let start = if canon_root == "/" { 1 } else { canon_root.len() + 1 }
+        resolved_cand[start..resolved_cand.len()].clone()
+    } else { candidate.clone() }
+
+    let fl = std.path.host_flavor()
+    let cur = canon_root.clone()
+    let seg_count: u64 = 0
+    for part in rel_input.split("/") {
+        for seg in part.split("\\") {
+            if seg.is_empty() || seg == "." { continue }
+            seg_count += 1
+            let next = std.path.join_in(fl, cur, seg)
+            if exists_or_link(next) {
+                let res = std.sys.Fs.resolve(next) catch { _ => fail .SymlinkEscape { path: candidate.clone(), resolved: next.clone() } }
+                if !is_under_root(res, canon_root) { fail .SymlinkEscape { path: candidate.clone(), resolved: res } }
+                cur = trim_slashes(res)
+            } else { cur = next }
+        }
+    }
+    if seg_count == 0 { fail .InvalidPath { path: candidate.clone(), reason: "candidate has no file component" } }
+    if !is_under_root(cur, canon_root) { fail .OutOfRoot { path: candidate.clone(), resolved: cur } }
+    cur
+}
+
+/// Loads and parses a `.glb` asset confined to `asset_root` without following leaf symlinks.
+//bsq:future-use gofastercloud/blooddotdemo#110
+pub fn load_glb_confined(
+    asset_root: str, candidate: str, limits: GlbLimits,
+) -> GlbAsset needs { std.sys.Fs } fails { GlbError } {
+    let target = resolve_confined_path(asset_root, candidate)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, limits.max_file_bytes) catch {
+        e => fail .IoFailure { operation: "read_regular_bounded_nofollow", path: target.clone(), message: e.kind.message() },
+    }
+    parse_glb_bytes(bytes.view_of(), limits)?
+}
