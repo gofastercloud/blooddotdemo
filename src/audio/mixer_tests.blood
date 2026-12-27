@@ -1,0 +1,330 @@
+namespace blooddotdemo
+
+priv fn make_constant_buffer(frames: u64, left_val: f64, right_val: f64) -> StereoBuffer {
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: Vec.filled(frames, left_val),
+        right: Vec.filled(frames, right_val),
+    }
+}
+
+priv fn make_sine_buffer(frames: u64, freq_hz: f64, amp: f64) -> StereoBuffer {
+    let left = Vec.with_capacity(frames)
+    let right = Vec.with_capacity(frames)
+    let sr = AUDIO_SAMPLE_RATE_HZ.to_f64()
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * freq_hz * i.to_f64() / sr) * amp
+        left.push(s)
+        right.push(s)
+    }
+    StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: left,
+        right: right,
+    }
+}
+
+priv fn mixer_window_rms(buf: StereoBuffer, start: u64, end: u64) -> f64 {
+    if end <= start || end > buf.frames {
+        return 0.0
+    }
+    let sum_sq = 0.0
+    for i in start..end {
+        sum_sq += buf.left[i] * buf.left[i] + buf.right[i] * buf.right[i]
+    }
+    std.f64.sqrt(sum_sq / ((end - start) * 2).to_f64())
+}
+
+test "digital silence is exact 0.0 for empty timeline, zero-gain events, and past-end events" {
+    let empty_events: Vec<AudioEvent> = []
+    let silent = mix_timeline(empty_events, 500_000_000, default_sidechain_config())?
+    assert(silent.frames == 24_000)
+    assert(stereo_buffer_is_digital_silence(silent))
+    for i in 0..silent.frames {
+        assert(std.f64.to_bits(silent.left[i]) == 0)
+        assert(std.f64.to_bits(silent.right[i]) == 0)
+    }
+
+    // Zero-gain and negative-gain events, plus an event starting past total_duration_ns.
+    let events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Music,
+            start_ns: 0,
+            gain: 0.0,
+            pan: 0.0,
+            source: .Buffer { buffer: make_constant_buffer(4_800, 0.5, 0.5) },
+        },
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 50_000_000,
+            gain: -1.0,
+            pan: 0.0,
+            source: .Foley { cue: .UiClick { pitch_hz: 1_200.0 }, seed: 7 },
+        },
+        AudioEvent {
+            bus: .Narration,
+            start_ns: 500_000_000,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: make_constant_buffer(4_800, 0.8, 0.8) },
+        },
+    ]
+    let out = mix_timeline(events, 500_000_000, default_sidechain_config())?
+    assert(out.frames == 24_000)
+    assert(stereo_buffer_is_digital_silence(out))
+
+    // Zero-duration timeline returns 0 frames cleanly.
+    let zero_dur = mix_timeline(events, 0, default_sidechain_config())?
+    assert(zero_dur.frames == 0)
+}
+
+test "exact nanosecond-to-sample alignment and clean truncation at total_duration_ns" {
+    // 125_000_000 ns = 6_000 samples at 48 kHz.
+    let start_ns: u64 = 125_000_000
+    let expected_start = ns_to_sample(start_ns)
+    assert(expected_start == 6_000)
+
+    let impulse = make_constant_buffer(10_000, 0.5, 0.5)
+    let events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Foley,
+            start_ns: start_ns,
+            gain: 1.0,
+            pan: -1.0,
+            source: .Buffer { buffer: impulse },
+        },
+    ]
+
+    // Total duration = 200_000_000 ns = 9_600 frames -> truncates the 10_000-frame buffer at 9_600.
+    let out = mix_timeline(events, 200_000_000, disabled_sidechain_config())?
+    assert(out.frames == 9_600)
+
+    // Strictly silent before start_frame.
+    for i in 0..expected_start {
+        assert(out.left[i] == 0.0)
+        assert(out.right[i] == 0.0)
+    }
+    // Active from exact start_frame until end of buffer.
+    assert(std.f64.abs(out.left[expected_start] - 0.5) < 1.0e-12)
+    assert(out.right[expected_start] == 0.0)
+    assert(std.f64.abs(out.left[9_599] - 0.5) < 1.0e-12)
+}
+
+test "constant-power stereo panning law across left, centre, and right" {
+    let mono_in = make_constant_buffer(480, 1.0, 1.0)
+    let dur_ns: u64 = 10_000_000
+
+    let left_ev = [AudioEvent {
+        bus: .Foley,
+        start_ns: 0,
+        gain: 1.0,
+        pan: -1.0,
+        source: .Buffer { buffer: mono_in },
+    }]
+    let centre_ev = [AudioEvent {
+        bus: .Foley,
+        start_ns: 0,
+        gain: 1.0,
+        pan: 0.0,
+        source: .Buffer { buffer: make_constant_buffer(480, 1.0, 1.0) },
+    }]
+    let right_ev = [AudioEvent {
+        bus: .Foley,
+        start_ns: 0,
+        gain: 1.0,
+        pan: 1.0,
+        source: .Buffer { buffer: make_constant_buffer(480, 1.0, 1.0) },
+    }]
+
+    let out_l = mix_timeline(left_ev, dur_ns, disabled_sidechain_config())?
+    let out_c = mix_timeline(centre_ev, dur_ns, disabled_sidechain_config())?
+    let out_r = mix_timeline(right_ev, dur_ns, disabled_sidechain_config())?
+
+    assert(std.f64.abs(out_l.left[0] - 1.0) < 1.0e-12)
+    assert(out_l.right[0] == 0.0)
+
+    assert(std.f64.abs(out_c.left[0] - out_c.right[0]) < 1.0e-12)
+    let pwr_l = out_l.left[0] * out_l.left[0] + out_l.right[0] * out_l.right[0]
+    let pwr_c = out_c.left[0] * out_c.left[0] + out_c.right[0] * out_c.right[0]
+    let pwr_r = out_r.left[0] * out_r.left[0] + out_r.right[0] * out_r.right[0]
+    assert(std.f64.abs(pwr_l - 1.0) < 1.0e-12)
+    assert(std.f64.abs(pwr_c - 1.0) < 1.0e-12)
+    assert(std.f64.abs(pwr_r - 1.0) < 1.0e-12)
+
+    assert(out_r.left[0] == 0.0)
+    assert(std.f64.abs(out_r.right[0] - 1.0) < 1.0e-12)
+}
+
+test "RMS sidechain ducker attenuates Music and Ambient beneath Narration and recovers smoothly" {
+    // 2.0 s timeline at 48 kHz = 96_000 frames.
+    // Music + Ambient run for the full 2.0 s; Narration runs from 0.4 s to 1.0 s.
+    let total_ns: u64 = 2_000_000_000
+    let music_buf = make_sine_buffer(96_000, 220.0, 0.40)
+    let ambient_buf = make_sine_buffer(96_000, 110.0, 0.20)
+    let narration_buf = make_sine_buffer(28_800, 180.0, 0.50) // 0.6 s
+
+    let events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Music,
+            start_ns: 0,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: music_buf },
+        },
+        AudioEvent {
+            bus: .Ambient,
+            start_ns: 0,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: ambient_buf },
+        },
+        AudioEvent {
+            bus: .Narration,
+            start_ns: 400_000_000,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: narration_buf },
+        },
+    ]
+
+    let cfg = default_sidechain_config()
+    let env = compute_sidechain_envelope(
+        mix_timeline(
+            [AudioEvent {
+                bus: .Narration,
+                start_ns: 400_000_000,
+                gain: 1.0,
+                pan: 0.0,
+                source: .Buffer { buffer: make_sine_buffer(28_800, 180.0, 0.50) },
+            }],
+            total_ns,
+            cfg,
+        )?,
+        cfg,
+    )
+
+    // Before narration (0..19_200): envelope is unity.
+    assert(env[0] == 1.0)
+    assert(env[19_000] == 1.0)
+
+    // Deep inside narration (around 0.8 s = frame 38_400): envelope is significantly ducked.
+    assert(env[38_400] < 0.45)
+
+    // Smoothness check: no sample-to-sample jumps (zipper noise) across the entire envelope.
+    for i in 1..env.len() {
+        assert(std.f64.abs(env[i] - env[i - 1]) < 0.01)
+    }
+
+    // Recovery after narration ends at 1.0 s (frame 48_000): by 1.9 s (frame 91_200), near unity.
+    assert(env[91_200] > 0.95)
+
+    // Verify actual mixed output: Music+Ambient energy before narration vs after narration.
+    let mixed = mix_timeline(events, total_ns, cfg)?
+    let pre_rms = mixer_window_rms(mixed, 2_400, 16_800)
+    let post_rms = mixer_window_rms(mixed, 86_400, 95_000)
+    assert(std.f64.abs(pre_rms - post_rms) < 0.02)
+}
+
+test "Foley bus is not ducked by Narration and overlapping mixing is bit-identical across runs" {
+    let total_ns: u64 = 600_000_000
+    let nar = make_sine_buffer(28_800, 160.0, 0.6)
+    let foley_cue = FoleyCue.Keystroke { key_code: 12, velocity: 0.9 }
+
+    let only_foley = [
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 200_000_000,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Foley { cue: foley_cue, seed: 42 },
+        },
+    ]
+    let foley_plus_nar = [
+        AudioEvent {
+            bus: .Narration,
+            start_ns: 0,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: nar },
+        },
+        AudioEvent {
+            bus: .Foley,
+            start_ns: 200_000_000,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Foley { cue: foley_cue, seed: 42 },
+        },
+    ]
+
+    let cfg = default_sidechain_config()
+    let f_only = mix_timeline(only_foley, total_ns, cfg)?
+    let n_only = mix_timeline(
+        [AudioEvent {
+            bus: .Narration,
+            start_ns: 0,
+            gain: 1.0,
+            pan: 0.0,
+            source: .Buffer { buffer: make_sine_buffer(28_800, 160.0, 0.6) },
+        }],
+        total_ns,
+        cfg,
+    )?
+    let combined_a = mix_timeline(foley_plus_nar, total_ns, cfg)?
+    let combined_b = mix_timeline(foley_plus_nar, total_ns, cfg)?
+
+    // Bit-identical across repeated runs, and Foley adds linearly without sidechain attenuation.
+    for i in 0..combined_a.frames {
+        assert(std.f64.to_bits(combined_a.left[i]) == std.f64.to_bits(combined_b.left[i]))
+        assert(std.f64.to_bits(combined_a.right[i]) == std.f64.to_bits(combined_b.right[i]))
+        assert(std.f64.abs(combined_a.left[i] - (n_only.left[i] + f_only.left[i])) < 1.0e-12)
+    }
+}
+
+test "error bounds, overlapping bus summation, and post-narration digital silence" {
+    // Duration exceeding MAX_AUDIO_DURATION_NS fails cleanly.
+    let too_long = try mix_timeline([], MAX_AUDIO_DURATION_NS + 1, default_sidechain_config())
+    assert(too_long is .Err(.DurationExceedsCap))
+
+    // Non-finite sample in BYO buffer fails cleanly.
+    let bad_buf = StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: 2,
+        left: [0.0, std.f64.NAN],
+        right: [0.0, 0.0],
+    }
+    let bad_ev = [AudioEvent {
+        bus: .Music,
+        start_ns: 0,
+        gain: 1.0,
+        pan: 0.0,
+        source: .Buffer { buffer: bad_buf },
+    }]
+    let bad_res = try mix_timeline(bad_ev, 100_000_000, default_sidechain_config())
+    assert(bad_res is .Err(.NonFiniteSample))
+
+    // Overlapping events sum in f64 headroom, and trailing silence after cues end is exact 0.0.
+    let overlap_events: Vec<AudioEvent> = [
+        AudioEvent {
+            bus: .Narration,
+            start_ns: 0,
+            gain: 1.0,
+            pan: -1.0,
+            source: .Buffer { buffer: make_constant_buffer(2_400, 0.8, 0.8) },
+        },
+        AudioEvent {
+            bus: .Narration,
+            start_ns: 0,
+            gain: 1.0,
+            pan: -1.0,
+            source: .Buffer { buffer: make_constant_buffer(2_400, 0.6, 0.6) },
+        },
+    ]
+    let out = mix_timeline(overlap_events, 200_000_000, default_sidechain_config())?
+    assert(std.f64.abs(out.left[0] - 1.4) < 1.0e-12)
+    for i in 2_400..out.frames {
+        assert(std.f64.to_bits(out.left[i]) == 0)
+        assert(std.f64.to_bits(out.right[i]) == 0)
+    }
+}
