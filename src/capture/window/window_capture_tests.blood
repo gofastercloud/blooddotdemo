@@ -1,0 +1,320 @@
+/// Unit tests for Layer 3 window capture FFI, scope validation, permission
+/// decoding, cursor-exclusion invariants, session lifecycle, and non-macOS
+/// stub behaviour.
+namespace blooddotdemo
+
+/// Deterministic in-memory `CaptureHost` layer for happy-path lifecycle tests.
+priv layer MockCaptureOk: CaptureHost {
+    fn check_permissions() -> PermissionStatus fails { CaptureError } {
+        PermissionStatus {
+            screen_recording: .Authorized,
+            microphone: .NotDetermined,
+        }
+    }
+
+    fn open_session(_scope: CaptureScope, _options: CaptureOptions) -> u64 fails { CaptureError } {
+        0xCAFE_BABE
+    }
+
+    fn grab_frame(_handle: u64, _timeout_ms: u32) -> CaptureFrame fails { CaptureError } {
+        CaptureFrame {
+            width: 2,
+            height: 2,
+            stride_bytes: 8,
+            pixel_format: PIXEL_FORMAT_BGRA8,
+            pts_ns: 1_000_000,
+            frame_index: 1,
+            pixels: [
+                10, 20, 30, 255, 40, 50, 60, 255,
+                70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+            cursor_excluded: true,
+        }
+    }
+
+    fn close_session(_handle: u64) {}
+}
+
+/// Host layer that traps if `open_session` is reached, proving Blood-side
+/// scope validation fails closed before crossing into `CaptureHost`.
+priv layer MockCaptureForbidOpen: CaptureHost {
+    fn check_permissions() -> PermissionStatus fails { CaptureError } {
+        PermissionStatus {
+            screen_recording: .Denied,
+            microphone: .Denied,
+        }
+    }
+
+    fn open_session(_scope: CaptureScope, _options: CaptureOptions) -> u64 fails { CaptureError } {
+        assert(false)
+        0
+    }
+
+    fn grab_frame(_handle: u64, _timeout_ms: u32) -> CaptureFrame fails { CaptureError } {
+        fail .SessionClosed
+    }
+
+    fn close_session(_handle: u64) {}
+}
+
+/// Host layer simulating a Linux/unsupported platform host stub.
+priv layer MockCaptureUnsupported: CaptureHost {
+    fn check_permissions() -> PermissionStatus fails { CaptureError } {
+        fail .UnsupportedPlatform
+    }
+
+    fn open_session(_scope: CaptureScope, _options: CaptureOptions) -> u64 fails { CaptureError } {
+        fail .UnsupportedPlatform
+    }
+
+    fn grab_frame(_handle: u64, _timeout_ms: u32) -> CaptureFrame fails { CaptureError } {
+        fail .UnsupportedPlatform
+    }
+
+    fn close_session(_handle: u64) {}
+}
+
+/// Host layer that violates the cursor-exclusion invariant (`cursor_excluded: false`).
+priv layer MockCaptureLeakyCursor: CaptureHost {
+    fn check_permissions() -> PermissionStatus fails { CaptureError } {
+        PermissionStatus {
+            screen_recording: .Authorized,
+            microphone: .Authorized,
+        }
+    }
+
+    fn open_session(_scope: CaptureScope, _options: CaptureOptions) -> u64 fails { CaptureError } {
+        1
+    }
+
+    fn grab_frame(_handle: u64, _timeout_ms: u32) -> CaptureFrame fails { CaptureError } {
+        CaptureFrame {
+            width: 1,
+            height: 1,
+            stride_bytes: 4,
+            pixel_format: PIXEL_FORMAT_BGRA8,
+            pts_ns: 0,
+            frame_index: 1,
+            pixels: [0, 0, 0, 255],
+            cursor_excluded: false,
+        }
+    }
+
+    fn close_session(_handle: u64) {}
+}
+
+/// Host layer that returns a null handle despite succeeding.
+priv layer MockCaptureNullHandle: CaptureHost {
+    fn check_permissions() -> PermissionStatus fails { CaptureError } {
+        PermissionStatus {
+            screen_recording: .Authorized,
+            microphone: .Authorized,
+        }
+    }
+
+    fn open_session(_scope: CaptureScope, _options: CaptureOptions) -> u64 fails { CaptureError } {
+        0
+    }
+
+    fn grab_frame(_handle: u64, _timeout_ms: u32) -> CaptureFrame fails { CaptureError } {
+        fail .SessionClosed
+    }
+
+    fn close_session(_handle: u64) {}
+}
+
+priv fn make_repeated_a(count: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _i in 0..count {
+        b.push_byte(97)
+    }
+    b.to_str()?
+}
+
+priv fn is_invalid_scope(err: CaptureError) -> bool {
+    match err {
+        .InvalidScope(_) => true,
+        _ => false,
+    }
+}
+
+test "scope validation rejects zero window id, empty, whitespace, NUL, and overlong bundle ids" {
+    let zero_id = try validate_scope(.WindowId(0))
+    assert(zero_id.is_err())
+    if zero_id is .Err(e) {
+        assert(is_invalid_scope(e))
+    }
+
+    let empty_bundle = try validate_scope(.AppBundle(""))
+    assert(empty_bundle.is_err())
+    if empty_bundle is .Err(e) {
+        assert(is_invalid_scope(e))
+    }
+
+    let ws_bundle = try validate_scope(.AppBundle("   \t\n "))
+    assert(ws_bundle.is_err())
+    if ws_bundle is .Err(e) {
+        assert(is_invalid_scope(e))
+    }
+
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("com.example")
+    nul_bytes.push_byte(0)
+    nul_bytes.push_str("app")
+    let nul_str = nul_bytes.to_str()?
+    let nul_bundle = try validate_scope(.AppBundle(nul_str))
+    assert(nul_bundle.is_err())
+    if nul_bundle is .Err(e) {
+        assert(is_invalid_scope(e))
+    }
+
+    let overlong = make_repeated_a(MAX_APP_BUNDLE_LEN + 1)?
+    let overlong_res = try validate_scope(.AppBundle(overlong))
+    assert(overlong_res.is_err())
+    if overlong_res is .Err(e) {
+        assert(is_invalid_scope(e))
+    }
+
+    // Valid scopes succeed, including exact maximum bundle length.
+    let valid_id = validate_scope(.WindowId(42))?
+    assert(valid_id == .WindowId(42))
+
+    let exact_max = make_repeated_a(MAX_APP_BUNDLE_LEN)?
+    let valid_max = validate_scope(.AppBundle(exact_max.clone()))?
+    assert(valid_max == .AppBundle(exact_max))
+}
+
+test "WindowCaptureSession.open fails closed before calling CaptureHost on invalid scopes" {
+    provide { MockCaptureForbidOpen } {
+        let r1 = try WindowCaptureSession.open(.WindowId(0), CaptureOptions.default())
+        assert(r1.is_err())
+
+        let r2 = try WindowCaptureSession.open(.AppBundle("  "), CaptureOptions.default())
+        assert(r2.is_err())
+    }
+}
+
+test "permission state decoding maps all ABI states and fails closed on unknown values" {
+    assert(decode_permission_state(PERMISSION_NOT_DETERMINED) == .NotDetermined)
+    assert(decode_permission_state(PERMISSION_RESTRICTED) == .Restricted)
+    assert(decode_permission_state(PERMISSION_DENIED) == .Denied)
+    assert(decode_permission_state(PERMISSION_AUTHORIZED) == .Authorized)
+    assert(decode_permission_state(PERMISSION_UNSUPPORTED) == .Unsupported)
+    assert(decode_permission_state(-1) == .Denied)
+    assert(decode_permission_state(999) == .Denied)
+}
+
+test "capture error decoding maps all C-ABI status codes deterministically" {
+    assert(decode_capture_error(CAPTURE_INVALID_ARG) == .InvalidArgument)
+    assert(is_invalid_scope(decode_capture_error(CAPTURE_INVALID_SCOPE)))
+    assert(decode_capture_error(CAPTURE_PERMISSION_DENIED) == .PermissionDenied)
+    assert(decode_capture_error(CAPTURE_NOT_FOUND) == .WindowNotFound)
+    assert(decode_capture_error(CAPTURE_UNSUPPORTED) == .UnsupportedPlatform)
+    assert(decode_capture_error(CAPTURE_TIMEOUT) == .Timeout)
+    assert(decode_capture_error(CAPTURE_BUFFER_TOO_SMALL) == .BufferTooSmall)
+    assert(decode_capture_error(CAPTURE_INTERNAL_ERROR) == .InternalError)
+    assert(decode_capture_error(12345) == .InternalError)
+}
+
+test "session lifecycle enforces cursor_excluded, idempotent close, and fail-closed grab after close" {
+    provide { MockCaptureOk } {
+        let perms = query_permissions()?
+        assert(perms.screen_recording == .Authorized)
+        assert(perms.microphone == .NotDetermined)
+
+        let opts = CaptureOptions { target_width: 1280, target_height: 720, fps: 30 }
+        let session = WindowCaptureSession.open(.AppBundle("com.apple.Terminal"), opts)?
+        defer session.close()
+
+        assert(session.is_open())
+        assert(session.scope() == .AppBundle("com.apple.Terminal"))
+        assert(session.options() == opts)
+
+        let frame = session.grab_frame(100)?
+        assert(frame.width == 2)
+        assert(frame.height == 2)
+        assert(frame.stride_bytes == 8)
+        assert(frame.pixel_format == PIXEL_FORMAT_BGRA8)
+        assert(frame.pixels.len() == 16)
+        assert(frame.cursor_excluded)
+
+        session.close()
+        assert(!session.is_open())
+        // Second close is a safe no-op.
+        session.close()
+        assert(!session.is_open())
+
+        let after_close = try session.grab_frame(100)
+        assert(after_close.is_err())
+        if after_close is .Err(e) {
+            assert(e == .SessionClosed)
+        }
+    }
+}
+
+test "session fails closed when host returns cursor_excluded false or null handle" {
+    provide { MockCaptureLeakyCursor } {
+        let session = WindowCaptureSession.open(.WindowId(7), CaptureOptions.default())?
+        defer session.close()
+        let res = try session.grab_frame(50)
+        assert(res.is_err())
+        if res is .Err(e) {
+            assert(e == .InternalError)
+        }
+    }
+
+    provide { MockCaptureNullHandle } {
+        let open_res = try WindowCaptureSession.open(.WindowId(7), CaptureOptions.default())
+        assert(open_res.is_err())
+        if open_res is .Err(e) {
+            assert(e == .InternalError)
+        }
+    }
+}
+
+test "non-macOS unsupported host maps cleanly to UnsupportedPlatform" {
+    provide { MockCaptureUnsupported } {
+        let perms_res = try query_permissions()
+        assert(perms_res.is_err())
+        if perms_res is .Err(e) {
+            assert(e == .UnsupportedPlatform)
+        }
+
+        let open_res = try WindowCaptureSession.open(.WindowId(1), CaptureOptions.default())
+        assert(open_res.is_err())
+        if open_res is .Err(e) {
+            assert(e == .UnsupportedPlatform)
+        }
+    }
+}
+
+test "native host permissions query does not prompt and rejects invalid scope" {
+    provide { std.Unsafe } {
+        provide { CaptureHost.Native } {
+            if std.os.target() is .Linux {
+                let perms_res = try query_permissions()
+                assert(perms_res.is_err())
+                if perms_res is .Err(e) {
+                    assert(e == .UnsupportedPlatform)
+                }
+
+                let open_res = try WindowCaptureSession.open(.WindowId(1), CaptureOptions.default())
+                assert(open_res.is_err())
+                if open_res is .Err(e) {
+                    assert(e == .UnsupportedPlatform)
+                }
+            } else {
+                let perms = query_permissions()?
+                assert(
+                    perms.screen_recording == .Authorized
+                        || perms.screen_recording == .Denied
+                        || perms.screen_recording == .NotDetermined
+                        || perms.screen_recording == .Restricted
+                )
+
+                let bad_open = try WindowCaptureSession.open(.WindowId(0), CaptureOptions.default())
+                assert(bad_open.is_err())
+            }
+        }
+    }
+}
