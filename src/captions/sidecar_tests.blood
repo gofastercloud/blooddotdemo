@@ -253,3 +253,50 @@ test "write_sidecars enforces confinement, non-destructive writes, and MemFs sym
         assert(res_alias.srt_path == .Some("/out/real/nested.srt"))
     }
 }
+
+test "zero-duration multi-subcue narration cue does not panic" {
+    let long_text = "One two three four five six seven eight nine ten eleven twelve"
+    let sched = new_schedule([
+        new_cue("zero", "step0", 1_000_000_000, 1_000_000_000, .Some(long_text)),
+    ], 1_000_000_000)
+
+    let opts = SidecarOptions {
+        max_chars_per_line: 15,
+        max_lines_per_cue: 2,
+        min_subcue_duration_ns: 500_000_000,
+        cue_gap_ns: 10_000_000,
+    }
+    let cues = build_caption_cues(sched, opts)?
+    assert(cues.len() >= 2)
+    for i in 0..cues.len() {
+        assert(cues[i].index == i + 1)
+        assert(cues[i].subcue_index == i)
+        assert(cues[i].subcue_count == cues.len())
+        assert(cues[i].start_ns == 1_000_000_000)
+        assert(cues[i].end_ns == 1_000_000_000)
+    }
+}
+
+test "large cue_gap_ns saturates without u64 overflow" {
+    let long_text = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
+    let sched = new_schedule([
+        new_cue("gap", "step1", 1_000_000_000, 5_000_000_000, .Some(long_text)),
+    ], 5_000_000_000)
+
+    let opts = SidecarOptions {
+        max_chars_per_line: 16,
+        max_lines_per_cue: 2,
+        min_subcue_duration_ns: 200_000_000,
+        cue_gap_ns: std.u64.MAX,
+    }
+    let cues = build_caption_cues(sched, opts)?
+    assert(cues.len() >= 2)
+    assert(cues[0].start_ns == 1_000_000_000)
+    assert(cues[cues.len() - 1].end_ns == 5_000_000_000)
+    for i in 0..cues.len() {
+        assert(cues[i].start_ns < cues[i].end_ns)
+        if i + 1 < cues.len() {
+            assert(cues[i].end_ns <= cues[i + 1].start_ns)
+        }
+    }
+}

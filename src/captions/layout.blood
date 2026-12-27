@@ -1,0 +1,313 @@
+/// Deterministic DP line-wrapping layout and sub-cue timing allocation.
+///
+/// Converts a resolved `NarrationSchedule` into balanced, UTF-8 safe
+/// `CaptionCue` records with non-overlapping nanosecond intervals.
+namespace blooddotdemo.captions
+
+priv fn validate_options(options: SidecarOptions) fails { CaptionError } {
+    if options.max_chars_per_line == 0 {
+        fail caption_error(.InvalidConfig, "max_chars_per_line must be greater than zero", .None)
+    }
+    if options.max_lines_per_cue == 0 {
+        fail caption_error(.InvalidConfig, "max_lines_per_cue must be greater than zero", .None)
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Advances from `start_byte` (a UTF-8 char boundary) by at most `max_chars`
+/// Unicode scalar values, returning an exact UTF-8 char boundary.
+priv fn advance_chars_boundary(s: str, start_byte: u64, max_chars: u64) -> u64 {
+    let len = s.len()
+    let pos = start_byte
+    let chars: u64 = 0
+    while pos < len && chars < max_chars {
+        pos += 1
+        while pos < len && !s.is_char_boundary(pos) { pos += 1 }
+        chars += 1
+    }
+    pos
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Extracts whitespace-delimited words, splitting any overlong word at
+/// `max_chars_per_line` scalar boundaries without trapping on multi-byte UTF-8.
+priv fn tokenise_words(text: str, max_chars_per_line: u64) -> Vec<str> {
+    let words: Vec<str> = []
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && is_ascii_ws(text.byte(i)) { i += 1 }
+        if i >= len { break }
+        let start = i
+        while i < len && !is_ascii_ws(text.byte(i)) { i += 1 }
+        let pos = start
+        while pos < i {
+            let next = advance_chars_boundary(text[0..i], pos, max_chars_per_line)
+            if next <= pos { break }
+            words.push(text[pos..next].clone())
+            pos = next
+        }
+    }
+    words
+}
+
+priv fn join_word_range(words: [str], start: u64, end: u64) -> WrappedLine {
+    let text = ""
+    for i in start..end {
+        if i > start { text.push(" ") }
+        text.push(words[i])
+    }
+    WrappedLine { char_count: count_chars(text), byte_len: text.len(), text: text }
+}
+
+priv fn greedy_line_count(words: [str], start: u64, end: u64, max_chars: u64) -> u64 {
+    if start >= end { return 0 }
+    let lines: u64 = 1
+    let cur_len = count_chars(words[start])
+    for i in (start + 1)..end {
+        let wlen = count_chars(words[i])
+        if cur_len + 1 + wlen <= max_chars {
+            cur_len += 1 + wlen
+        } else {
+            lines += 1
+            cur_len = wlen
+        }
+    }
+    lines
+}
+
+priv fn max_fit_end(words: [str], start: u64, total: u64, max_chars: u64, max_lines: u64) -> u64 {
+    let lines: u64 = 1
+    let cur_len = count_chars(words[start])
+    let i = start + 1
+    while i < total {
+        let wlen = count_chars(words[i])
+        if cur_len + 1 + wlen <= max_chars {
+            cur_len += 1 + wlen
+        } else {
+            if lines >= max_lines { break }
+            lines += 1
+            cur_len = wlen
+        }
+        i += 1
+    }
+    i
+}
+
+/// Balances `words[start..end]` across its minimum line count, minimising
+/// squared slack across lines while preserving deterministic word order.
+priv fn balance_word_range(words: [str], start: u64, end: u64, max_chars: u64) -> CaptionLineLayout {
+    let n = end - start
+    if n == 0 {
+        return CaptionLineLayout { lines: [], max_line_chars: 0, line_count: 0 }
+    }
+    let target_lines = greedy_line_count(words, start, end, max_chars)
+    if target_lines <= 1 {
+        let line = join_word_range(words, start, end)
+        let max_c = line.char_count
+        return CaptionLineLayout { lines: [line], max_line_chars: max_c, line_count: 1 }
+    }
+
+    let word_lens: Vec<u64> = Vec.with_capacity(n)
+    for i in start..end { word_lens.push(count_chars(words[i])) }
+
+    let inf: u64 = 1_000_000_000_000
+    let stride = n + 1
+    let dp: Vec<u64> = Vec.filled((target_lines + 1) * stride, inf)
+    let next_split: Vec<u64> = Vec.filled((target_lines + 1) * stride, n)
+    dp[target_lines * stride + n] = 0
+
+    let line_idx = target_lines
+    while line_idx > 0 {
+        line_idx -= 1
+        let i = n
+        while i > 0 {
+            i -= 1
+            let len: u64 = 0
+            let j = i
+            while j < n {
+                len = if j == i { word_lens[j] } else { len + 1 + word_lens[j] }
+                if len > max_chars { break }
+                let tail_cost = dp[(line_idx + 1) * stride + (j + 1)]
+                if tail_cost < inf {
+                    let slack = max_chars - len
+                    let cost = slack * slack + tail_cost
+                    let slot = line_idx * stride + i
+                    if cost < dp[slot] {
+                        dp[slot] = cost
+                        next_split[slot] = j + 1
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+
+    let lines: Vec<WrappedLine> = []
+    let max_c: u64 = 0
+    let cur: u64 = 0
+    let l: u64 = 0
+    while cur < n && l < target_lines {
+        let split = next_split[l * stride + cur]
+        if split <= cur || split > n { break }
+        let line = join_word_range(words, start + cur, start + split)
+        if line.char_count > max_c { max_c = line.char_count }
+        lines.push(line)
+        cur = split
+        l += 1
+    }
+
+    let count = lines.len()
+    CaptionLineLayout { lines: lines, max_line_chars: max_c, line_count: count }
+}
+
+/// Splits `words` into balanced sub-cue layouts, each respecting `max_chars`
+/// and `max_lines` without dropping or reordering any word.
+priv fn layout_subcues(words: [str], max_chars: u64, max_lines: u64) -> Vec<CaptionLineLayout> {
+    let total = words.len()
+    if total == 0 { return [] }
+    let total_lines = greedy_line_count(words, 0, total, max_chars)
+    if total_lines <= max_lines {
+        return [balance_word_range(words, 0, total, max_chars)]
+    }
+
+    let num_subcues = (total_lines + max_lines - 1) / max_lines
+    let layouts: Vec<CaptionLineLayout> = []
+    let cursor: u64 = 0
+    let remaining_subcues = num_subcues
+    while cursor < total {
+        let fit_end = max_fit_end(words, cursor, total, max_chars, max_lines)
+        if remaining_subcues <= 1 || fit_end == total {
+            layouts.push(balance_word_range(words, cursor, fit_end, max_chars))
+            cursor = fit_end
+            remaining_subcues = if remaining_subcues > 0 { remaining_subcues - 1 } else { 0 }
+            continue
+        }
+        let rem_chars: u64 = 0
+        for k in cursor..total { rem_chars += count_chars(words[k]) + 1 }
+        let target_chars = rem_chars / remaining_subcues
+        let chosen_end = cursor + 1
+        let acc_chars = count_chars(words[cursor]) + 1
+        while chosen_end < fit_end && acc_chars < target_chars {
+            acc_chars += count_chars(words[chosen_end]) + 1
+            chosen_end += 1
+        }
+        if total - chosen_end == 1 && fit_end == total { chosen_end = total }
+        layouts.push(balance_word_range(words, cursor, chosen_end, max_chars))
+        cursor = chosen_end
+        remaining_subcues -= 1
+    }
+    layouts
+}
+
+/// Allocates non-overlapping `[start_ns, end_ns]` intervals for each sub-cue
+/// proportionally to its character weight using widening 128-bit arithmetic.
+priv fn allocate_subcue_timings(
+    start_ns: u64,
+    end_ns: u64,
+    layouts: [CaptionLineLayout],
+    options: SidecarOptions,
+) -> Vec<(u64, u64)> {
+    let k = layouts.len()
+    if k == 0 { return [] }
+    let duration_ns = end_ns - start_ns
+    if k == 1 { return [(start_ns, end_ns)] }
+    if duration_ns == 0 { return Vec.filled(k, (start_ns, end_ns)) }
+
+    let gap_total = std.u64.saturating_mul(options.cue_gap_ns, k - 1)
+    let eff_gap = if std.u64.saturating_add(gap_total, k) <= duration_ns { options.cue_gap_ns } else { 0 }
+    let avail_ns = duration_ns - eff_gap * (k - 1)
+
+    let weights: Vec<u64> = Vec.with_capacity(k)
+    let total_weight: u64 = 0
+    for i in 0..k {
+        let w: u64 = 0
+        for l in 0..layouts[i].lines.len() { w += layouts[i].lines[l].char_count }
+        let clamped = if w == 0 { 1 } else { w }
+        weights.push(clamped)
+        total_weight += clamped
+    }
+
+    let use_floor = std.u64.saturating_mul(options.min_subcue_duration_ns, k) <= avail_ns
+    let floor_ns = if use_floor { options.min_subcue_duration_ns } else { if avail_ns >= k { 1 } else { 0 } }
+    let flex_ns = avail_ns - floor_ns * k
+
+    let timings: Vec<(u64, u64)> = Vec.with_capacity(k)
+    let cursor = start_ns
+    for i in 0..k {
+        let sub_end = if i + 1 == k {
+            end_ns
+        } else {
+            let prod = std.u64.mul_wide(flex_ns, weights[i])
+            let (share, _rem): (u64, u64) = std.u64.div_rem_wide(prod, total_weight) catch {
+                std.DivByZero => (0, 0),
+                std.Overflow => (flex_ns, 0),
+            }
+            let candidate = std.u64.saturating_add(cursor, std.u64.saturating_add(floor_ns, share))
+            if candidate > end_ns { end_ns } else { candidate }
+        }
+        timings.push((cursor, sub_end))
+        let next_cursor = std.u64.saturating_add(sub_end, eff_gap)
+        cursor = if next_cursor <= end_ns { next_cursor } else { end_ns }
+    }
+    timings
+}
+
+/// Converts a resolved `NarrationSchedule` into deterministic, balanced,
+/// non-overlapping `CaptionCue` records.
+pub fn build_caption_cues(
+    schedule: blooddotdemo.media.NarrationSchedule,
+    options: SidecarOptions,
+) -> Vec<CaptionCue> fails { CaptionError } {
+    validate_options(options)?
+    let out: Vec<CaptionCue> = []
+    let prev_end_ns: u64 = 0
+    let cue_num: u64 = 1
+
+    for i in 0..schedule.cues.len() {
+        let nc = schedule.cues[i]
+        if nc.end_ns < nc.start_ns {
+            fail caption_error(.InvalidSchedule, "narration cue end_ns precedes start_ns", .Some(nc.cue_id.clone()))
+        }
+        if nc.start_ns < prev_end_ns {
+            fail caption_error(.InvalidSchedule, "narration cues overlap in schedule", .Some(nc.cue_id.clone()))
+        }
+        prev_end_ns = nc.end_ns
+
+        let .Some(raw_text) = nc.text else { continue }
+        let words = tokenise_words(raw_text, options.max_chars_per_line)
+        if words.is_empty() { continue }
+
+        let layouts = layout_subcues(words.view_of(), options.max_chars_per_line, options.max_lines_per_cue)
+        let timings = allocate_subcue_timings(nc.start_ns, nc.end_ns, layouts.view_of(), options)
+        let sub_count = layouts.len()
+
+        for j in 0..sub_count {
+            let (s_ns, e_ns) = timings[j]
+            out.push(CaptionCue {
+                index: cue_num,
+                cue_id: nc.cue_id.clone(),
+                step_id: nc.step_id.clone(),
+                subcue_index: j,
+                subcue_count: sub_count,
+                start_ns: s_ns,
+                end_ns: e_ns,
+                layout: CaptionLineLayout {
+                    lines: layouts[j].lines.clone(),
+                    max_line_chars: layouts[j].max_line_chars,
+                    line_count: layouts[j].line_count,
+                },
+            })
+            cue_num += 1
+        }
+    }
+    out
+}
