@@ -174,7 +174,7 @@ priv fn build_multi_scene_storyboard() -> blooddotdemo.schema.Storyboard {
     sb
 }
 
-test "render_storyboard_graded_raw_frame rescales and packs Rgba8, Rgb24, and Rgba16Le" {
+test "render_storyboard_raw_frame_for_spec rescales and packs Rgba8, Rgb24, and Rgba16Le" {
     let sb = build_multi_scene_storyboard()
     let (tl, _) = build_storyboard_timeline(sb)
 
@@ -195,7 +195,7 @@ test "render_storyboard_graded_raw_frame rescales and packs Rgba8, Rgb24, and Rg
         pixel_format: .Rgba8,
         seed: 1,
     }
-    let f_exact = match render_storyboard_graded_raw_frame(sb, tl, spec_exact, 0, 0) {
+    let f_exact = match blooddotdemo.encode.render_storyboard_raw_frame_for_spec(sb, tl, spec_exact, 0, 0, .Agx) {
         .Ok(f) => f,
         .Err(_) => {
             assert(false)
@@ -213,7 +213,7 @@ test "render_storyboard_graded_raw_frame rescales and packs Rgba8, Rgb24, and Rg
         pixel_format: .Rgb24,
         seed: 1,
     }
-    let f_rgb24 = match render_storyboard_graded_raw_frame(sb, tl, spec_rgb24, 0, 0) {
+    let f_rgb24 = match blooddotdemo.encode.render_storyboard_raw_frame_for_spec(sb, tl, spec_rgb24, 0, 0, .Agx) {
         .Ok(f) => f,
         .Err(_) => {
             assert(false)
@@ -232,7 +232,7 @@ test "render_storyboard_graded_raw_frame rescales and packs Rgba8, Rgb24, and Rg
         pixel_format: .Rgba16Le,
         seed: 1,
     }
-    let f_rgba16 = match render_storyboard_graded_raw_frame(sb, tl, spec_rgba16, 0, 0) {
+    let f_rgba16 = match blooddotdemo.encode.render_storyboard_raw_frame_for_spec(sb, tl, spec_rgba16, 0, 0, .Agx) {
         .Ok(f) => f,
         .Err(_) => {
             assert(false)
@@ -251,7 +251,7 @@ test "render_storyboard_graded_raw_frame rescales and packs Rgba8, Rgb24, and Rg
         pixel_format: .Rgba8,
         seed: 1,
     }
-    assert((render_storyboard_graded_raw_frame(sb, tl, bad_spec, 0, 0)) is .Err(_))
+    assert((blooddotdemo.encode.render_storyboard_raw_frame_for_spec(sb, tl, bad_spec, 0, 0, .Agx)) is .Err(_))
 }
 
 test "run_render_with_service, run_still, and run_inspect emit multi-colour AgX pixels across scenes" {
