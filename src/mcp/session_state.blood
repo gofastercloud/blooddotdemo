@@ -50,12 +50,6 @@ pub enum SessionError {
     NothingToUndo { session_id: str },
 }
 
-/// Cached decoded PNG plate asset bound to a storyboard plate path.
-pub struct CachedPlate {
-    pub path: str,
-    pub store: blooddotdemo.TimedPlateStore,
-}
-
 /// In-memory editing session holding a validated `Storyboard`, cached plates,
 /// bounded undo history, optional last rendered `SrgbFrame`, and LRU metadata.
 pub struct DemoSession {
@@ -64,7 +58,7 @@ pub struct DemoSession {
     pub source_path: Option<str>,
     pub revision: u64,
     pub last_used_seq: u64,
-    pub plates: Vec<CachedPlate>,
+    pub plates: Vec<blooddotdemo.verify.NamedPlateStore>,
     pub undo_stack: Vec<blooddotdemo.schema.Storyboard>,
     pub last_frame: Option<blooddotdemo.render.SrgbFrame>,
     pub memory_bytes: u64,
@@ -118,7 +112,7 @@ priv fn plate_store_bytes(store: blooddotdemo.TimedPlateStore) -> u64 {
     total
 }
 
-priv fn session_bytes(sb: blooddotdemo.schema.Storyboard, plates: Vec<CachedPlate>, undo_stack: Vec<blooddotdemo.schema.Storyboard>, last_frame: Option<blooddotdemo.render.SrgbFrame>) -> u64 {
+priv fn session_bytes(sb: blooddotdemo.schema.Storyboard, plates: Vec<blooddotdemo.verify.NamedPlateStore>, undo_stack: Vec<blooddotdemo.schema.Storyboard>, last_frame: Option<blooddotdemo.render.SrgbFrame>) -> u64 {
     let total = storyboard_bytes(sb)
     for i in 0..plates.len() { total += 32 + plates[i].path.len() + plate_store_bytes(plates[i].store) }
     for i in 0..undo_stack.len() { total += storyboard_bytes(undo_stack[i]) }
@@ -192,7 +186,7 @@ priv fn evict_lru_except(mut store: SessionStore, protect_id: str, max_count: u6
     }
 }
 
-priv fn insert_session(mut store: SessionStore, move sb: blooddotdemo.schema.Storyboard, source_path: Option<str>, move plates: Vec<CachedPlate>, mem_bytes: u64) -> str fails { SessionError } {
+priv fn insert_session(mut store: SessionStore, move sb: blooddotdemo.schema.Storyboard, source_path: Option<str>, move plates: Vec<blooddotdemo.verify.NamedPlateStore>, mem_bytes: u64) -> str fails { SessionError } {
     let budget = store.limits.max_session_memory_bytes
     if mem_bytes > budget { fail .MemoryBudgetExceeded { required_bytes: mem_bytes, budget_bytes: budget } }
     evict_lru_except(mut store, "", store.limits.max_concurrent_sessions - 1, mem_bytes)?
@@ -211,11 +205,11 @@ priv fn insert_session(mut store: SessionStore, move sb: blooddotdemo.schema.Sto
 pub fn SessionStore.open_inline(mut store: SessionStore, storyboard_json: str) -> str fails { SessionError } {
     let sb = blooddotdemo.schema.load_storyboard(storyboard_json) catch { e => fail format_load_error(e) }
     let mem_bytes = storyboard_bytes(sb)
-    let empty_plates: Vec<CachedPlate> = []
+    let empty_plates: Vec<blooddotdemo.verify.NamedPlateStore> = []
     insert_session(mut store, move sb, .None, move empty_plates, mem_bytes)?
 }
 
-priv fn has_cached_plate(plates: Vec<CachedPlate>, path: str) -> bool {
+priv fn has_cached_plate(plates: Vec<blooddotdemo.verify.NamedPlateStore>, path: str) -> bool {
     for i in 0..plates.len() { if plates[i].path == path { return true } }
     false
 }
@@ -229,7 +223,7 @@ pub fn SessionStore.open_from_root(mut store: SessionStore, root: OutputRoot, st
     let budget = store.limits.max_session_memory_bytes
     let used_bytes = storyboard_bytes(sb)
     if used_bytes > budget { fail .MemoryBudgetExceeded { required_bytes: used_bytes, budget_bytes: budget } }
-    let plates: Vec<CachedPlate> = []
+    let plates: Vec<blooddotdemo.verify.NamedPlateStore> = []
     for i in 0..sb.scenes.len() {
         if sb.scenes[i].kind is .Plate { path, alt: _ } {
             if has_cached_plate(plates, path) { continue }
@@ -246,7 +240,7 @@ pub fn SessionStore.open_from_root(mut store: SessionStore, root: OutputRoot, st
             let plate_mem = 32 + path.len() + plate_store_bytes(plate_store)
             if plate_mem > remaining { fail .MemoryBudgetExceeded { required_bytes: used_bytes + plate_mem, budget_bytes: budget } }
             used_bytes += plate_mem
-            plates.push(CachedPlate { path: path.clone(), store: plate_store })
+            plates.push(blooddotdemo.verify.NamedPlateStore { path: path.clone(), store: plate_store })
         }
     }
     insert_session(mut store, move sb, .Some(storyboard_path.clone()), move plates, used_bytes)?

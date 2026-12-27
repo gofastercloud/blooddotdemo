@@ -12,9 +12,6 @@ pub const TILE_SIZE: u64 = 32
 //bsq:future-use gofastercloud/blooddotdemo#108
 pub const MAX_INLINE_PNG_BYTES: u64 = 2_097_152
 
-priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
-priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
-
 /// Axis-aligned pixel rectangle used for dirty bounding boxes and crops.
 //bsq:future-use gofastercloud/blooddotdemo#108
 @derive(Copy, Eq, std.Json)
@@ -74,156 +71,6 @@ pub enum SessionRenderError {
     InlinePngTooLarge { byte_len: u64, max_bytes: u64 },
 }
 
-priv fn lin_rgba(r: f32, g: f32, b: f32, a: f32) -> blooddotdemo.render.LinearRgba {
-    blooddotdemo.render.LinearRgba { r, g, b, a }
-}
-
-priv fn blend_over(dst: blooddotdemo.render.LinearRgba, src: blooddotdemo.render.LinearRgba) -> blooddotdemo.render.LinearRgba {
-    let inv = 1.0 - src.a
-    lin_rgba(src.r + dst.r * inv, src.g + dst.g * inv, src.b + dst.b * inv, src.a + dst.a * inv)
-}
-
-priv fn resolve_active_scene(sb: blooddotdemo.schema.Storyboard, t_ns: u64) -> (u64, u64) {
-    let bpm = sb.beat_grid.bpm
-    let cursor: u64 = 0
-    for i in 0..sb.scenes.len() {
-        let end_ns = std.u64.saturating_add(cursor, blooddotdemo.verify.scene_duration_ns(sb.scenes[i], bpm))
-        if t_ns < end_ns || i + 1 == sb.scenes.len() {
-            return (i, if t_ns >= cursor { t_ns - cursor } else { 0 })
-        }
-        cursor = end_ns
-    }
-    (0, 0)
-}
-
-priv fn fill_rect_over(mut canvas: blooddotdemo.render.LinearCanvas, x0: i64, y0: i64, x1: i64, y1: i64, col: blooddotdemo.render.LinearRgba) {
-    let rx0 = std.num.max(x0, 0)
-    let ry0 = std.num.max(y0, 0)
-    let rx1 = std.num.min(x1, canvas.width.to_i64())
-    let ry1 = std.num.min(y1, canvas.height.to_i64())
-    if rx0 >= rx1 || ry0 >= ry1 { return }
-    for py in ry0..ry1 {
-        let row = py.to_u64() * canvas.width
-        for px in rx0..rx1 {
-            let idx = row + px.to_u64()
-            canvas.pixels[idx] = blend_over(canvas.pixels[idx], col)
-        }
-    }
-}
-
-priv fn find_cached_plate_index(plates: Vec<CachedPlate>, path: str) -> Option<u64> {
-    for i in 0..plates.len() { if plates[i].path == path { return .Some(i) } }
-    .None
-}
-
-priv fn draw_plate_content(mut canvas: blooddotdemo.render.LinearCanvas, store: blooddotdemo.TimedPlateStore, local_ns: u64, x0: i64, y0: i64, x1: i64, y1: i64) {
-    let pf_opt: Option<view blooddotdemo.PlateFrame> = match try store.sample_at(local_ns) {
-        .Ok(pf) => .Some(pf),
-        .Err(_) => match try store.frame_at(0) { .Ok(pf0) => .Some(pf0), .Err(_) => .None },
-    }
-    let .Some(pf) = pf_opt else { return }
-    if pf.canvas.width == 0 || pf.canvas.height == 0 || x1 <= x0 || y1 <= y0 { return }
-    let rw = (x1 - x0).to_f64()
-    let rh = (y1 - y0).to_f64()
-    let rx0 = std.num.max(x0, 0)
-    let ry0 = std.num.max(y0, 0)
-    let rx1 = std.num.min(x1, canvas.width.to_i64())
-    let ry1 = std.num.min(y1, canvas.height.to_i64())
-    for py in ry0..ry1 {
-        let sy = std.num.clamp((((py - y0).to_f64() + 0.5) / rh * pf.canvas.height.to_f64()).to_i64(), 0, pf.canvas.height.to_i64() - 1).to_u64()
-        let dst_row = py.to_u64() * canvas.width
-        let src_row = sy * pf.canvas.width
-        for px in rx0..rx1 {
-            let sx = std.num.clamp((((px - x0).to_f64() + 0.5) / rw * pf.canvas.width.to_f64()).to_i64(), 0, pf.canvas.width.to_i64() - 1).to_u64()
-            let idx = dst_row + px.to_u64()
-            canvas.pixels[idx] = blend_over(canvas.pixels[idx], pf.canvas.pixels[src_row + sx])
-        }
-    }
-}
-
-priv fn render_scene_into_canvas(mut canvas: blooddotdemo.render.LinearCanvas, session: DemoSession, scene: blooddotdemo.schema.Scene, local_ns: u64) {
-    let w = canvas.width
-    let h = canvas.height
-    let (core, edge, accent) = blooddotdemo.render.studio_theme_colours(session.storyboard.theme)
-    let inv_w = if w <= 1 { 1.0 } else { 1.0 / (w - 1).to_f32() }
-    let inv_h = if h <= 1 { 1.0 } else { 1.0 / (h - 1).to_f32() }
-    for py in 0..h {
-        let dy = (py.to_f32() * inv_h) - 0.44
-        let row = py * w
-        for px in 0..w {
-            let dx = (px.to_f32() * inv_w) - 0.48
-            let k = std.f32.clamp((dx * dx + dy * dy) * 2.2, 0.0, 1.0)
-            let inv = 1.0 - k
-            canvas.pixels[row + px] = lin_rgba(core.r * inv + edge.r * k, core.g * inv + edge.g * k, core.b * inv + edge.b * k, 1.0)
-        }
-    }
-
-    let local_beat = (local_ns.to_f64() * session.storyboard.beat_grid.bpm) / NS_PER_MIN_F64
-    let (zoom, pan_x, pan_y, _) = blooddotdemo.eval_schema_camera_pose(scene.camera, local_beat)
-    let wf = w.to_f64()
-    let hf = h.to_f64()
-    let stage_w = wf * 0.72 * zoom
-    let stage_h = hf * 0.72 * zoom
-    let cx = wf * 0.5 - pan_x * wf * zoom
-    let cy = hf * 0.5 - pan_y * hf * zoom
-    let x0 = std.f64.round(cx - stage_w * 0.5).to_i64(); let y0 = std.f64.round(cy - stage_h * 0.5).to_i64()
-    let x1 = std.f64.round(cx + stage_w * 0.5).to_i64(); let y1 = std.f64.round(cy + stage_h * 0.5).to_i64()
-
-    if scene.stage.shadow {
-        let off = std.f64.round(std.f64.max(4.0, scene.stage.elevation * 0.35 * zoom)).to_i64()
-        fill_rect_over(mut canvas, x0 + off, y0 + off, x1 + off, y1 + off, lin_rgba(0.0, 0.0, 0.0, 0.42))
-    }
-    let bezel = if scene.stage.device == .None { 0 } else { std.num.max(2, std.f64.round(stage_w * 0.015).to_i64()) }
-    if bezel > 0 { fill_rect_over(mut canvas, x0, y0, x1, y1, lin_rgba(0.09, 0.10, 0.12, 1.0)) }
-    let ix0 = x0 + bezel; let iy0 = y0 + bezel; let ix1 = x1 - bezel; let iy1 = y1 - bezel
-    fill_rect_over(mut canvas, ix0, iy0, ix1, iy1, lin_rgba(0.035, 0.04, 0.055, 1.0))
-
-    match scene.kind {
-        .Plate { path, alt: _ } => {
-            if find_cached_plate_index(session.plates, path) is .Some(pidx) {
-                draw_plate_content(mut canvas, session.plates[pidx].store, local_ns, ix0, iy0, ix1, iy1)
-            } else {
-                fill_rect_over(mut canvas, ix0 + 8, iy0 + 8, ix1 - 8, iy1 - 8, accent)
-            }
-        },
-        .Card { title, subtitle, badge, body } => {
-            let iw = std.num.max(1, ix1 - ix0)
-            let ih = std.num.max(1, iy1 - iy0)
-            fill_rect_over(mut canvas, ix0, iy0, ix1, iy0 + std.num.max(3, ih / 10), accent)
-            if badge is .Some(b) {
-                let bw = std.num.min(iw / 3, std.num.max(12, (b.len().to_i64() + 2) * 8))
-                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 5, ix0 + iw / 12 + bw, iy0 + ih / 4, accent)
-            }
-            let tw = std.num.min(iw * 3 / 4, std.num.max(16, title.len().to_i64() * 10))
-            fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 3, ix0 + iw / 12 + tw, iy0 + ih / 3 + std.num.max(4, ih / 12), lin_rgba(0.92, 0.94, 0.98, 1.0))
-            if subtitle is .Some(sub) {
-                let sw = std.num.min(iw * 2 / 3, std.num.max(12, sub.len().to_i64() * 7))
-                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih / 2, ix0 + iw / 12 + sw, iy0 + ih / 2 + std.num.max(3, ih / 18), lin_rgba(0.55, 0.60, 0.70, 1.0))
-            }
-            if body is .Some(bd) {
-                let bw = std.num.min(iw * 3 / 4, std.num.max(12, bd.len().to_i64() * 6))
-                fill_rect_over(mut canvas, ix0 + iw / 12, iy0 + ih * 2 / 3, ix0 + iw / 12 + bw, iy0 + ih * 2 / 3 + std.num.max(3, ih / 16), lin_rgba(0.38, 0.42, 0.50, 1.0))
-            }
-        },
-        .Terminal { command: _, lines, shell: _, cwd: _ } => {
-            let iw = std.num.max(1, ix1 - ix0)
-            let ih = std.num.max(1, iy1 - iy0)
-            fill_rect_over(mut canvas, ix0, iy0, ix1, iy0 + std.num.max(3, ih / 10), lin_rgba(0.08, 0.09, 0.12, 1.0))
-            for r in 0..std.num.min(lines.len() + 1, 6) {
-                let ry = iy0 + ih / 6 + r.to_i64() * std.num.max(4, ih / 10)
-                let col = if r == 0 { accent } else { lin_rgba(0.50, 0.72, 0.58, 1.0) }
-                fill_rect_over(mut canvas, ix0 + iw / 12, ry, ix1 - iw / 6, ry + std.num.max(2, ih / 24), col)
-            }
-        },
-        _ => {
-            let iw = std.num.max(1, ix1 - ix0)
-            let ih = std.num.max(1, iy1 - iy0)
-            fill_rect_over(mut canvas, ix0 + iw / 10, iy0 + ih / 5, ix1 - iw / 10, iy0 + ih * 2 / 5, accent)
-            fill_rect_over(mut canvas, ix0 + iw / 10, iy0 + ih / 2, ix1 - iw / 5, iy1 - ih / 5, lin_rgba(0.28, 0.32, 0.40, 1.0))
-        },
-    }
-}
-
 priv fn frame_mean_luminance(frame: blooddotdemo.render.SrgbFrame) -> f64 {
     let total_px = frame.width * frame.height
     if total_px == 0 || frame.pixels.len() < total_px * 4 { return 0.0 }
@@ -236,8 +83,8 @@ priv fn frame_mean_luminance(frame: blooddotdemo.render.SrgbFrame) -> f64 {
 }
 
 /// Pure Layer 5 frame evaluation: resolves `selector_str`, renders the active
-/// scene of `session.storyboard` into a `LinearCanvas`, tone-maps to `SrgbFrame`,
-/// and computes mean relative luminance with zero mutable state in Layer 2.
+/// scene of `session.storyboard` via the canonical storyboard renderer, tone-maps
+/// to `SrgbFrame`, and computes mean relative luminance with zero mutable state.
 //bsq:future-use gofastercloud/blooddotdemo#108
 pub fn render_session_frame(
     session: DemoSession,
@@ -249,14 +96,14 @@ pub fn render_session_frame(
     let h = sb.canvas.height.to_u64()
     let fps = sb.canvas.fps.to_u64()
     if w == 0 || h == 0 || fps == 0 { fail .InvalidCanvasDimensions { width: w, height: h } }
-    let (_, total_frames) = blooddotdemo.verify.build_storyboard_timeline(sb)
+    let (tl, total_frames) = blooddotdemo.verify.build_storyboard_timeline(sb)
     let sel = blooddotdemo.verify.parse_time_selector(selector_str, fps, .Some(total_frames)) catch {
         _ => fail .InvalidSelector { selector: selector_str.clone(), reason: "invalid selector" }
     }
-    let (scene_idx, local_ns) = resolve_active_scene(sb, sel.t_ns)
-    let total_px = std.u64.checked_mul(w, h) catch { std.Overflow => fail .InvalidCanvasDimensions { width: w, height: h } }
-    let canvas = blooddotdemo.render.LinearCanvas { width: w, height: h, pixels: Vec.filled<blooddotdemo.render.LinearRgba>(total_px, lin_rgba(0.0, 0.0, 0.0, 1.0)) }
-    render_scene_into_canvas(mut canvas, session, sb.scenes[scene_idx], local_ns)
+    let canvas = match blooddotdemo.verify.render_storyboard_canvas_with_plates(sb, tl, sel.frame_index, sel.t_ns, session.plates) {
+        .Ok(c) => c,
+        .Err(reason) => fail .EncodeFailed { reason: reason },
+    }
     let srgb = blooddotdemo.render.grade_canvas(canvas, .Agx, .None)
     let lum = frame_mean_luminance(srgb)
     (sel, srgb, lum)

@@ -83,7 +83,7 @@ test "inspect_frame parses deterministic selectors and returns layout, metadata,
     assert(d_f0.get("t_ns")?.as_u64() == .Some(0))
     assert(d_f0.get("metadata")?.get("active_scene")?.as_str() == .Some("intro"))
     assert(d_f0.get("camera")?.get("zoom")?.as_f64() == .Some(1.0))
-    assert(d_f0.get("layout")?.get("boxes")?.len() >= 2)
+    assert(d_f0.get("layout")?.get("boxes")?.len() >= 1)
     let pick0 = d_f0.get("pick")?
     assert(pick0.get("x")?.as_u64() == .Some(160))
     assert(pick0.get("y")?.as_u64() == .Some(90))
@@ -213,4 +213,24 @@ test "verify_frames enforces schema bounds on safe_title_margin_ratio and max_de
     assert(ok_min is .Ok(_))
     let ok_max = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.5,\"max_defects\":64}", .None))
     assert(ok_max is .Ok(_))
+}
+
+test "inspect_frame and verify_frames match canonical evaluate_storyboard_frame_layout" {
+    let sb_json = "{\"schema\":\"blood.demo/v2\",\"title\":\"Canonical Parity\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"parity\",\"kind\":{\"type\":\"terminal\",\"command\":\"blood test\",\"lines\":[\"ok\"]},\"duration_beats\":4.0,\"stage\":{\"tilt_x_deg\":6.0,\"tilt_y_deg\":-4.0},\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0,\"motion\":\"linear\"},{\"at_beat\":2.0,\"zoom\":1.35,\"pan_x\":0.08,\"pan_y\":-0.05,\"dolly\":0.2,\"motion\":\"spring\",\"stiffness\":180.0,\"damping\":22.0}],\"highlights\":[{\"kind\":\"callout\",\"x\":0.5,\"y\":0.5,\"width\":0.3,\"height\":0.25,\"at_beat\":0.0,\"duration_beats\":2.0}],\"cursor\":[{\"at_beat\":0.0,\"x\":0.4,\"y\":0.6,\"action\":\"click\",\"duration_beats\":1.0}]}]}"
+    let sb = blooddotdemo.schema.load_storyboard(sb_json)?
+    let (tl, _) = blooddotdemo.verify.build_storyboard_timeline(sb)
+    let (canon_snap, canon_cam, _) = blooddotdemo.verify.evaluate_storyboard_frame_layout(sb, tl, 15, 500_000_000)
+
+    let sb_enc = std.json.encode(sb_json)
+    let insp_res = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"f15\"}", .None))?
+    let insp_doc = std.json.Value.parse(insp_res.structured_content_json ?? "")?
+    let cam_doc = insp_doc.get("camera")?
+    assert(std.f64.abs((cam_doc.get("zoom")?.as_f64() ?? 0.0) - canon_cam.zoom) < 1.0e-6)
+    assert(std.f64.abs((cam_doc.get("pan_x")?.as_f64() ?? 0.0) - canon_cam.pan_x) < 1.0e-6)
+    assert(std.f64.abs((cam_doc.get("tilt_x")?.as_f64() ?? 0.0) - canon_cam.tilt_x) < 1.0e-6)
+    assert(insp_doc.get("layout")?.get("boxes")?.len() == canon_snap.boxes.len())
+
+    let mcp_verify = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc}}", .None))?
+    let canon_verify_json = blooddotdemo.verify.report_to_json(blooddotdemo.verify.verify_storyboard_frames(sb))
+    assert(mcp_verify.structured_content_json == .Some(canon_verify_json))
 }

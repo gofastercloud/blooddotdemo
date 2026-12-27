@@ -375,21 +375,15 @@ pub fn evaluate_scene3d_layout(
     }
 }
 
-/// Evaluates a `Scene3dHero` purely at nanosecond timestamp `t_ns`, applying
-/// deterministic camera orbit, path tracing, optional À-Trous denoising,
-/// exposure scaling, and zero-render `LayoutSnapshot` metadata.
-//bsq:future-use gofastercloud/blooddotdemo#140
-pub fn evaluate_scene3d_frame(
+priv fn prepare_orbited_scene3d(
     hero: Scene3dHero,
-    t_ns: u64,
-) -> StageFrame needs { std.tasks.Tasks } fails { StageError } {
+) -> (blooddotdemo.scene3d.trace.Scene3d, f64) fails { StageError } {
     let w = hero.render_config.width
     let h = hero.render_config.height
     if w == 0 || h == 0 || w > std.u64.MAX / h {
         fail .InvalidDimensions
     }
     let exp = validate_exposure(hero.exposure)?
-
     let orbited_cam = orbit_animated_camera(hero.scene.camera, hero.orbit_deg)
     let orbited_scene = blooddotdemo.scene3d.trace.Scene3d {
         camera: orbited_cam,
@@ -399,8 +393,17 @@ pub fn evaluate_scene3d_frame(
         use_studio_sky: hero.scene.use_studio_sky,
         sky_intensity: hero.scene.sky_intensity,
     }
+    (orbited_scene, exp)
+}
 
-    let hdr = blooddotdemo.scene3d.trace.render_scene3d(orbited_scene, t_ns, hero.render_config)
+priv fn finalize_scene3d_stage_frame(
+    hero: Scene3dHero,
+    t_ns: u64,
+    hdr: blooddotdemo.scene3d.trace.HdrFrame,
+    exp: f64,
+) -> StageFrame fails { StageError } {
+    let w = hero.render_config.width
+    let h = hero.render_config.height
     let buf = hdr_frame_to_linear_buffer(hdr, hero.denoise, exp)?
 
     let peak_lum: f64 = 0.0
@@ -427,6 +430,30 @@ pub fn evaluate_scene3d_frame(
         layout: layout,
         shutter_taps_used: 1,
     }
+}
+
+/// Evaluates a `Scene3dHero` purely at nanosecond timestamp `t_ns`, applying
+/// deterministic camera orbit, path tracing, optional À-Trous denoising,
+/// exposure scaling, and zero-render `LayoutSnapshot` metadata.
+//bsq:future-use gofastercloud/blooddotdemo#140
+pub fn evaluate_scene3d_frame(
+    hero: Scene3dHero,
+    t_ns: u64,
+) -> StageFrame needs { std.tasks.Tasks } fails { StageError } {
+    let (orbited_scene, exp) = prepare_orbited_scene3d(hero)?
+    let hdr = blooddotdemo.scene3d.trace.render_scene3d(orbited_scene, t_ns, hero.render_config)
+    finalize_scene3d_stage_frame(hero, t_ns, hdr, exp)?
+}
+
+/// Evaluates a `Scene3dHero` purely at nanosecond timestamp `t_ns` using the
+/// serial path tracer (`render_scene3d_serial`) with an empty effect row.
+pub fn evaluate_scene3d_frame_serial(
+    hero: Scene3dHero,
+    t_ns: u64,
+) -> StageFrame fails { StageError } {
+    let (orbited_scene, exp) = prepare_orbited_scene3d(hero)?
+    let hdr = blooddotdemo.scene3d.trace.render_scene3d_serial(orbited_scene, t_ns, hero.render_config)
+    finalize_scene3d_stage_frame(hero, t_ns, hdr, exp)?
 }
 
 priv fn sample_linear_clamped(buf: LinearBuffer, x: i64, y: u64) -> LinearPixel {

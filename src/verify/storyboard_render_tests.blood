@@ -1,0 +1,311 @@
+/// Deterministic small-resolution unit tests for `src/verify/storyboard_render.blood`
+/// and `render_storyboard_canvas`. Zero `pub` items are exported.
+namespace blooddotdemo.verify
+
+priv fn make_test_scene(id: str, kind: blooddotdemo.schema.SceneKind) -> blooddotdemo.schema.Scene {
+    blooddotdemo.schema.Scene {
+        id: .Some(id.clone()),
+        kind: kind.clone(),
+        duration_beats: 2.0,
+        stage: blooddotdemo.schema.StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: blooddotdemo.schema.Transition.default(),
+        pip: .None,
+        narration: .None,
+    }
+}
+
+priv fn make_test_storyboard(
+    w: u32,
+    h: u32,
+    scenes: Vec<blooddotdemo.schema.Scene>,
+) -> blooddotdemo.schema.Storyboard {
+    blooddotdemo.schema.Storyboard {
+        schema: "blood.demo/v2",
+        title: .Some("Render Test"),
+        canvas: blooddotdemo.schema.Canvas { width: w, height: h, fps: 30, aspect: "16:9" },
+        theme: .Blood,
+        beat_grid: blooddotdemo.schema.BeatGrid.default(),
+        export: blooddotdemo.schema.ExportPreset.default(),
+        audio: blooddotdemo.schema.AudioConfig.default(),
+        captions: blooddotdemo.schema.CaptionConfig.default(),
+        scenes: scenes.clone(),
+    }
+}
+
+priv fn buffers_equal(a: blooddotdemo.LinearBuffer, b: blooddotdemo.LinearBuffer) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa.r != pb.r || pa.g != pb.g || pa.b != pb.b || pa.a != pb.a {
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_ok(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    frame_index: u64,
+    t_ns: u64,
+) -> blooddotdemo.LinearBuffer {
+    render_storyboard_frame(sb, tl, frame_index, t_ns) catch {
+        _ => {
+            assert(false)
+            blooddotdemo.LinearBuffer { width: 0, height: 0, pixels: [] }
+        }
+    }
+}
+
+test "render_storyboard_frame rejects invalid dimensions fail-closed" {
+    let sc = make_test_scene("s0", .Terminal { command: .Some("ls"), lines: ["ok"], shell: "zsh", cwd: .None })
+    let sb_zero_w = make_test_storyboard(0, 36, [sc.clone()])
+    let (tl_w, _) = build_storyboard_timeline(sb_zero_w)
+    let r1 = try render_storyboard_frame(sb_zero_w, tl_w, 0, 0)
+    assert(r1 is .Err(.InvalidDimensions))
+
+    let sb_zero_h = make_test_storyboard(64, 0, [sc])
+    let (tl_h, _) = build_storyboard_timeline(sb_zero_h)
+    let r2 = try render_storyboard_frame(sb_zero_h, tl_h, 0, 0)
+    assert(r2 is .Err(.InvalidDimensions))
+}
+
+test "render_storyboard_frame is bit-identical across repeated and out-of-order evaluations" {
+    let sc = make_test_scene("term", .Terminal { command: .Some("blood test"), lines: ["ok"], shell: "zsh", cwd: .None })
+    sc.camera = [
+        blooddotdemo.schema.CameraKeyframe {
+            at_beat: 0.0, zoom: 1.0, pan_x: 0.0, pan_y: 0.0, dolly: 0.0,
+            motion: .Linear, stiffness: 180.0, damping: 22.0,
+        },
+        blooddotdemo.schema.CameraKeyframe {
+            at_beat: 2.0, zoom: 1.25, pan_x: 0.05, pan_y: -0.04, dolly: 0.0,
+            motion: .Spring, stiffness: 180.0, damping: 22.0,
+        },
+    ]
+    let sb = make_test_storyboard(64, 36, [sc])
+    let (tl, _) = build_storyboard_timeline(sb)
+
+    let f0_a = render_ok(sb, tl, 0, 0)
+    let f5_a = render_ok(sb, tl, 5, 500_000_000)
+    let f2_a = render_ok(sb, tl, 2, 200_000_000)
+    let f0_b = render_ok(sb, tl, 0, 0)
+    let f5_b = render_ok(sb, tl, 5, 500_000_000)
+
+    assert(buffers_equal(f0_a, f0_b))
+    assert(buffers_equal(f5_a, f5_b))
+    assert(!buffers_equal(f0_a, f2_a))
+    assert(!buffers_equal(f0_a, f5_a))
+
+    let c_res = render_storyboard_canvas(sb, tl, 0, 0)
+    assert(c_res is .Ok(_))
+}
+
+test "all SceneKind variants produce distinct rendered frames" {
+    let kinds: Vec<blooddotdemo.schema.SceneKind> = [
+        .Card { title: "Launch", subtitle: .Some("v2"), badge: .Some("NEW"), body: .None },
+        .CodeDiff { before: "let x = 1", after: "let x = 2", language: "blood", filename: .Some("main.blood") },
+        .Terminal { command: .Some("blood test"), lines: ["ok: 12 passed"], shell: "zsh", cwd: .None },
+        .Browser { url: "https://blood.dev", viewport_width: 1280, viewport_height: 720, scroll_y: 0.0 },
+        .Window { app: "Code", title: .Some("storyboard.blood") },
+        .Plate { path: "assets/frame.png", alt: .Some("frame") },
+    ]
+    let rendered: Vec<blooddotdemo.LinearBuffer> = []
+    for i in 0..kinds.len() {
+        let sb = make_test_storyboard(64, 36, [make_test_scene("s_${i}", kinds[i])])
+        let (tl, _) = build_storyboard_timeline(sb)
+        rendered.push(render_ok(sb, tl, 0, 100_000_000))
+    }
+    for i in 0..rendered.len() {
+        for j in (i + 1)..rendered.len() {
+            assert(!buffers_equal(rendered[i], rendered[j]))
+        }
+    }
+}
+
+test "Scene3d renders deterministically with preset, orbit, exposure, and serial effect row" {
+    let s3d_a = make_test_scene("hero_a", .Scene3d {
+        model_path: .None, preset: "hero_studio", samples_per_pixel: 1, camera_orbit_deg: 0.0, exposure: 1.0,
+    })
+    let s3d_b = make_test_scene("hero_b", .Scene3d {
+        model_path: .None, preset: "emerald_prism", samples_per_pixel: 2, camera_orbit_deg: 35.0, exposure: 1.4,
+    })
+    let sb_a = make_test_storyboard(32, 18, [s3d_a])
+    let sb_b = make_test_storyboard(32, 18, [s3d_b])
+    let (tl_a, _) = build_storyboard_timeline(sb_a)
+    let (tl_b, _) = build_storyboard_timeline(sb_b)
+
+    let buf_a1 = render_ok(sb_a, tl_a, 0, 0)
+    let buf_a2 = render_ok(sb_a, tl_a, 0, 0)
+    let buf_b = render_ok(sb_b, tl_b, 0, 0)
+
+    assert(buffers_equal(buf_a1, buf_a2))
+    assert(!buffers_equal(buf_a1, buf_b))
+}
+
+test "pre-transform privacy blur, stage camera, highlights, and cursor alter stage output" {
+    let base_sc = make_test_scene("browser", .Browser {
+        url: "https://example.com/secret", viewport_width: 1280, viewport_height: 720, scroll_y: 0.0,
+    })
+    let sb_base = make_test_storyboard(64, 36, [base_sc.clone()])
+    let (tl_base, _) = build_storyboard_timeline(sb_base)
+    let buf_base = render_ok(sb_base, tl_base, 0, 250_000_000)
+
+    let blur_sc = base_sc.clone()
+    blur_sc.blur = [blooddotdemo.schema.BlurRect { x: 0.2, y: 0.2, width: 0.5, height: 0.5, radius: 4.0 }]
+    let sb_blur = make_test_storyboard(64, 36, [blur_sc])
+    let (tl_blur, _) = build_storyboard_timeline(sb_blur)
+    let buf_blur = render_ok(sb_blur, tl_blur, 0, 250_000_000)
+    assert(!buffers_equal(buf_base, buf_blur))
+
+    let cam_sc = base_sc.clone()
+    cam_sc.camera = [blooddotdemo.schema.CameraKeyframe {
+        at_beat: 0.0, zoom: 1.5, pan_x: 0.1, pan_y: 0.05, dolly: 0.0,
+        motion: .Linear, stiffness: 180.0, damping: 22.0,
+    }]
+    let sb_cam = make_test_storyboard(64, 36, [cam_sc])
+    let (tl_cam, _) = build_storyboard_timeline(sb_cam)
+    let buf_cam = render_ok(sb_cam, tl_cam, 0, 250_000_000)
+    assert(!buffers_equal(buf_base, buf_cam))
+
+    let hl_sc = base_sc.clone()
+    hl_sc.highlights = [
+        blooddotdemo.schema.Highlight {
+            kind: .Spotlight, x: 0.5, y: 0.5, width: 0.3, height: 0.3,
+            label: .None, at_beat: 0.0, duration_beats: 2.0,
+        },
+        blooddotdemo.schema.Highlight {
+            kind: .Callout, x: 0.5, y: 0.5, width: 0.3, height: 0.3,
+            label: .Some("Focus"), at_beat: 0.0, duration_beats: 2.0,
+        },
+    ]
+    hl_sc.cursor = [blooddotdemo.schema.CursorCue {
+        at_beat: 0.0, x: 0.5, y: 0.5, action: .Click, duration_beats: 1.0,
+    }]
+    let sb_hl = make_test_storyboard(64, 36, [hl_sc])
+    let (tl_hl, _) = build_storyboard_timeline(sb_hl)
+    let buf_hl = render_ok(sb_hl, tl_hl, 0, 250_000_000)
+    assert(!buffers_equal(buf_base, buf_hl))
+}
+
+test "beat-locked scene transitions composite across Dissolve, Morph, and Whip" {
+    let sc0 = make_test_scene("s0", .Terminal { command: .Some("echo hi"), lines: ["hi"], shell: "zsh", cwd: .None })
+    let kinds: Vec<blooddotdemo.schema.TransitionKind> = [.Dissolve, .Morph, .Whip]
+    for i in 0..kinds.len() {
+        let sc1 = make_test_scene("s1", .Browser {
+            url: "https://blood.dev", viewport_width: 1280, viewport_height: 720, scroll_y: 0.0,
+        })
+        sc1.transition = blooddotdemo.schema.Transition { kind: kinds[i], duration_beats: 1.0 }
+        let sb = make_test_storyboard(64, 36, [sc0.clone(), sc1])
+        let (tl, _) = build_storyboard_timeline(sb)
+
+        // sc0 is 2 beats at 120 BPM = 1_000_000_000 ns; mid-transition is at 1_250_000_000 ns.
+        let buf_mid = render_ok(sb, tl, 37, 1_250_000_000)
+        let buf_after = render_ok(sb, tl, 50, 1_750_000_000)
+        assert(!buffers_equal(buf_mid, buf_after))
+    }
+}
+
+test "burned-in captions alter output when enabled and active" {
+    let sc = make_test_scene("cap", .Plate { path: "plate.png", alt: .None })
+    sc.narration = .Some("Hello deterministic world")
+
+    let sb_off = make_test_storyboard(128, 72, [sc.clone()])
+    sb_off.captions.enabled = true
+    sb_off.captions.burn_in = false
+    let (tl_off, _) = build_storyboard_timeline(sb_off)
+    let buf_off = render_ok(sb_off, tl_off, 0, 200_000_000)
+
+    let sb_on = make_test_storyboard(128, 72, [sc])
+    sb_on.captions.enabled = true
+    sb_on.captions.burn_in = true
+    let (tl_on, _) = build_storyboard_timeline(sb_on)
+    let buf_on = render_ok(sb_on, tl_on, 0, 200_000_000)
+
+    assert(!buffers_equal(buf_off, buf_on))
+}
+
+test "composite_straight_over_backdrop composites semi-transparent straight-alpha overlays without overbright" {
+    let dst_px = blooddotdemo.LinearPixel { r: 0.40, g: 0.30, b: 0.20, a: 1.0 }
+    let src_px = blooddotdemo.LinearPixel { r: 0.80, g: 0.20, b: 0.60, a: 0.25 }
+    let backdrop = blooddotdemo.LinearBuffer { width: 2, height: 2, pixels: Vec.filled<blooddotdemo.LinearPixel>(4, dst_px) }
+    let fg = blooddotdemo.LinearBuffer { width: 2, height: 2, pixels: Vec.filled<blooddotdemo.LinearPixel>(4, src_px) }
+
+    let out = composite_straight_over_backdrop(backdrop, fg)?
+    let p = out.pixels[0]
+    let exp_r = 0.80 * 0.25 + 0.40 * 0.75
+    let exp_g = 0.20 * 0.25 + 0.30 * 0.75
+    let exp_b = 0.60 * 0.25 + 0.20 * 0.75
+    assert(std.f64.abs(p.r - exp_r) < 1.0e-9)
+    assert(std.f64.abs(p.g - exp_g) < 1.0e-9)
+    assert(std.f64.abs(p.b - exp_b) < 1.0e-9)
+    assert(std.f64.abs(p.a - 1.0) < 1.0e-9)
+    // Must not be overbright (premul bug would yield 0.80 + 0.40 * 0.75 = 1.10).
+    assert(p.r < 0.80)
+
+    // Non-opaque destination alpha must also unpremultiply accurately.
+    let dst_semi = blooddotdemo.LinearBuffer {
+        width: 1, height: 1,
+        pixels: [blooddotdemo.LinearPixel { r: 0.20, g: 0.40, b: 0.60, a: 0.50 }],
+    }
+    let fg_semi = blooddotdemo.LinearBuffer {
+        width: 1, height: 1,
+        pixels: [blooddotdemo.LinearPixel { r: 0.80, g: 0.20, b: 0.00, a: 0.50 }],
+    }
+    let semi_out = composite_straight_over_backdrop(dst_semi, fg_semi)?
+    let sp = semi_out.pixels[0]
+    // out_a = 0.5 + 0.5 * 0.5 = 0.75; out_r = (0.8 * 0.5 + 0.2 * 0.25) / 0.75 = 0.45 / 0.75 = 0.60
+    assert(std.f64.abs(sp.a - 0.75) < 1.0e-9)
+    assert(std.f64.abs(sp.r - 0.60) < 1.0e-9)
+}
+
+test "evaluate_storyboard_frame_layout matches compose_stage_frame layout and camera state" {
+    let sc = make_test_scene("parity", .Terminal { command: .Some("blood test"), lines: ["ok"], shell: "zsh", cwd: .None })
+    sc.stage.tilt_x_deg = 6.0
+    sc.stage.tilt_y_deg = -4.0
+    sc.camera = [
+        blooddotdemo.schema.CameraKeyframe {
+            at_beat: 0.0, zoom: 1.0, pan_x: 0.0, pan_y: 0.0, dolly: 0.0,
+            motion: .Linear, stiffness: 180.0, damping: 22.0,
+        },
+        blooddotdemo.schema.CameraKeyframe {
+            at_beat: 2.0, zoom: 1.35, pan_x: 0.08, pan_y: -0.05, dolly: 0.2,
+            motion: .Spring, stiffness: 180.0, damping: 22.0,
+        },
+    ]
+    sc.highlights = [
+        blooddotdemo.schema.Highlight {
+            kind: .Callout, x: 0.5, y: 0.5, width: 0.3, height: 0.25,
+            label: .Some("Focus"), at_beat: 0.0, duration_beats: 2.0,
+        },
+    ]
+    sc.cursor = [
+        blooddotdemo.schema.CursorCue {
+            at_beat: 0.0, x: 0.4, y: 0.6, action: .Click, duration_beats: 1.0,
+        },
+    ]
+    let sb = make_test_storyboard(64, 36, [sc.clone()])
+    let (tl, _) = build_storyboard_timeline(sb)
+
+    let t_ns: u64 = 500_000_000
+    let (verify_snap, verify_cam, _) = evaluate_storyboard_frame_layout(sb, tl, 15, t_ns)
+
+    let bpm = sb.beat_grid.bpm
+    let local_beat = (t_ns.to_f64() * bpm) / NS_PER_MIN_F64
+    let plate = blooddotdemo.LinearBuffer {
+        width: 46, height: 26,
+        pixels: Vec.filled<blooddotdemo.LinearPixel>(46 * 26, blooddotdemo.LinearPixel { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }),
+    }
+    let stage_scene = build_stage_scene_for_schema(sc, "parity", local_beat, bpm, sb.theme, 64, 36, move plate)
+    let sf = blooddotdemo.compose_stage_frame(stage_scene, t_ns.to_i64(), 33_333_333)?
+    let stage_snap = stage_layout_to_verify_snapshot(sf.layout, 15, "parity")
+
+    assert(verify_cam == sf.layout.camera)
+    assert(verify_snap.boxes == stage_snap.boxes)
+}

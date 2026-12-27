@@ -428,16 +428,9 @@ priv fn render_tile(ctx: TraceContext, x0: u64, y0: u64, w: u64, h: u64) -> Tile
     TileResult { x0: x0, y0: y0, w: w, h: h, pixels: pixels, aovs: aovs }
 }
 
-/// Pure-function path tracer rendering `scene` at timestamp `t_ns`.
-///
-/// Parallelises tiles across CPU cores via `std.tasks.par_map` when
-/// `config.parallel` is `true`, producing bit-identical output to serial execution.
-//bsq:future-use gofastercloud/blooddotdemo#109
-pub fn render_scene3d(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFrame needs { std.tasks.Tasks } {
+priv fn build_trace_jobs(scene: Scene3d, t_ns: u64, config: RenderConfig) -> Vec<TileJob> {
     let w = config.width
     let h = config.height
-    if w == 0 || h == 0 { return HdrFrame { width: w, height: h, pixels: [], aovs: [] } }
-
     let static_prims: Vec<blooddotdemo.scene3d.geom.Primitive> = []
     let moving_indices: Vec<u64> = []
     for i in 0..scene.primitives.len() {
@@ -466,18 +459,10 @@ pub fn render_scene3d(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFra
         }
         ty += ts
     }
+    jobs
+}
 
-    let results: Vec<TileResult> = if config.parallel {
-        std.tasks.par_map(jobs.view_of(), |job| render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
-    } else {
-        let out: Vec<TileResult> = Vec.with_capacity<TileResult>(jobs.len())
-        for i in 0..jobs.len() {
-            let job = jobs[i]
-            out.push(render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
-        }
-        out
-    }
-
+priv fn assemble_tile_results(w: u64, h: u64, results: Vec<TileResult>) -> HdrFrame {
     let total = w * h
     let out_pixels: Vec<HdrPixel> = Vec.filled<HdrPixel>(total, HdrPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
     let out_aovs: Vec<AovPixel> = Vec.filled<AovPixel>(
@@ -496,4 +481,37 @@ pub fn render_scene3d(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFra
         }
     }
     HdrFrame { width: w, height: h, pixels: out_pixels, aovs: out_aovs }
+}
+
+/// Pure serial path tracer rendering `scene` at timestamp `t_ns` with an empty effect row.
+pub fn render_scene3d_serial(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFrame {
+    let w = config.width
+    let h = config.height
+    if w == 0 || h == 0 { return HdrFrame { width: w, height: h, pixels: [], aovs: [] } }
+
+    let jobs = build_trace_jobs(scene, t_ns, config)
+    let results: Vec<TileResult> = Vec.with_capacity<TileResult>(jobs.len())
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        results.push(render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
+    }
+    assemble_tile_results(w, h, results)
+}
+
+/// Pure-function path tracer rendering `scene` at timestamp `t_ns`.
+///
+/// Parallelises tiles across CPU cores via `std.tasks.par_map` when
+/// `config.parallel` is `true`, producing bit-identical output to serial execution.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn render_scene3d(scene: Scene3d, t_ns: u64, config: RenderConfig) -> HdrFrame needs { std.tasks.Tasks } {
+    if !config.parallel {
+        return render_scene3d_serial(scene, t_ns, config)
+    }
+    let w = config.width
+    let h = config.height
+    if w == 0 || h == 0 { return HdrFrame { width: w, height: h, pixels: [], aovs: [] } }
+
+    let jobs = build_trace_jobs(scene, t_ns, config)
+    let results = std.tasks.par_map(jobs.view_of(), |job| render_tile(job.ctx, job.x0, job.y0, job.w, job.h))
+    assemble_tile_results(w, h, results)
 }
