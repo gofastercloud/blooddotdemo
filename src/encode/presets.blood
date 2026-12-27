@@ -1,0 +1,546 @@
+/// Delivery presets, encoder capability probing, and deterministic codec planning.
+///
+/// Layer 4 encoding configuration module (`blooddotdemo.encode`). Constructs explicit
+/// `argv` vectors for `ffmpeg` without shell interpolation and falls back cleanly from
+/// macOS VideoToolbox hardware encoders to `libx264` (and VP9/AV1 for WebM).
+namespace blooddotdemo.encode
+
+/// Target delivery preset for final movie export.
+@derive(Copy, Eq, std.Json)
+pub enum DeliveryPreset {
+    @std.Json(rename: "web")
+    Web,
+    @std.Json(rename: "master")
+    Master,
+    @std.Json(rename: "social-9x16")
+    Social9x16,
+    @std.Json(rename: "prores")
+    ProRes,
+}
+
+impl std.Default for DeliveryPreset {
+    pub fn default() -> DeliveryPreset {
+        .Web
+    }
+}
+
+/// Return the canonical `PresetSpec` for this delivery preset.
+pub fn DeliveryPreset.spec(p: DeliveryPreset) -> PresetSpec {
+    preset_spec(p)
+}
+
+/// Map a Layer 1 `schema.ExportPreset` to its corresponding `DeliveryPreset`.
+pub fn DeliveryPreset.from_export_preset(preset: blooddotdemo.schema.ExportPreset) -> DeliveryPreset {
+    match preset {
+        .Web => .Web,
+        .Master => .Master,
+        .Social9x16 => .Social9x16,
+        .ProRes => .ProRes,
+    }
+}
+
+/// Complete encoding specification for a delivery preset.
+@derive(Eq, std.Json)
+pub struct PresetSpec {
+    pub preset: DeliveryPreset,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bit_depth: u8,
+    pub pixel_format: str,
+    pub container_ext: str,
+    pub faststart: bool,
+    /// Maximum target file size in bytes (`0` means unbounded).
+    pub max_bytes: u64,
+    pub audio_sample_rate_hz: u32,
+    pub audio_codec: str,
+    pub audio_bitrate_kbps: u32,
+    pub video_bitrate_kbps: u32,
+    pub crf: u8,
+}
+
+/// Five-megabyte (`< 5 MB`) target budget for the `Web` preset.
+pub const WEB_MAX_BYTES: u64 = 5_000_000
+
+/// Standard 48 kHz audio sample rate for all delivery presets.
+pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000
+
+/// Return the canonical `PresetSpec` for a `DeliveryPreset`.
+pub fn preset_spec(preset: DeliveryPreset) -> PresetSpec {
+    match preset {
+        .Web => PresetSpec {
+            preset: .Web,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            pixel_format: "yuv420p",
+            container_ext: ".mp4",
+            faststart: true,
+            max_bytes: WEB_MAX_BYTES,
+            audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            audio_codec: "aac",
+            audio_bitrate_kbps: 128,
+            video_bitrate_kbps: 2500,
+            crf: 24,
+        },
+        .Master => PresetSpec {
+            preset: .Master,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 10,
+            pixel_format: "p010le",
+            container_ext: ".mp4",
+            faststart: true,
+            max_bytes: 0,
+            audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            audio_codec: "aac",
+            audio_bitrate_kbps: 256,
+            video_bitrate_kbps: 12_000,
+            crf: 16,
+        },
+        .Social9x16 => PresetSpec {
+            preset: .Social9x16,
+            width: 1080,
+            height: 1920,
+            fps: 60,
+            bit_depth: 8,
+            pixel_format: "yuv420p",
+            container_ext: ".mp4",
+            faststart: true,
+            max_bytes: 0,
+            audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            audio_codec: "aac",
+            audio_bitrate_kbps: 192,
+            video_bitrate_kbps: 8000,
+            crf: 18,
+        },
+        .ProRes => PresetSpec {
+            preset: .ProRes,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 10,
+            pixel_format: "yuv422p10le",
+            container_ext: ".mov",
+            faststart: false,
+            max_bytes: 0,
+            audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            audio_codec: "aac",
+            audio_bitrate_kbps: 320,
+            video_bitrate_kbps: 0,
+            crf: 12,
+        },
+    }
+}
+
+/// Detected video encoder availability on the host.
+@derive(Copy, Eq, std.Json)
+pub struct EncoderCapabilities {
+    pub ffmpeg_available: bool = false,
+    pub h264_videotoolbox: bool = false,
+    pub hevc_videotoolbox: bool = false,
+    pub prores_videotoolbox: bool = false,
+    pub libx264: bool = false,
+    pub libvpx_vp9: bool = false,
+    pub libaom_av1: bool = false,
+}
+
+/// Capabilities with no encoders available.
+pub fn EncoderCapabilities.none() -> EncoderCapabilities {
+    EncoderCapabilities {
+        ffmpeg_available: false,
+        h264_videotoolbox: false,
+        hevc_videotoolbox: false,
+        prores_videotoolbox: false,
+        libx264: false,
+        libvpx_vp9: false,
+        libaom_av1: false,
+    }
+}
+
+/// Parse `ffmpeg -hide_banner -encoders` stdout into `EncoderCapabilities`.
+pub fn parse_encoder_capabilities(stdout: str) -> EncoderCapabilities {
+    let caps = EncoderCapabilities {
+        ffmpeg_available: true,
+        h264_videotoolbox: false,
+        hevc_videotoolbox: false,
+        prores_videotoolbox: false,
+        libx264: false,
+        libvpx_vp9: false,
+        libaom_av1: false,
+    }
+    let lines = stdout.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let tokens = split_whitespace(trimmed)
+        if tokens.len() < 2 {
+            continue
+        }
+        let flags = tokens[0].clone()
+        // Video encoder lines start with `V` in the 6-character capability column.
+        if !flags.starts_with("V") || flags.len() != 6 {
+            continue
+        }
+        let name = tokens[1].clone()
+        if name == "h264_videotoolbox" {
+            caps.h264_videotoolbox = true
+        } else if name == "hevc_videotoolbox" {
+            caps.hevc_videotoolbox = true
+        } else if name == "prores_videotoolbox" {
+            caps.prores_videotoolbox = true
+        } else if name == "libx264" {
+            caps.libx264 = true
+        } else if name == "libvpx-vp9" {
+            caps.libvpx_vp9 = true
+        } else if name == "libaom-av1" {
+            caps.libaom_av1 = true
+        }
+    }
+    caps
+}
+
+/// Probe `ffmpeg` for macOS VideoToolbox and software encoders without shell interpolation.
+pub fn probe_encoders() -> EncoderCapabilities needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-encoders")
+    let res = try std.sys.Process.run_status(cmd)
+    match res {
+        .Err(_) => EncoderCapabilities.none(),
+        .Ok(out) => match out.status {
+            .Code { code } if code == 0 => parse_encoder_capabilities(out.stdout),
+            _ => EncoderCapabilities.none(),
+        },
+    }
+}
+
+/// Errors produced when planning an encode invocation.
+@derive(Copy, Eq, std.Json)
+pub enum Error {
+    NoSupportedEncoder,
+    NoWebmEncoder,
+    InvalidArgument,
+}
+
+/// Validated, shell-free `ffmpeg` invocation specification for a single output stream.
+@derive(Eq, std.Json)
+pub struct CodecInvocation {
+    pub program: str,
+    pub codec: str,
+    pub hardware_accelerated: bool,
+    pub container_ext: str,
+    pub pixel_format: str,
+    pub audio_codec: str,
+    pub audio_sample_rate_hz: u32,
+    pub faststart: bool,
+    pub args: Vec<str>,
+}
+
+/// Resolved encoding plan containing the primary output and optional WebM companion.
+@derive(Eq, std.Json)
+pub struct CodecPlan {
+    pub preset: DeliveryPreset,
+    pub spec: PresetSpec,
+    pub primary: CodecInvocation,
+    pub webm: Option<CodecInvocation>,
+}
+
+/// Resolve deterministic, validated `ffmpeg` argv plans for `preset` given `caps`.
+pub fn resolve_codec_plan(
+    preset: DeliveryPreset,
+    caps: EncoderCapabilities,
+    include_webm: bool,
+) -> CodecPlan fails { Error } {
+    let spec = preset_spec(preset)
+    let primary = plan_primary_invocation(spec, caps)?
+    let webm: Option<CodecInvocation> = if include_webm {
+        .Some(plan_webm_invocation(spec, caps)?)
+    } else {
+        .None
+    }
+    CodecPlan {
+        preset: preset,
+        spec: spec,
+        primary: primary,
+        webm: webm,
+    }
+}
+
+priv fn plan_primary_invocation(
+    spec: PresetSpec,
+    caps: EncoderCapabilities,
+) -> CodecInvocation fails { Error } {
+    match spec.preset {
+        .Web => {
+            if caps.h264_videotoolbox {
+                return build_h264_vt_invocation(spec, 2500, 3000, 5000)?
+            }
+            if caps.libx264 {
+                return build_libx264_invocation(spec, "medium", spec.crf)?
+            }
+            fail .NoSupportedEncoder
+        },
+        .Master => {
+            if caps.hevc_videotoolbox {
+                return build_hevc_vt_invocation(spec, 12_000)?
+            }
+            if caps.h264_videotoolbox {
+                let fallback_spec = spec.clone()
+                fallback_spec.bit_depth = 8
+                fallback_spec.pixel_format = "yuv420p"
+                return build_h264_vt_invocation(fallback_spec, 12_000, 15_000, 24_000)?
+            }
+            if caps.libx264 {
+                let sw_spec = spec.clone()
+                sw_spec.bit_depth = 8
+                sw_spec.pixel_format = "yuv420p"
+                return build_libx264_invocation(sw_spec, "slow", spec.crf)?
+            }
+            fail .NoSupportedEncoder
+        },
+        .Social9x16 => {
+            if caps.h264_videotoolbox {
+                return build_h264_vt_invocation(spec, 8000, 10_000, 16_000)?
+            }
+            if caps.libx264 {
+                return build_libx264_invocation(spec, "medium", spec.crf)?
+            }
+            fail .NoSupportedEncoder
+        },
+        .ProRes => {
+            if caps.prores_videotoolbox {
+                return build_prores_vt_invocation(spec)?
+            }
+            if caps.libx264 {
+                let sw_spec = spec.clone()
+                sw_spec.bit_depth = 8
+                sw_spec.pixel_format = "yuv420p"
+                return build_libx264_invocation(sw_spec, "slow", spec.crf)?
+            }
+            fail .NoSupportedEncoder
+        },
+    }
+}
+
+priv fn plan_webm_invocation(
+    spec: PresetSpec,
+    caps: EncoderCapabilities,
+) -> CodecInvocation fails { Error } {
+    let args: Vec<str> = []
+    push_common_video_args(mut args, spec.width, spec.height, spec.fps, "yuv420p")
+    let codec = if caps.libvpx_vp9 {
+        args.push("-c:v")
+        args.push("libvpx-vp9")
+        args.push("-crf")
+        args.push("30")
+        args.push("-b:v")
+        args.push("0")
+        args.push("-row-mt")
+        args.push("1")
+        "libvpx-vp9"
+    } else if caps.libaom_av1 {
+        args.push("-c:v")
+        args.push("libaom-av1")
+        args.push("-crf")
+        args.push("32")
+        args.push("-b:v")
+        args.push("0")
+        args.push("-cpu-used")
+        args.push("6")
+        "libaom-av1"
+    } else {
+        fail .NoWebmEncoder
+    }
+    push_audio_args(mut args, "libopus", AUDIO_SAMPLE_RATE_HZ, 128)
+    validate_args(args)?
+    CodecInvocation {
+        program: "ffmpeg",
+        codec: codec,
+        hardware_accelerated: false,
+        container_ext: ".webm",
+        pixel_format: "yuv420p",
+        audio_codec: "libopus",
+        audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+        faststart: false,
+        args: args,
+    }
+}
+
+priv fn build_h264_vt_invocation(
+    spec: PresetSpec,
+    bitrate_kbps: u32,
+    maxrate_kbps: u32,
+    bufsize_kbps: u32,
+) -> CodecInvocation fails { Error } {
+    let args: Vec<str> = []
+    push_common_video_args(mut args, spec.width, spec.height, spec.fps, spec.pixel_format)
+    args.push("-c:v")
+    args.push("h264_videotoolbox")
+    args.push("-b:v")
+    args.push("${bitrate_kbps}k")
+    args.push("-maxrate")
+    args.push("${maxrate_kbps}k")
+    args.push("-bufsize")
+    args.push("${bufsize_kbps}k")
+    push_faststart_and_audio(mut args, spec.faststart, spec.audio_codec, spec.audio_sample_rate_hz, spec.audio_bitrate_kbps)
+    validate_args(args)?
+    CodecInvocation {
+        program: "ffmpeg",
+        codec: "h264_videotoolbox",
+        hardware_accelerated: true,
+        container_ext: spec.container_ext.clone(),
+        pixel_format: spec.pixel_format.clone(),
+        audio_codec: spec.audio_codec.clone(),
+        audio_sample_rate_hz: spec.audio_sample_rate_hz,
+        faststart: spec.faststart,
+        args: args,
+    }
+}
+
+priv fn build_hevc_vt_invocation(
+    spec: PresetSpec,
+    bitrate_kbps: u32,
+) -> CodecInvocation fails { Error } {
+    let args: Vec<str> = []
+    push_common_video_args(mut args, spec.width, spec.height, spec.fps, spec.pixel_format)
+    args.push("-c:v")
+    args.push("hevc_videotoolbox")
+    args.push("-b:v")
+    args.push("${bitrate_kbps}k")
+    args.push("-tag:v")
+    args.push("hvc1")
+    push_faststart_and_audio(mut args, spec.faststart, spec.audio_codec, spec.audio_sample_rate_hz, spec.audio_bitrate_kbps)
+    validate_args(args)?
+    CodecInvocation {
+        program: "ffmpeg",
+        codec: "hevc_videotoolbox",
+        hardware_accelerated: true,
+        container_ext: spec.container_ext.clone(),
+        pixel_format: spec.pixel_format.clone(),
+        audio_codec: spec.audio_codec.clone(),
+        audio_sample_rate_hz: spec.audio_sample_rate_hz,
+        faststart: spec.faststart,
+        args: args,
+    }
+}
+
+priv fn build_prores_vt_invocation(spec: PresetSpec) -> CodecInvocation fails { Error } {
+    let args: Vec<str> = []
+    push_common_video_args(mut args, spec.width, spec.height, spec.fps, spec.pixel_format)
+    args.push("-c:v")
+    args.push("prores_videotoolbox")
+    args.push("-profile:v")
+    args.push("3")
+    push_faststart_and_audio(mut args, spec.faststart, spec.audio_codec, spec.audio_sample_rate_hz, spec.audio_bitrate_kbps)
+    validate_args(args)?
+    CodecInvocation {
+        program: "ffmpeg",
+        codec: "prores_videotoolbox",
+        hardware_accelerated: true,
+        container_ext: spec.container_ext.clone(),
+        pixel_format: spec.pixel_format.clone(),
+        audio_codec: spec.audio_codec.clone(),
+        audio_sample_rate_hz: spec.audio_sample_rate_hz,
+        faststart: spec.faststart,
+        args: args,
+    }
+}
+
+priv fn build_libx264_invocation(
+    spec: PresetSpec,
+    x264_preset: str,
+    crf: u8,
+) -> CodecInvocation fails { Error } {
+    let args: Vec<str> = []
+    push_common_video_args(mut args, spec.width, spec.height, spec.fps, spec.pixel_format)
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push(x264_preset.clone())
+    args.push("-crf")
+    args.push("${crf}")
+    push_faststart_and_audio(mut args, spec.faststart, spec.audio_codec, spec.audio_sample_rate_hz, spec.audio_bitrate_kbps)
+    validate_args(args)?
+    CodecInvocation {
+        program: "ffmpeg",
+        codec: "libx264",
+        hardware_accelerated: false,
+        container_ext: spec.container_ext.clone(),
+        pixel_format: spec.pixel_format.clone(),
+        audio_codec: spec.audio_codec.clone(),
+        audio_sample_rate_hz: spec.audio_sample_rate_hz,
+        faststart: spec.faststart,
+        args: args,
+    }
+}
+
+priv fn push_common_video_args(
+    mut args: Vec<str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pixel_format: str,
+) {
+    args.push("-r")
+    args.push("${fps}")
+    args.push("-s")
+    args.push("${width}x${height}")
+    args.push("-pix_fmt")
+    args.push(pixel_format.clone())
+}
+
+priv fn push_faststart_and_audio(
+    mut args: Vec<str>,
+    faststart: bool,
+    audio_codec: str,
+    sample_rate_hz: u32,
+    bitrate_kbps: u32,
+) {
+    if faststart {
+        args.push("-movflags")
+        args.push("+faststart")
+    }
+    push_audio_args(mut args, audio_codec, sample_rate_hz, bitrate_kbps)
+}
+
+priv fn push_audio_args(
+    mut args: Vec<str>,
+    audio_codec: str,
+    sample_rate_hz: u32,
+    bitrate_kbps: u32,
+) {
+    args.push("-c:a")
+    args.push(audio_codec.clone())
+    args.push("-ar")
+    args.push("${sample_rate_hz}")
+    args.push("-b:a")
+    args.push("${bitrate_kbps}k")
+}
+
+priv fn validate_args(args: Vec<str>) fails { Error } {
+    if args.is_empty() {
+        fail .InvalidArgument
+    }
+    for arg in args {
+        if arg.is_empty() || arg.contains("\n") || arg.contains("\r") {
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn split_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = text.split(" ")
+    for part in raw {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}

@@ -1,0 +1,73 @@
+/// Render and encode telemetry types for `blooddotdemo.encode`.
+///
+/// Captures timing, frame throughput, output byte counts, loudness, and output
+/// artefact paths with `std.Json` round-trip serialisation.
+namespace blooddotdemo.encode
+
+/// Output media and sidecar artefact paths produced by a render/encode run.
+@derive(Eq, std.Json)
+pub struct OutputPaths {
+    pub video: str = "",
+    pub webm: Option<str> = .None,
+    pub poster: Option<str> = .None,
+    pub vtt: Option<str> = .None,
+    pub srt: Option<str> = .None,
+}
+
+impl std.Default for OutputPaths {
+    pub fn default() -> OutputPaths {
+        OutputPaths {
+            video: "",
+            webm: .None,
+            poster: .None,
+            vtt: .None,
+            srt: .None,
+        }
+    }
+}
+
+/// Telemetry summary for a completed render and encode pipeline run.
+@derive(Eq, std.Json)
+pub struct RenderTelemetry {
+    pub frames: u64 = 0,
+    pub fps: u32 = 60,
+    pub wall_ms: u64 = 0,
+    pub render_fps: f64 = 0.0,
+    pub encode_ms: u64 = 0,
+    pub output_bytes: u64 = 0,
+    pub peak_lufs: f64 = -14.0,
+    pub paths: OutputPaths = OutputPaths {},
+}
+
+impl std.Default for RenderTelemetry {
+    pub fn default() -> RenderTelemetry {
+        RenderTelemetry {
+            frames: 0,
+            fps: 60,
+            wall_ms: 0,
+            render_fps: 0.0,
+            encode_ms: 0,
+            output_bytes: 0,
+            peak_lufs: -14.0,
+            paths: OutputPaths.default(),
+        }
+    }
+}
+
+/// Compute achieved rendering throughput in frames per second from `frames` and `wall_ms`.
+pub fn compute_render_fps(frames: u64, wall_ms: u64) -> f64 {
+    if wall_ms == 0 {
+        return 0.0
+    }
+    (frames.to_f64() * 1000.0) / wall_ms.to_f64()
+}
+
+/// Serialise `RenderTelemetry` to a JSON string.
+pub fn telemetry_to_json(telemetry: RenderTelemetry) -> str {
+    std.json.encode(telemetry)
+}
+
+/// Deserialise `RenderTelemetry` from a JSON string.
+pub fn telemetry_from_json(raw: str) -> RenderTelemetry fails { std.json.Bad } {
+    std.json.decode<RenderTelemetry>(raw)?
+}
