@@ -1,0 +1,522 @@
+/// Fail-closed output path confinement and atomic non-clobbering bundle publisher.
+///
+/// Layer 4 encoding module (`blooddotdemo.encode`). Canonicalises target paths
+/// against `output_dir` (rejecting `..` traversal, absolute escapes, and symlink
+/// escapes before any file is created or renamed), stages bundle artefacts in the
+/// target directory, and atomically publishes them without silently overwriting
+/// existing user artefacts unless `overwrite: true` is explicitly requested.
+namespace blooddotdemo.encode
+
+/// Maximum number of numbered recovery suffixes probed if a recovery path
+/// already exists.
+priv const MAX_RECOVERY_SUFFIX_PROBES: u64 = 1024
+
+/// Structured, fail-closed errors raised during path confinement or bundle
+/// publishing.
+@derive(Eq, std.Json)
+pub enum PublishError {
+    EmptyOutputDir,
+    InvalidPath { path: str, reason: str },
+    PathTraversal { path: str },
+    AbsoluteEscape { path: str },
+    SymlinkEscape { path: str, resolved: str },
+    DuplicateTarget { path: str },
+    TargetCollision { target_path: str, recovery_paths: Vec<str> },
+    MissingStagedFile { path: str },
+    IoFailure { operation: str, path: str, message: str },
+}
+
+/// Single staged artefact ready for atomic publication under `output_dir`.
+@derive(Eq, std.Json)
+pub struct PublishArtefact {
+    pub kind: str,
+    pub staged_path: str,
+    pub target_rel_path: str,
+}
+
+/// Request payload for `publish_bundle`.
+@derive(Eq, std.Json)
+pub struct PublishRequest {
+    pub output_dir: str,
+    pub overwrite: bool = false,
+    pub recovery_tag: str = "clot-recovery",
+    pub video: PublishArtefact,
+    pub webm: Option<PublishArtefact> = .None,
+    pub poster: Option<PublishArtefact> = .None,
+    pub vtt: Option<PublishArtefact> = .None,
+    pub srt: Option<PublishArtefact> = .None,
+}
+
+/// Summary returned upon successful atomic bundle publication.
+@derive(Eq, std.Json)
+pub struct PublishResult {
+    pub output_dir: str,
+    pub paths: OutputPaths,
+    pub total_bytes: u64,
+    pub overwrote_existing: bool,
+}
+
+priv struct ResolvedArtefact {
+    kind: str,
+    staged_path: str,
+    target_path: str,
+}
+
+priv fn trim_trailing_slashes(p: str) -> str {
+    let out = p.clone()
+    while out.len() > 1 && (out.ends_with("/") || out.ends_with("\\")) {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    out
+}
+
+priv fn validate_non_empty_clean(value: str, label: str) -> () fails { PublishError } {
+    if value.is_empty() {
+        if label == "output_dir" {
+            fail .EmptyOutputDir
+        }
+        fail .InvalidPath { path: value.clone(), reason: "${label} must not be empty" }
+    }
+    if value.contains("\0") || value.contains("\n") || value.contains("\r") {
+        fail .InvalidPath { path: value.clone(), reason: "${label} contains control characters" }
+    }
+}
+
+priv fn validate_single_token(token: str, label: str) -> () fails { PublishError } {
+    validate_non_empty_clean(token, label)?
+    if token == "." || token == ".." || token.contains("/") || token.contains("\\") {
+        fail .InvalidPath { path: token.clone(), reason: "${label} must be a single path token" }
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_absolute_path(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\") {
+        return true
+    }
+    if path.len() >= 2 && is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 {
+        return true
+    }
+    false
+}
+
+priv fn split_relative_segments(rel_path: str) -> Vec<str> fails { PublishError } {
+    validate_non_empty_clean(rel_path, "target_rel_path")?
+    if is_absolute_path(rel_path) {
+        fail .AbsoluteEscape { path: rel_path.clone() }
+    }
+    let out: Vec<str> = []
+    let slash_parts = rel_path.split("/")
+    for part in slash_parts {
+        let sub_parts = part.split("\\")
+        for seg in sub_parts {
+            if seg.is_empty() || seg == "." {
+                continue
+            }
+            if seg == ".." {
+                fail .PathTraversal { path: rel_path.clone() }
+            }
+            out.push(seg.clone())
+        }
+    }
+    if out.is_empty() {
+        fail .InvalidPath { path: rel_path.clone(), reason: "target path has no file component" }
+    }
+    out
+}
+
+priv fn has_parent_traversal(path: str) -> bool {
+    let slash_parts = path.split("/")
+    for part in slash_parts {
+        let sub_parts = part.split("\\")
+        for seg in sub_parts {
+            if seg == ".." {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn path_exists_or_symlink(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(p) {
+        .Ok(true) => return true,
+        _ => (),
+    }
+    match try std.sys.Fs.lstat(p) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_under_root(candidate: str, canon_root: str) -> bool {
+    let cand = trim_trailing_slashes(candidate)
+    let root = trim_trailing_slashes(canon_root)
+    if cand == root {
+        return true
+    }
+    if root == "/" {
+        return cand.starts_with("/")
+    }
+    cand.starts_with("${root}/") || cand.starts_with("${root}\\")
+}
+
+/// Canonicalise `output_dir`, resolving symlinks on the directory or its deepest
+/// existing ancestor and rejecting empty paths, control characters, and `..`
+/// traversal components.
+pub fn canonicalise_output_dir(output_dir: str) -> str needs { std.sys.Fs } fails { PublishError } {
+    validate_non_empty_clean(output_dir, "output_dir")?
+    if has_parent_traversal(output_dir) {
+        fail .PathTraversal { path: output_dir.clone() }
+    }
+    let flavour = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavour, output_dir)
+
+    if path_exists_or_symlink(norm) {
+        let resolved = std.sys.Fs.resolve(norm) catch {
+            e => fail .IoFailure {
+                operation: "resolve_output_dir",
+                path: output_dir.clone(),
+                message: e.kind.message(),
+            },
+        }
+        return trim_trailing_slashes(resolved)
+    }
+
+    let tail: Vec<str> = []
+    let cursor = norm.clone()
+    loop {
+        if path_exists_or_symlink(cursor) {
+            let base = std.sys.Fs.resolve(cursor) catch {
+                e => fail .IoFailure {
+                    operation: "resolve_output_ancestor",
+                    path: output_dir.clone(),
+                    message: e.kind.message(),
+                },
+            }
+            let out = trim_trailing_slashes(base)
+            let idx = tail.len()
+            while idx > 0 {
+                idx -= 1
+                out = std.path.join_in(flavour, out, tail[idx])
+            }
+            return trim_trailing_slashes(out)
+        }
+        let name = std.path.file_name_in(flavour, cursor) catch { std.NotFound => break }
+        let parent = std.path.parent_in(flavour, cursor) catch { std.NotFound => break }
+        if parent == cursor {
+            break
+        }
+        tail.push(name)
+        cursor = parent
+    }
+    if !is_absolute_path(norm) {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            e => fail .IoFailure {
+                operation: "resolve_cwd",
+                path: output_dir.clone(),
+                message: e.kind.message(),
+            },
+        }
+        return trim_trailing_slashes(
+            std.path.normalize_in(flavour, std.path.join_in(flavour, trim_trailing_slashes(cwd), norm)),
+        )
+    }
+    trim_trailing_slashes(norm)
+}
+
+/// Resolve `rel_path` strictly inside `output_dir` with fail-closed canonical
+/// confinement.
+///
+/// Rejects empty paths, control characters, absolute escapes, `..` traversal,
+/// and any existing intermediate or leaf symlink whose resolved target escapes
+/// `output_dir`.
+pub fn resolve_confined_output_path(
+    output_dir: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { PublishError } {
+    let segments = split_relative_segments(rel_path)?
+    let canon_root = canonicalise_output_dir(output_dir)?
+    let flavour = std.path.host_flavor()
+
+    let cur = canon_root.clone()
+    for i in 0..segments.len() {
+        let next = std.path.join_in(flavour, cur, segments[i])
+        if path_exists_or_symlink(next) {
+            let resolved = std.sys.Fs.resolve(next) catch {
+                _ => fail .SymlinkEscape {
+                    path: rel_path.clone(),
+                    resolved: next.clone(),
+                },
+            }
+            if !is_under_root(resolved, canon_root) {
+                fail .SymlinkEscape {
+                    path: rel_path.clone(),
+                    resolved: resolved,
+                }
+            }
+            cur = trim_trailing_slashes(resolved)
+        } else {
+            cur = next
+        }
+    }
+
+    if !is_under_root(cur, canon_root) {
+        fail .SymlinkEscape {
+            path: rel_path.clone(),
+            resolved: cur,
+        }
+    }
+    cur
+}
+
+/// Resolve an already-joined or CWD-relative staging path and verify it is
+/// strictly confined within `canon_root`.
+priv fn verify_confined_staged_path(
+    canon_root: str,
+    staged_path: str,
+) -> str needs { std.sys.Fs } fails { PublishError } {
+    validate_non_empty_clean(staged_path, "staged_path")?
+    if has_parent_traversal(staged_path) {
+        fail .PathTraversal { path: staged_path.clone() }
+    }
+    let flavour = std.path.host_flavor()
+    let candidate = if is_absolute_path(staged_path) {
+        std.path.normalize_in(flavour, staged_path)
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            e => fail .IoFailure {
+                operation: "resolve_cwd",
+                path: staged_path.clone(),
+                message: e.kind.message(),
+            },
+        }
+        std.path.normalize_in(flavour, std.path.join_in(flavour, trim_trailing_slashes(cwd), staged_path))
+    }
+    if path_exists_or_symlink(candidate) {
+        let resolved = std.sys.Fs.resolve(candidate) catch {
+            _ => fail .SymlinkEscape { path: staged_path.clone(), resolved: candidate.clone() },
+        }
+        if !is_under_root(resolved, canon_root) {
+            fail .SymlinkEscape { path: staged_path.clone(), resolved: resolved }
+        }
+        return trim_trailing_slashes(resolved)
+    }
+    if !is_under_root(candidate, canon_root) {
+        fail .AbsoluteEscape { path: staged_path.clone() }
+    }
+    trim_trailing_slashes(candidate)
+}
+
+/// Compute a deterministic staging path inside the target directory on the same
+/// filesystem so final publication is an atomic `rename`.
+pub fn stage_path_for(
+    output_dir: str,
+    target_rel_path: str,
+    stage_tag: str,
+) -> str needs { std.sys.Fs } fails { PublishError } {
+    validate_single_token(stage_tag, "stage_tag")?
+    let target_path = resolve_confined_output_path(output_dir, target_rel_path)?
+    let flavour = std.path.host_flavor()
+    let parent = std.path.parent_in(flavour, target_path) catch {
+        std.NotFound => fail .InvalidPath {
+            path: target_rel_path.clone(),
+            reason: "missing parent directory for target",
+        },
+    }
+    let fname = std.path.file_name_in(flavour, target_path) catch {
+        std.NotFound => fail .InvalidPath {
+            path: target_rel_path.clone(),
+            reason: "missing file name for target",
+        },
+    }
+    std.path.join_in(flavour, parent, ".stage-${stage_tag}-${fname}")
+}
+
+/// Compute the deterministic clot-style recovery path for a colliding target.
+pub fn recovery_path_for(target_path: str, recovery_tag: str) -> str fails { PublishError } {
+    validate_non_empty_clean(target_path, "target_path")?
+    validate_single_token(recovery_tag, "recovery_tag")?
+    "${target_path}.${recovery_tag}"
+}
+
+priv fn allocate_recovery_path(
+    target_path: str,
+    recovery_tag: str,
+) -> str needs { std.sys.Fs } fails { PublishError } {
+    let base = recovery_path_for(target_path, recovery_tag)?
+    if !path_exists_or_symlink(base) {
+        return base
+    }
+    for i in 1..=MAX_RECOVERY_SUFFIX_PROBES {
+        let cand = "${base}.${i}"
+        if !path_exists_or_symlink(cand) {
+            return cand
+        }
+    }
+    fail .IoFailure {
+        operation: "allocate_recovery_path",
+        path: base,
+        message: "exhausted recovery suffix probes",
+    }
+}
+
+priv fn collect_artefacts(req: PublishRequest) -> Vec<PublishArtefact> {
+    let list: Vec<PublishArtefact> = [req.video.clone()]
+    if req.webm is .Some(a) {
+        list.push(a.clone())
+    }
+    if req.poster is .Some(a) {
+        list.push(a.clone())
+    }
+    if req.vtt is .Some(a) {
+        list.push(a.clone())
+    }
+    if req.srt is .Some(a) {
+        list.push(a.clone())
+    }
+    list
+}
+
+priv fn ensure_parent_dir(target_path: str) -> () needs { std.sys.Fs } fails { PublishError } {
+    let flavour = std.path.host_flavor()
+    let parent = std.path.parent_in(flavour, target_path) catch {
+        std.NotFound => return,
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail .IoFailure {
+            operation: "make_dir_all",
+            path: parent,
+            message: e.kind.message(),
+        },
+    }
+}
+
+priv fn preserve_staged_at_recovery(
+    resolved: Vec<ResolvedArtefact>,
+    recovery_tag: str,
+) -> Vec<str> needs { std.sys.Fs } fails { PublishError } {
+    let recovery_paths: Vec<str> = Vec.with_capacity(resolved.len())
+    for item in resolved {
+        let rec = allocate_recovery_path(item.target_path, recovery_tag)?
+        if item.staged_path != rec {
+            std.sys.Fs.rename(item.staged_path, rec) catch {
+                e => fail .IoFailure {
+                    operation: "preserve_recovery",
+                    path: rec,
+                    message: e.kind.message(),
+                },
+            }
+        }
+        recovery_paths.push(rec)
+    }
+    recovery_paths
+}
+
+priv fn build_output_paths(resolved: Vec<ResolvedArtefact>) -> OutputPaths {
+    let paths = OutputPaths.default()
+    for item in resolved {
+        if item.kind == "video" {
+            paths.video = item.target_path.clone()
+        } else if item.kind == "webm" {
+            paths.webm = .Some(item.target_path.clone())
+        } else if item.kind == "poster" {
+            paths.poster = .Some(item.target_path.clone())
+        } else if item.kind == "vtt" {
+            paths.vtt = .Some(item.target_path.clone())
+        } else if item.kind == "srt" {
+            paths.srt = .Some(item.target_path.clone())
+        }
+    }
+    paths
+}
+
+/// Atomically publish a staged bundle of artefacts under `req.output_dir`.
+///
+/// Enforces fail-closed confinement before creating or renaming any file. When
+/// `req.overwrite == false` and any target already exists, preserves all staged
+/// artefacts at deterministic clot-style recovery paths and returns
+/// `PublishError.TargetCollision` without modifying existing target files.
+pub fn publish_bundle(req: PublishRequest) -> PublishResult needs { std.sys.Fs } fails { PublishError } {
+    validate_single_token(req.recovery_tag, "recovery_tag")?
+    let canon_root = canonicalise_output_dir(req.output_dir)?
+    let raw_artefacts = collect_artefacts(req)
+
+    let resolved: Vec<ResolvedArtefact> = Vec.with_capacity(raw_artefacts.len())
+    for art in raw_artefacts {
+        let target_path = resolve_confined_output_path(req.output_dir, art.target_rel_path)?
+        let staged_path = verify_confined_staged_path(canon_root, art.staged_path)?
+        for prev in resolved {
+            if prev.target_path == target_path {
+                fail .DuplicateTarget { path: target_path }
+            }
+        }
+        resolved.push(ResolvedArtefact {
+            kind: art.kind.clone(),
+            staged_path: staged_path,
+            target_path: target_path,
+        })
+    }
+
+    for item in resolved {
+        let st = std.sys.Fs.lstat(item.staged_path) catch {
+            _ => fail .MissingStagedFile { path: item.staged_path.clone() },
+        }
+        if st.kind == .Symlink {
+            fail .SymlinkEscape {
+                path: item.staged_path.clone(),
+                resolved: item.staged_path.clone(),
+            }
+        }
+    }
+
+    for item in resolved {
+        ensure_parent_dir(item.target_path)?
+    }
+
+    let first_collision: Option<str> = .None
+    for item in resolved {
+        if path_exists_or_symlink(item.target_path) {
+            if first_collision is .None {
+                first_collision = .Some(item.target_path.clone())
+            }
+        }
+    }
+
+    if first_collision is .Some(colliding_target) && !req.overwrite {
+        let recovery_paths = preserve_staged_at_recovery(resolved, req.recovery_tag)?
+        fail .TargetCollision {
+            target_path: colliding_target.clone(),
+            recovery_paths: recovery_paths,
+        }
+    }
+
+    let total_bytes: u64 = 0
+    for item in resolved {
+        std.sys.Fs.rename(item.staged_path, item.target_path) catch {
+            e => fail .IoFailure {
+                operation: "atomic_publish_rename",
+                path: item.target_path.clone(),
+                message: e.kind.message(),
+            },
+        }
+        let st = std.sys.Fs.stat(item.target_path) catch {
+            e => fail .IoFailure {
+                operation: "stat_published",
+                path: item.target_path.clone(),
+                message: e.kind.message(),
+            },
+        }
+        total_bytes += st.len
+    }
+
+    PublishResult {
+        output_dir: canon_root,
+        paths: build_output_paths(resolved),
+        total_bytes: total_bytes,
+        overwrote_existing: first_collision is .Some(_),
+    }
+}

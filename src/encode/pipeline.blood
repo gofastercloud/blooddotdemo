@@ -1,0 +1,639 @@
+/// End-to-end encode pipeline: rasteriser -> muxer -> poster PNG -> captions -> atomic publish.
+///
+/// Layer 4 encoding module (`blooddotdemo.encode`). Evaluates pure-function
+/// frames without wall-clock reads inside frame evaluation, measures outer
+/// wall-clock throughput in the pipeline harness, emits deterministic poster PNGs
+/// and `.vtt`/`.srt` caption sidecars, and publishes all artefacts atomically.
+namespace blooddotdemo.encode
+
+/// Single timed subtitle cue for `.vtt` and `.srt` sidecar emission.
+@derive(Eq, std.Json)
+pub struct CaptionCue {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub text: str,
+}
+
+/// Deterministic pure-function frame specification evaluated at `(frame_index, t_ns)`.
+@derive(Copy, Eq, std.Json)
+pub struct FrameSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pixel_format: RawPixelFormat = .Rgba8,
+    pub seed: u64 = 0,
+}
+
+/// Pure-function deterministic frame evaluator (`(frame_index, t_ns) -> RawFrame`).
+///
+/// Performs zero wall-clock reads, zero unseeded RNG, and zero cross-frame
+/// mutable state so any frame `fN` renders bit-identically in any order.
+pub fn evaluate_plan_frame(
+    spec: FrameSpec,
+    frame_index: u64,
+    t_ns: u64,
+) -> std.Result<RawFrame, str> {
+    if spec.width == 0 || spec.height == 0 {
+        return .Err("frame dimensions must be positive")
+    }
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    let bpp = RawPixelFormat.bytes_per_pixel(spec.pixel_format)
+    let px_count = w * h
+    let bytes = Vec.with_capacity<u8>(px_count * bpp)
+
+    // Deterministic splitmix-style hash of (seed, frame_index, t_ns).
+    let base_hash = spec.seed ^ (frame_index * 2654435761) ^ (t_ns / 1_000_000)
+    let r = (base_hash % 256).to_u8()
+    let g = ((base_hash / 256 + 73) % 256).to_u8()
+    let b = ((base_hash / 65536 + 137) % 256).to_u8()
+
+    for _ in 0..px_count {
+        match spec.pixel_format {
+            .Rgba8 => {
+                bytes.push(r)
+                bytes.push(g)
+                bytes.push(b)
+                bytes.push(255)
+            }
+            .Rgb24 => {
+                bytes.push(r)
+                bytes.push(g)
+                bytes.push(b)
+            }
+            .Rgba16Le => {
+                bytes.push(0)
+                bytes.push(r)
+                bytes.push(0)
+                bytes.push(g)
+                bytes.push(0)
+                bytes.push(b)
+                bytes.push(255)
+                bytes.push(255)
+            }
+        }
+    }
+
+    .Ok(RawFrame {
+        frame_index: frame_index,
+        timestamp_ns: t_ns,
+        width: spec.width,
+        height: spec.height,
+        pixel_format: spec.pixel_format,
+        bytes: bytes,
+    })
+}
+
+/// Complete, self-contained render and encode plan consumed by `render_poster_png`
+/// and `render_bundle`.
+pub struct RenderPlan {
+    pub codec: CodecPlan,
+    pub frame_spec: FrameSpec,
+    pub total_frames: u64,
+    pub worker_count: u64 = 1,
+    pub max_in_flight: u64 = 8,
+    pub audio: blooddotdemo.StereoBuffer,
+    pub peak_lufs: f64 = -14.0,
+    pub captions: Vec<CaptionCue> = [],
+    pub export_vtt: bool = true,
+    pub export_srt: bool = true,
+}
+
+/// Request payload for `render_bundle`.
+pub struct BundleRequest {
+    pub plan: RenderPlan,
+    pub output_dir: str,
+    pub bundle_name: str,
+    pub poster_time_ns: Option<u64> = .None,
+    pub overwrite: bool = false,
+    pub emit_poster: bool = true,
+    pub stage_tag: str = "stage",
+    pub recovery_tag: str = "clot-recovery",
+}
+
+/// Structured errors raised by `render_poster_png` and `render_bundle`.
+@derive(Eq)
+pub enum PipelineError {
+    InvalidConfig { reason: str },
+    InvalidCaptionCue { index: u64, reason: str },
+    FrameRenderFailed { frame_index: u64, message: str },
+    InvalidFrame { reason: str },
+    Raster(RasterError),
+    Mux(MuxError),
+    Publish(PublishError),
+    IoFailure { operation: str, path: str, message: str },
+}
+
+priv fn validate_bundle_name(name: str) -> () fails { PipelineError } {
+    if name.is_empty() {
+        fail .InvalidConfig { reason: "bundle_name must not be empty" }
+    }
+    if name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        fail .InvalidConfig { reason: "bundle_name must be a single file stem without separators" }
+    }
+    if name.contains("\0") || name.contains("\n") || name.contains("\r") {
+        fail .InvalidConfig { reason: "bundle_name contains control characters" }
+    }
+}
+
+priv fn validate_render_plan(plan: RenderPlan) -> () fails { PipelineError } {
+    if plan.total_frames == 0 {
+        fail .InvalidConfig { reason: "total_frames must be positive" }
+    }
+    if !std.f64.is_finite(plan.peak_lufs) {
+        fail .InvalidConfig { reason: "peak_lufs must be finite" }
+    }
+    if plan.frame_spec.width == 0 || plan.frame_spec.height == 0 {
+        fail .InvalidConfig { reason: "frame_spec dimensions must be positive" }
+    }
+    if plan.frame_spec.width != plan.codec.spec.width || plan.frame_spec.height != plan.codec.spec.height {
+        fail .InvalidConfig {
+            reason: "frame_spec dimensions ${plan.frame_spec.width}x${plan.frame_spec.height} do not match codec preset ${plan.codec.spec.width}x${plan.codec.spec.height}",
+        }
+    }
+    if plan.frame_spec.fps != plan.codec.spec.fps {
+        fail .InvalidConfig {
+            reason: "frame_spec fps ${plan.frame_spec.fps} does not match codec preset ${plan.codec.spec.fps}",
+        }
+    }
+    let cfg = RasterConfig {
+        total_frames: plan.total_frames,
+        fps: plan.codec.spec.fps,
+        worker_count: plan.worker_count,
+        max_in_flight: plan.max_in_flight,
+    }
+    validate_raster_config(cfg) catch { e => fail .Raster(e) }
+    for i in 0..plan.captions.len() {
+        let cue = plan.captions[i]
+        if cue.end_ns < cue.start_ns {
+            fail .InvalidCaptionCue {
+                index: i,
+                reason: "cue end_ns precedes start_ns",
+            }
+        }
+    }
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + v % 10).to_u8())
+}
+
+priv fn push_three_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48 + (v / 100) % 10).to_u8())
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + v % 10).to_u8())
+}
+
+priv fn format_timestamp(t_ns: u64, ms_sep: u8) -> str {
+    let total_ms = t_ns / 1_000_000
+    let ms = total_ms % 1000
+    let total_s = total_ms / 1000
+    let secs = total_s % 60
+    let total_m = total_s / 60
+    let mins = total_m % 60
+    let hours = total_m / 60
+
+    let out = std.bytes.Bytes.with_capacity(16)
+    if hours >= 100 {
+        out.push_u64(hours)
+    } else {
+        push_two_digits(mut out, hours)
+    }
+    out.push_byte(58)
+    push_two_digits(mut out, mins)
+    out.push_byte(58)
+    push_two_digits(mut out, secs)
+    out.push_byte(ms_sep)
+    push_three_digits(mut out, ms)
+    out.to_str() catch { std.Malformed { .. } => "00:00:00.000" }
+}
+
+/// Format timed caption cues as a canonical WebVTT document.
+pub fn format_webvtt(cues: Vec<CaptionCue>) -> str fails { PipelineError } {
+    let out = "WEBVTT\n\n"
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        if cue.end_ns < cue.start_ns {
+            fail .InvalidCaptionCue {
+                index: i,
+                reason: "cue end_ns precedes start_ns",
+            }
+        }
+        let start_ts = format_timestamp(cue.start_ns, 46)
+        let end_ts = format_timestamp(cue.end_ns, 46)
+        out.push("${start_ts} --> ${end_ts}\n${cue.text}\n\n")
+    }
+    out
+}
+
+/// Format timed caption cues as a canonical SubRip (`.srt`) document.
+pub fn format_srt(cues: Vec<CaptionCue>) -> str fails { PipelineError } {
+    let out = ""
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        if cue.end_ns < cue.start_ns {
+            fail .InvalidCaptionCue {
+                index: i,
+                reason: "cue end_ns precedes start_ns",
+            }
+        }
+        let start_ts = format_timestamp(cue.start_ns, 44)
+        let end_ts = format_timestamp(cue.end_ns, 44)
+        let idx = i + 1
+        out.push("${idx}\n${start_ts} --> ${end_ts}\n${cue.text}\n\n")
+    }
+    out
+}
+
+priv fn write_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, data: [u8]) {
+    let ct_vec = std.bytes.of_str(chunk_type)
+    let ct = ct_vec.view_of()
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(ct)
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    let crc = std.hash.crc32_from(std.hash.crc32(ct), data)
+    out.push_u32_be(crc)
+}
+
+priv fn raw_frame_to_rgba8_scanlines(frame: RawFrame) -> Vec<u8> fails { PipelineError } {
+    if frame.width == 0 || frame.height == 0 {
+        fail .InvalidFrame { reason: "poster frame dimensions must be positive" }
+    }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let bpp = RawPixelFormat.bytes_per_pixel(frame.pixel_format)
+    let px_count = std.u64.checked_mul(w, h) catch {
+        std.Overflow { .. } => fail .InvalidFrame { reason: "poster frame dimensions overflow" },
+    }
+    let expected_bytes = std.u64.checked_mul(px_count, bpp) catch {
+        std.Overflow { .. } => fail .InvalidFrame { reason: "poster frame byte count overflows" },
+    }
+    if frame.bytes.len() < expected_bytes {
+        fail .InvalidFrame { reason: "poster frame buffer is smaller than width * height * bpp" }
+    }
+
+    let stride = w * 4 + 1
+    let scanlines = Vec.with_capacity<u8>(stride * h)
+    for y in 0..h {
+        // Filter type 0 (None) for deterministic canonical scanline encoding.
+        scanlines.push(0)
+        for x in 0..w {
+            let px_idx = y * w + x
+            let base = px_idx * bpp
+            match frame.pixel_format {
+                .Rgba8 => {
+                    scanlines.push(frame.bytes[base])
+                    scanlines.push(frame.bytes[base + 1])
+                    scanlines.push(frame.bytes[base + 2])
+                    scanlines.push(frame.bytes[base + 3])
+                }
+                .Rgb24 => {
+                    scanlines.push(frame.bytes[base])
+                    scanlines.push(frame.bytes[base + 1])
+                    scanlines.push(frame.bytes[base + 2])
+                    scanlines.push(255)
+                }
+                .Rgba16Le => {
+                    scanlines.push(frame.bytes[base + 1])
+                    scanlines.push(frame.bytes[base + 3])
+                    scanlines.push(frame.bytes[base + 5])
+                    scanlines.push(frame.bytes[base + 7])
+                }
+            }
+        }
+    }
+    scanlines
+}
+
+/// Encode a `RawFrame` into a deterministic 8-bit sRGB RGBA PNG byte stream
+/// (`IHDR`, `sRGB` perceptual intent, `IDAT` via `std.compress.deflate`, `IEND`).
+pub fn encode_raw_frame_png(frame: RawFrame) -> Vec<u8> fails { PipelineError } {
+    let scanlines = raw_frame_to_rgba8_scanlines(frame)?
+    let compressed = std.compress.deflate.deflate_zlib(scanlines.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(70 + compressed.len())
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(frame.width)
+    ihdr.push_u32_be(frame.height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    write_png_chunk(mut out, "IHDR", ihdr.view_of())
+
+    let srgb_data: [u8; 1] = [0]
+    write_png_chunk(mut out, "sRGB", srgb_data)
+    write_png_chunk(mut out, "IDAT", compressed.view_of())
+
+    let empty_data: [u8; 0] = []
+    write_png_chunk(mut out, "IEND", empty_data)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn poster_frame_index_for_time(poster_time_ns: u64, fps: u32) -> u64 {
+    if fps == 0 {
+        return 0
+    }
+    (poster_time_ns / 1_000_000_000) * fps.to_u64()
+        + ((poster_time_ns % 1_000_000_000) * fps.to_u64()) / 1_000_000_000
+}
+
+/// Evaluate `evaluate_plan_frame` purely at `poster_time_ns` and write a
+/// deterministic 8-bit sRGB RGBA PNG to `staged_path`.
+pub fn render_poster_png(
+    plan: RenderPlan,
+    poster_time_ns: u64,
+    staged_path: str,
+) -> u64 needs { std.sys.Fs } fails { PipelineError } {
+    if staged_path.is_empty() {
+        fail .InvalidConfig { reason: "poster staged_path must not be empty" }
+    }
+    let frame_idx = poster_frame_index_for_time(poster_time_ns, plan.codec.spec.fps)
+    let frame = match evaluate_plan_frame(plan.frame_spec, frame_idx, poster_time_ns) {
+        .Ok(f) => f,
+        .Err(msg) => fail .FrameRenderFailed { frame_index: frame_idx, message: msg },
+    }
+    if frame.width != plan.codec.spec.width || frame.height != plan.codec.spec.height {
+        fail .InvalidFrame {
+            reason: "poster frame dimensions ${frame.width}x${frame.height} do not match preset ${plan.codec.spec.width}x${plan.codec.spec.height}",
+        }
+    }
+    let png_bytes = encode_raw_frame_png(frame)?
+    let byte_len = png_bytes.len()
+    std.sys.Fs.write_atomic(staged_path, png_bytes.view_of()) catch {
+        e => fail .IoFailure {
+            operation: "write_poster_png",
+            path: staged_path.clone(),
+            message: e.kind.message(),
+        },
+    }
+    byte_len
+}
+
+priv fn default_poster_time_ns(plan: RenderPlan) -> u64 {
+    if plan.total_frames <= 1 {
+        return 0
+    }
+    let mid_idx = plan.total_frames / 2
+    frame_timestamp_ns(mid_idx, plan.codec.spec.fps) catch {
+        RasterError.InvalidFps => 0,
+        RasterError.InvalidWorkerCount => 0,
+        RasterError.InvalidMaxInFlight => 0,
+        RasterError.InvalidFrameRange => 0,
+        RasterError.WorkerFailed { .. } => 0,
+        RasterError.SinkFailed { .. } => 0,
+        RasterError.Cancelled => 0,
+    }
+}
+
+priv fn ensure_stage_parent_dir(path: str) -> () needs { std.sys.Fs } fails { PipelineError } {
+    let flavour = std.path.host_flavor()
+    let parent = std.path.parent_in(flavour, path) catch { std.NotFound => return }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail .IoFailure {
+            operation: "make_stage_dir",
+            path: parent,
+            message: e.kind.message(),
+        },
+    }
+}
+
+priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !exists {
+        return false
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn cleanup_staged_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = remove_if_present(p)
+    }
+}
+
+/// Orchestrate `rasteriser` -> `muxer` -> poster `.png` -> `.vtt`/`.srt`
+/// captions -> atomic `publish` using the active `MuxProcess` service layer,
+/// returning a populated `RenderTelemetry`.
+pub fn render_bundle_with_service(
+    request: BundleRequest,
+) -> RenderTelemetry needs { MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
+    let wall_start_ns = std.sys.Clock.now()
+
+    validate_bundle_name(request.bundle_name)?
+    validate_render_plan(request.plan)?
+
+    let spec = request.plan.codec.spec.clone()
+    let video_rel = "${request.bundle_name}${spec.container_ext}"
+    let video_stage = stage_path_for(request.output_dir, video_rel, request.stage_tag) catch {
+        e => fail .Publish(e),
+    }
+
+    let webm_rel_opt: Option<str> = .None
+    let webm_stage_opt: Option<str> = .None
+    if request.plan.codec.webm is .Some(_) {
+        let wr = "${request.bundle_name}.webm"
+        let ws = stage_path_for(request.output_dir, wr, request.stage_tag) catch {
+            e => fail .Publish(e),
+        }
+        webm_rel_opt = .Some(wr)
+        webm_stage_opt = .Some(ws)
+    }
+
+    let poster_rel_opt: Option<str> = .None
+    let poster_stage_opt: Option<str> = .None
+    if request.emit_poster {
+        let pr = "${request.bundle_name}.png"
+        let ps = stage_path_for(request.output_dir, pr, request.stage_tag) catch {
+            e => fail .Publish(e),
+        }
+        poster_rel_opt = .Some(pr)
+        poster_stage_opt = .Some(ps)
+    }
+
+    let vtt_rel_opt: Option<str> = .None
+    let vtt_stage_opt: Option<str> = .None
+    if request.plan.export_vtt {
+        let vr = "${request.bundle_name}.vtt"
+        let vs = stage_path_for(request.output_dir, vr, request.stage_tag) catch {
+            e => fail .Publish(e),
+        }
+        vtt_rel_opt = .Some(vr)
+        vtt_stage_opt = .Some(vs)
+    }
+
+    let srt_rel_opt: Option<str> = .None
+    let srt_stage_opt: Option<str> = .None
+    if request.plan.export_srt {
+        let sr = "${request.bundle_name}.srt"
+        let ss = stage_path_for(request.output_dir, sr, request.stage_tag) catch {
+            e => fail .Publish(e),
+        }
+        srt_rel_opt = .Some(sr)
+        srt_stage_opt = .Some(ss)
+    }
+
+    let staged_paths: Vec<str> = [video_stage.clone()]
+    if webm_stage_opt is .Some(ws) {
+        staged_paths.push(ws.clone())
+    }
+    if poster_stage_opt is .Some(ps) {
+        staged_paths.push(ps.clone())
+    }
+    if vtt_stage_opt is .Some(vs) {
+        staged_paths.push(vs.clone())
+    }
+    if srt_stage_opt is .Some(ss) {
+        staged_paths.push(ss.clone())
+    }
+
+    // Create the confined target directory only after all confinement checks succeed.
+    ensure_stage_parent_dir(video_stage)?
+    errdefer cleanup_staged_files(staged_paths)
+
+    let raster_cfg = RasterConfig {
+        total_frames: request.plan.total_frames,
+        fps: spec.fps,
+        worker_count: request.plan.worker_count,
+        max_in_flight: request.plan.max_in_flight,
+    }
+    let collector = MuxFrameCollector.new()
+    let frame_spec = request.plan.frame_spec
+    let _stats = rasterise_frames<RawFrame, MuxFrameCollector>(
+        raster_cfg,
+        |idx, t_ns| { evaluate_plan_frame(frame_spec, idx, t_ns) },
+        mut collector,
+    ) catch {
+        e => fail .Raster(e),
+    }
+
+    let mux_req = MuxRequest {
+        plan: request.plan.codec.clone(),
+        frames: collector.frames,
+        audio: request.plan.audio.clone(),
+        primary_staging_path: video_stage.clone(),
+        webm_staging_path: webm_stage_opt.clone(),
+        audio_staging_path: .None,
+    }
+    let mux_res = mux_media_with_service(mux_req) catch {
+        e => fail .Mux(e),
+    }
+
+    if poster_stage_opt is .Some(ps) {
+        let poster_t_ns = request.poster_time_ns ?? default_poster_time_ns(request.plan)
+        let _ = render_poster_png(request.plan, poster_t_ns, ps)?
+    }
+
+    if vtt_stage_opt is .Some(vs) {
+        let vtt_text = format_webvtt(request.plan.captions)?
+        std.sys.Fs.write_atomic(vs, std.bytes.of_str(vtt_text).view_of()) catch {
+            e => fail .IoFailure {
+                operation: "write_vtt",
+                path: vs.clone(),
+                message: e.kind.message(),
+            },
+        }
+    }
+
+    if srt_stage_opt is .Some(ss) {
+        let srt_text = format_srt(request.plan.captions)?
+        std.sys.Fs.write_atomic(ss, std.bytes.of_str(srt_text).view_of()) catch {
+            e => fail .IoFailure {
+                operation: "write_srt",
+                path: ss.clone(),
+                message: e.kind.message(),
+            },
+        }
+    }
+
+    let webm_art: Option<PublishArtefact> = match (webm_stage_opt, webm_rel_opt) {
+        (.Some(ws), .Some(wr)) => .Some(PublishArtefact {
+            kind: "webm",
+            staged_path: ws,
+            target_rel_path: wr,
+        }),
+        _ => .None,
+    }
+    let poster_art: Option<PublishArtefact> = match (poster_stage_opt, poster_rel_opt) {
+        (.Some(ps), .Some(pr)) => .Some(PublishArtefact {
+            kind: "poster",
+            staged_path: ps,
+            target_rel_path: pr,
+        }),
+        _ => .None,
+    }
+    let vtt_art: Option<PublishArtefact> = match (vtt_stage_opt, vtt_rel_opt) {
+        (.Some(vs), .Some(vr)) => .Some(PublishArtefact {
+            kind: "vtt",
+            staged_path: vs,
+            target_rel_path: vr,
+        }),
+        _ => .None,
+    }
+    let srt_art: Option<PublishArtefact> = match (srt_stage_opt, srt_rel_opt) {
+        (.Some(ss), .Some(sr)) => .Some(PublishArtefact {
+            kind: "srt",
+            staged_path: ss,
+            target_rel_path: sr,
+        }),
+        _ => .None,
+    }
+
+    let pub_req = PublishRequest {
+        output_dir: request.output_dir.clone(),
+        overwrite: request.overwrite,
+        recovery_tag: request.recovery_tag.clone(),
+        video: PublishArtefact {
+            kind: "video",
+            staged_path: video_stage,
+            target_rel_path: video_rel,
+        },
+        webm: webm_art,
+        poster: poster_art,
+        vtt: vtt_art,
+        srt: srt_art,
+    }
+    let pub_res = publish_bundle(pub_req) catch {
+        e => fail .Publish(e),
+    }
+
+    let wall_end_ns = std.sys.Clock.now()
+    let wall_ms = if wall_end_ns >= wall_start_ns {
+        (wall_end_ns - wall_start_ns) / 1_000_000
+    } else {
+        0
+    }
+
+    RenderTelemetry {
+        frames: request.plan.total_frames,
+        fps: spec.fps,
+        wall_ms: wall_ms,
+        render_fps: compute_render_fps(request.plan.total_frames, wall_ms),
+        encode_ms: mux_res.encode_ms,
+        output_bytes: pub_res.total_bytes,
+        peak_lufs: request.plan.peak_lufs,
+        paths: pub_res.paths,
+    }
+}
+
+/// Production bundle render entrypoint spawning `ffmpeg` via `SystemMuxProcess`.
+pub fn render_bundle(
+    request: BundleRequest,
+) -> RenderTelemetry needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { PipelineError } {
+    provide { SystemMuxProcess } {
+        render_bundle_with_service(request)?
+    }
+}

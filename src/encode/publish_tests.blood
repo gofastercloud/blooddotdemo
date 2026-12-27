@@ -1,0 +1,292 @@
+/// Unit tests for fail-closed output path confinement and atomic non-clobbering
+/// bundle publishing (`src/encode/publish.blood`).
+namespace blooddotdemo.encode
+
+priv fn write_bytes(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn check_confinement_in(root: str) needs { std.sys.Fs } fails { std.sys.IoError, PublishError } {
+    let out_dir = "${root}/out"
+    let outside_dir = "${root}/outside"
+    let sibling_dir = "${root}/out_evil"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.make_dir_all(sibling_dir)?
+    write_bytes("${outside_dir}/secret.mp4", "secret")?
+    write_bytes("${sibling_dir}/trap.mp4", "trap")?
+
+    let r_empty_dir = try resolve_confined_output_path("", "demo.mp4")
+    assert(r_empty_dir is .Err(.EmptyOutputDir))
+
+    let r_empty_rel = try resolve_confined_output_path(out_dir, "")
+    assert(r_empty_rel is .Err(.InvalidPath { .. }))
+
+    let r_null = try resolve_confined_output_path(out_dir, "bad\0.mp4")
+    assert(r_null is .Err(.InvalidPath { .. }))
+
+    let r_trav = try resolve_confined_output_path(out_dir, "../outside/secret.mp4")
+    assert(r_trav is .Err(.PathTraversal { .. }))
+
+    let r_nested_trav = try resolve_confined_output_path(out_dir, "sub/../../outside/secret.mp4")
+    assert(r_nested_trav is .Err(.PathTraversal { .. }))
+
+    let r_win_trav = try resolve_confined_output_path(out_dir, "sub\\..\\..\\outside.mp4")
+    assert(r_win_trav is .Err(.PathTraversal { .. }))
+
+    let r_abs = try resolve_confined_output_path(out_dir, "/tmp/evil.mp4")
+    assert(r_abs is .Err(.AbsoluteEscape { .. }))
+
+    let r_drive = try resolve_confined_output_path(out_dir, "C:\\evil.mp4")
+    assert(r_drive is .Err(.AbsoluteEscape { .. }))
+
+    // Directory symlink escape, leaf symlink escape, and sibling prefix escape.
+    std.sys.Fs.symlink(outside_dir, "${out_dir}/escape_dir")?
+    let r_sym_dir = try resolve_confined_output_path(out_dir, "escape_dir/new.mp4")
+    assert(r_sym_dir is .Err(.SymlinkEscape { .. }))
+
+    std.sys.Fs.symlink("${outside_dir}/secret.mp4", "${out_dir}/escape_leaf.mp4")?
+    let r_sym_leaf = try resolve_confined_output_path(out_dir, "escape_leaf.mp4")
+    assert(r_sym_leaf is .Err(.SymlinkEscape { .. }))
+
+    std.sys.Fs.symlink(sibling_dir, "${out_dir}/sib_link")?
+    let r_sib = try resolve_confined_output_path(out_dir, "sib_link/trap.mp4")
+    assert(r_sib is .Err(.SymlinkEscape { .. }))
+
+    // Valid relative path resolves strictly inside canonicalised out_dir.
+    let ok_path = resolve_confined_output_path(out_dir, "nested/demo.mp4")?
+    let canon_out = canonicalise_output_dir(out_dir)?
+    assert(ok_path == "${canon_out}/nested/demo.mp4")
+}
+
+test "resolve_confined_output_path rejects traversal, absolute, control chars, and symlink escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-pub-confine-")?
+        let res: Option<()> = try check_confinement_in(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+priv fn check_publish_full_bundle(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PublishError } {
+    let out_dir = "${root}/bundle"
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let s_video = stage_path_for(out_dir, "demo.mp4", "t1")?
+    let s_webm = stage_path_for(out_dir, "demo.webm", "t1")?
+    let s_poster = stage_path_for(out_dir, "demo.png", "t1")?
+    let s_vtt = stage_path_for(out_dir, "demo.vtt", "t1")?
+    let s_srt = stage_path_for(out_dir, "demo.srt", "t1")?
+
+    write_bytes(s_video, "mp4-data")?
+    write_bytes(s_webm, "webm-data")?
+    write_bytes(s_poster, "png-data")?
+    write_bytes(s_vtt, "WEBVTT\n\n")?
+    write_bytes(s_srt, "1\n00:00:00,000 --> 00:00:01,000\nhi\n\n")?
+
+    let req = PublishRequest {
+        output_dir: out_dir.clone(),
+        overwrite: false,
+        recovery_tag: "clot-recovery",
+        video: PublishArtefact { kind: "video", staged_path: s_video.clone(), target_rel_path: "demo.mp4" },
+        webm: .Some(PublishArtefact { kind: "webm", staged_path: s_webm.clone(), target_rel_path: "demo.webm" }),
+        poster: .Some(PublishArtefact { kind: "poster", staged_path: s_poster.clone(), target_rel_path: "demo.png" }),
+        vtt: .Some(PublishArtefact { kind: "vtt", staged_path: s_vtt.clone(), target_rel_path: "demo.vtt" }),
+        srt: .Some(PublishArtefact { kind: "srt", staged_path: s_srt.clone(), target_rel_path: "demo.srt" }),
+    }
+
+    let res = publish_bundle(req)?
+    assert(!res.overwrote_existing)
+    assert(res.total_bytes > 0)
+    assert(!std.sys.Fs.exists(s_video)?)
+    assert(!std.sys.Fs.exists(s_poster)?)
+    assert(read_text_file(res.paths.video)? == "mp4-data")
+    assert(read_text_file(res.paths.poster ?? "")? == "png-data")
+    assert(read_text_file(res.paths.vtt ?? "")? == "WEBVTT\n\n")
+}
+
+test "publish_bundle stages and atomically publishes full bundle without leaving staging files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-pub-ok-")?
+        let res: Option<()> = try check_publish_full_bundle(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+priv fn check_publish_collision_recovery(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PublishError } {
+    let out_dir = "${root}/bundle"
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let canon_out = canonicalise_output_dir(out_dir)?
+    let existing_video = "${canon_out}/demo.mp4"
+    write_bytes(existing_video, "existing-user-video")?
+
+    let s_video = stage_path_for(out_dir, "demo.mp4", "run1")?
+    let s_poster = stage_path_for(out_dir, "demo.png", "run1")?
+    let s_vtt = stage_path_for(out_dir, "demo.vtt", "run1")?
+    write_bytes(s_video, "new-staged-video")?
+    write_bytes(s_poster, "new-staged-poster")?
+    write_bytes(s_vtt, "WEBVTT\n\n")?
+
+    let req1 = PublishRequest {
+        output_dir: out_dir.clone(),
+        overwrite: false,
+        recovery_tag: "clot-recovery",
+        video: PublishArtefact { kind: "video", staged_path: s_video, target_rel_path: "demo.mp4" },
+        webm: .None,
+        poster: .Some(PublishArtefact { kind: "poster", staged_path: s_poster, target_rel_path: "demo.png" }),
+        vtt: .Some(PublishArtefact { kind: "vtt", staged_path: s_vtt, target_rel_path: "demo.vtt" }),
+        srt: .None,
+    }
+
+    let r1 = try publish_bundle(req1)
+    let .Err(.TargetCollision { target_path, recovery_paths }) = r1 else {
+        assert(false)
+        return
+    }
+    assert(target_path == existing_video)
+    assert(recovery_paths.len() == 3)
+    assert(recovery_paths[0] == "${existing_video}.clot-recovery")
+    assert(read_text_file(existing_video)? == "existing-user-video")
+    assert(read_text_file(recovery_paths[0])? == "new-staged-video")
+    assert(read_text_file(recovery_paths[1])? == "new-staged-poster")
+    assert(!std.sys.Fs.exists("${canon_out}/demo.png")?)
+
+    // Second collision probes deterministic .1 recovery suffix without clobbering first recovery.
+    let s_video2 = stage_path_for(out_dir, "demo.mp4", "run2")?
+    write_bytes(s_video2, "second-staged-video")?
+    let req2 = PublishRequest {
+        output_dir: out_dir.clone(),
+        overwrite: false,
+        recovery_tag: "clot-recovery",
+        video: PublishArtefact { kind: "video", staged_path: s_video2, target_rel_path: "demo.mp4" },
+        webm: .None,
+        poster: .None,
+        vtt: .None,
+        srt: .None,
+    }
+    let r2 = try publish_bundle(req2)
+    let .Err(.TargetCollision { recovery_paths: rec2, .. }) = r2 else {
+        assert(false)
+        return
+    }
+    assert(rec2[0] == "${existing_video}.clot-recovery.1")
+    assert(read_text_file("${existing_video}.clot-recovery")? == "new-staged-video")
+    assert(read_text_file(rec2[0])? == "second-staged-video")
+}
+
+test "publish_bundle preserves staged artefacts at clot recovery paths on collision when overwrite is false" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-pub-collide-")?
+        let res: Option<()> = try check_publish_collision_recovery(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+priv fn check_publish_overwrite(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PublishError } {
+    let out_dir = "${root}/bundle"
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let existing_video = "${out_dir}/demo.mp4"
+    write_bytes(existing_video, "old-video")?
+
+    let s_video = stage_path_for(out_dir, "demo.mp4", "ow")?
+    let s_poster = stage_path_for(out_dir, "demo.png", "ow")?
+    write_bytes(s_video, "replacement-video")?
+    write_bytes(s_poster, "replacement-poster")?
+
+    let req = PublishRequest {
+        output_dir: out_dir.clone(),
+        overwrite: true,
+        recovery_tag: "clot-recovery",
+        video: PublishArtefact { kind: "video", staged_path: s_video, target_rel_path: "demo.mp4" },
+        webm: .None,
+        poster: .Some(PublishArtefact { kind: "poster", staged_path: s_poster, target_rel_path: "demo.png" }),
+        vtt: .None,
+        srt: .None,
+    }
+
+    let res = publish_bundle(req)?
+    assert(res.overwrote_existing)
+    assert(read_text_file(res.paths.video)? == "replacement-video")
+    assert(read_text_file(res.paths.poster ?? "")? == "replacement-poster")
+}
+
+test "publish_bundle replaces existing artefacts when overwrite is true" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-pub-overwrite-")?
+        let res: Option<()> = try check_publish_overwrite(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+test "canonicalise_output_dir resolves relative path with missing top-level dir to absolute path under Host" {
+    provide { std.sys.Host } {
+        let canon = canonicalise_output_dir("nonexistent_top_host_check/demo")?
+        assert(canon.starts_with("/"))
+        assert(canon.ends_with("/nonexistent_top_host_check/demo"))
+    }
+}
+
+test "canonicalise_output_dir and publish_bundle handle relative output_dir and CWD-relative staged_path" {
+    provide { std.sys.MemFs } {
+        // Relative output_dir whose top-level directory does not yet exist must
+        // canonicalise identically before and after directory creation.
+        let rel_out = "nonexistent_top/demo"
+        let pre_canon = canonicalise_output_dir(rel_out.clone())?
+        assert(pre_canon.ends_with("nonexistent_top/demo"))
+
+        let staged_rel = "nonexistent_top/demo/.stage-t1-demo.mp4"
+        std.sys.Fs.make_dir_all(rel_out.clone())?
+        let post_canon = canonicalise_output_dir(rel_out.clone())?
+        assert(pre_canon == post_canon)
+
+        write_bytes(staged_rel, "relative-mp4")?
+        let req = PublishRequest {
+            output_dir: rel_out.clone(),
+            overwrite: false,
+            recovery_tag: "clot-recovery",
+            video: PublishArtefact {
+                kind: "video",
+                staged_path: staged_rel.clone(),
+                target_rel_path: "demo.mp4",
+            },
+            webm: .None,
+            poster: .None,
+            vtt: .None,
+            srt: .None,
+        }
+        let res = publish_bundle(req)?
+        assert(res.output_dir == post_canon)
+        assert(res.paths.video == "${post_canon}/demo.mp4")
+        assert(read_text_file(res.paths.video)? == "relative-mp4")
+        assert(!std.sys.Fs.exists(staged_rel)?)
+
+        // CWD-relative staged_path outside output_dir must fail confinement.
+        std.sys.Fs.make_dir_all("outside_rel")?
+        write_bytes("outside_rel/evil.mp4", "evil")?
+        let bad_req = PublishRequest {
+            output_dir: rel_out,
+            overwrite: false,
+            recovery_tag: "clot-recovery",
+            video: PublishArtefact {
+                kind: "video",
+                staged_path: "outside_rel/evil.mp4",
+                target_rel_path: "evil.mp4",
+            },
+            webm: .None,
+            poster: .None,
+            vtt: .None,
+            srt: .None,
+        }
+        let bad_res = try publish_bundle(bad_req)
+        assert(bad_res is .Err(.SymlinkEscape { .. }) || bad_res is .Err(.AbsoluteEscape { .. }))
+    }
+}
