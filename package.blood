@@ -2,4 +2,18 @@ Package {
     name: "blooddotdemo"
     version: "0.1.0"
     toolchain: "0.0.23"
+    ffi: Ffi {
+        symbols: ["blooddemo_*"]
+        macos: Link {
+            c_sources: ["src/host/mac/window_capture.m"]
+            include_dirs: ["src/host/mac"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo", "AVFoundation", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["src/host/linux/window_capture_stub.c"]
+            include_dirs: ["src/host/mac"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
 }
