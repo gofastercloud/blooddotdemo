@@ -134,8 +134,19 @@ priv fn smooth_edge_gain(i: u64, frames: u64, fade_in: u64, fade_out: u64) -> f6
         return 0.0
     }
     let total = fade_in + fade_out
-    let eff_in = if total > frames { (fade_in * frames) / total } else { fade_in }
-    let eff_out = if total > frames { frames - eff_in } else { fade_out }
+    let eff_in = fade_in
+    let eff_out = fade_out
+    if total > frames {
+        let raw_in = (fade_in * frames) / total
+        if fade_in > 0 && fade_out > 0 {
+            // Preserve at least 1 frame for both fades so neither edge truncates to 0.
+            eff_in = std.num.clamp(raw_in, 1, frames - 1)
+            eff_out = frames - eff_in
+        } else {
+            eff_in = raw_in
+            eff_out = frames - eff_in
+        }
+    }
 
     let gain = 1.0
     if eff_in > 0 && i < eff_in {

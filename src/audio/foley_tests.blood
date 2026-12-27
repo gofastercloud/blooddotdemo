@@ -187,3 +187,32 @@ test "zero-length, single-frame, and non-finite parameter edge cases stay safe a
     assert_buffer_valid_and_click_free(bad_whoosh, true)
     assert_buffer_valid_and_click_free(bad_chime, true)
 }
+
+test "short multi-frame cues (2..8 frames) preserve click-free zero edges" {
+    for f in 2..=8 {
+        // Direct envelope invariant for asymmetric fades (e.g. BeatRiser fade_in=24, fade_out=128).
+        assert(smooth_edge_gain(0, f, 24, 128) == 0.0)
+        assert(smooth_edge_gain(f - 1, f, 24, 128) == 0.0)
+        assert(smooth_edge_gain(0, f, 128, 24) == 0.0)
+        assert(smooth_edge_gain(f - 1, f, 128, 24) == 0.0)
+
+        let dur = sample_to_ns(f)
+        let riser = synthesise_cue(.BeatRiser { root_hz: 65.0, duration_ns: dur }, 17)
+        let drop = synthesise_cue(.BeatDrop { root_hz: 52.0, duration_ns: dur }, 17)
+        let whoosh = synthesise_cue(.CameraWhoosh { velocity: 1.5, duration_ns: dur }, 17)
+        let chime = synthesise_cue(.GlassChime { root_hz: 880.0, duration_ns: dur }, 17)
+        let bed = synthesise_cue(.AmbientBed { root_hz: 110.0, duration_ns: dur }, 17)
+
+        assert(riser.frames == f)
+        assert(drop.frames == f)
+        assert(whoosh.frames == f)
+        assert(chime.frames == f)
+        assert(bed.frames == f)
+
+        assert_buffer_valid_and_click_free(riser, false)
+        assert_buffer_valid_and_click_free(drop, false)
+        assert_buffer_valid_and_click_free(whoosh, false)
+        assert_buffer_valid_and_click_free(chime, false)
+        assert_buffer_valid_and_click_free(bed, false)
+    }
+}
