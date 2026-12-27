@@ -1,0 +1,355 @@
+/// Unit tests for fail-closed `blood.demo/v2` storyboard bounds and semantic validation.
+namespace blooddotdemo.schema
+
+fn card_scene() -> Scene {
+    Scene {
+        id: .Some("s0"),
+        kind: .Card {
+            title: "Demo",
+            subtitle: .None,
+            badge: .None,
+            body: .None,
+        },
+        duration_beats: 4.0,
+        stage: StageConfig.default(),
+        camera: [],
+        blur: [],
+        highlights: [],
+        cursor: [],
+        transition: Transition.default(),
+        pip: .None,
+        narration: .None,
+    }
+}
+
+fn valid_storyboard() -> Storyboard {
+    let sb = Storyboard.default()
+    sb.scenes.push(card_scene())
+    sb
+}
+
+fn assert_has_diag(diags: Vec<Diagnostic>, path: str, code: str) {
+    for i in 0..diags.len() {
+        let d = diags[i]
+        if d.path == path && d.code == code {
+            assert(!d.message.is_empty())
+            return ()
+        }
+    }
+    assert(false)
+}
+
+test "valid baseline storyboard and report pass with zero diagnostics" {
+    let sb = valid_storyboard()
+    let diags = validate_storyboard(sb)
+    assert(diags.is_empty())
+
+    let report = validate_report(valid_storyboard())
+    assert(report.valid)
+    assert(report.diagnostics.is_empty())
+}
+
+test "accepts exact upper and lower boundary values" {
+    let sb = valid_storyboard()
+    sb.canvas.width = 1
+    sb.canvas.height = 1
+    sb.canvas.fps = 1
+    sb.beat_grid.bpm = 20.0
+    sb.audio.lufs_target = -36.0
+    sb.scenes[0].duration_beats = 200.0
+    assert(validate_storyboard(sb).is_empty())
+
+    let max_sb = valid_storyboard()
+    max_sb.canvas.width = 3840
+    max_sb.canvas.height = 2160
+    max_sb.canvas.fps = 120
+    max_sb.beat_grid.bpm = 300.0
+    max_sb.audio.lufs_target = -6.0
+    max_sb.scenes[0].duration_beats = 3000.0
+    for _ in 0..8 {
+        max_sb.scenes[0].blur.push(BlurRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.75,
+            height: 0.75,
+            radius: 64.0,
+        })
+    }
+    assert(validate_storyboard(max_sb).is_empty())
+
+    let edge_sb = Storyboard.default()
+    edge_sb.beat_grid.bpm = 60.0
+    for i in 0..128 {
+        let s = card_scene()
+        s.duration_beats = if i == 0 { 473.0 } else { 1.0 }
+        edge_sb.scenes.push(s)
+    }
+    for _ in 0..256 {
+        edge_sb.scenes[0].camera.push(CameraKeyframe {
+            at_beat: 0.0,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dolly: 0.0,
+            motion: .Spring,
+            stiffness: 180.0,
+            damping: 0.0,
+        })
+        edge_sb.scenes[0].highlights.push(Highlight {
+            kind: .Spotlight,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            label: .None,
+            at_beat: 0.0,
+            duration_beats: 1.0,
+        })
+        edge_sb.scenes[0].cursor.push(CursorCue {
+            at_beat: 0.0,
+            x: 1.0,
+            y: 1.0,
+            action: .Click,
+            duration_beats: 0.0,
+        })
+    }
+    assert(validate_storyboard(edge_sb).is_empty())
+}
+
+test "rejects unsupported schema and empty or oversized scene count" {
+    let bad_schema = valid_storyboard()
+    bad_schema.schema = "demo-builder/v1"
+    assert_has_diag(validate_storyboard(bad_schema), "schema", "unsupported_schema")
+
+    let empty_sb = Storyboard.default()
+    let empty_diags = validate_storyboard(empty_sb)
+    assert_has_diag(empty_diags, "scenes", "empty_scenes")
+    assert(!validate_report(Storyboard.default()).valid)
+
+    let many_sb = Storyboard.default()
+    for _ in 0..129 {
+        let s = card_scene()
+        s.duration_beats = 1.0
+        many_sb.scenes.push(s)
+    }
+    assert_has_diag(validate_storyboard(many_sb), "scenes", "too_many_scenes")
+}
+
+test "rejects out-of-bounds canvas dimensions, fps, and total duration" {
+    let zero_canvas = valid_storyboard()
+    zero_canvas.canvas.width = 0
+    zero_canvas.canvas.height = 0
+    zero_canvas.canvas.fps = 0
+    let z_diags = validate_storyboard(zero_canvas)
+    assert_has_diag(z_diags, "canvas.width", "out_of_range")
+    assert_has_diag(z_diags, "canvas.height", "out_of_range")
+    assert_has_diag(z_diags, "canvas.fps", "out_of_range")
+
+    let over_canvas = valid_storyboard()
+    over_canvas.canvas.width = 3841
+    over_canvas.canvas.height = 2161
+    over_canvas.canvas.fps = 121
+    let o_diags = validate_storyboard(over_canvas)
+    assert_has_diag(o_diags, "canvas.width", "out_of_range")
+    assert_has_diag(o_diags, "canvas.height", "out_of_range")
+    assert_has_diag(o_diags, "canvas.fps", "out_of_range")
+
+    let long_sb = valid_storyboard()
+    long_sb.beat_grid.bpm = 60.0
+    long_sb.scenes[0].duration_beats = 600.1
+    assert_has_diag(validate_storyboard(long_sb), "scenes", "duration_too_long")
+}
+
+test "rejects per-scene keyframe, highlight, and cursor counts over 256" {
+    let sb = valid_storyboard()
+    for _ in 0..257 {
+        sb.scenes[0].camera.push(CameraKeyframe {
+            at_beat: 0.0,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dolly: 0.0,
+            motion: .Linear,
+            stiffness: 180.0,
+            damping: 22.0,
+        })
+        sb.scenes[0].highlights.push(Highlight {
+            kind: .Ring,
+            x: 0.5,
+            y: 0.5,
+            width: 0.2,
+            height: 0.2,
+            label: .None,
+            at_beat: 0.0,
+            duration_beats: 1.0,
+        })
+        sb.scenes[0].cursor.push(CursorCue {
+            at_beat: 0.0,
+            x: 0.5,
+            y: 0.5,
+            action: .Move,
+            duration_beats: 0.5,
+        })
+    }
+    let diags = validate_storyboard(sb)
+    assert_has_diag(diags, "scenes[0].camera", "too_many_items")
+    assert_has_diag(diags, "scenes[0].highlights", "too_many_items")
+    assert_has_diag(diags, "scenes[0].cursor", "too_many_items")
+}
+
+test "rejects NaN and infinite floats across all numeric parameters" {
+    let sb = valid_storyboard()
+    sb.beat_grid.bpm = std.f64.NAN
+    sb.audio.lufs_target = std.f64.INFINITY
+    sb.audio.narration = .Some(NarrationConfig {
+        path: .None,
+        text: .None,
+        voice: .None,
+        gain_db: std.f64.NEG_INFINITY,
+    })
+    sb.audio.music = .Some(MusicConfig {
+        path: .None,
+        gain_db: std.f64.NAN,
+        duck_db: std.f64.INFINITY,
+        fade_in_ms: 0,
+        fade_out_ms: 0,
+    })
+    sb.scenes[0].duration_beats = std.f64.NAN
+    sb.scenes[0].camera.push(CameraKeyframe {
+        at_beat: std.f64.NAN,
+        zoom: std.f64.INFINITY,
+        pan_x: std.f64.NAN,
+        pan_y: std.f64.NEG_INFINITY,
+        dolly: std.f64.INFINITY,
+        motion: .Spring,
+        stiffness: std.f64.NAN,
+        damping: std.f64.INFINITY,
+    })
+    sb.scenes[0].highlights.push(Highlight {
+        kind: .Spotlight,
+        x: std.f64.NAN,
+        y: 0.5,
+        width: std.f64.INFINITY,
+        height: 0.2,
+        label: .None,
+        at_beat: 0.0,
+        duration_beats: std.f64.NAN,
+    })
+    sb.scenes[0].cursor.push(CursorCue {
+        at_beat: 0.0,
+        x: std.f64.NAN,
+        y: std.f64.NEG_INFINITY,
+        action: .Click,
+        duration_beats: 0.5,
+    })
+    sb.scenes[0].pip = .Some(PipConfig {
+        source: "cam.mp4",
+        corner: "bottom_right",
+        scale: std.f64.NAN,
+        margin: std.f64.INFINITY,
+        rounded: true,
+    })
+
+    let diags = validate_storyboard(sb)
+    assert_has_diag(diags, "beat_grid.bpm", "non_finite")
+    assert_has_diag(diags, "audio.lufs_target", "non_finite")
+    assert_has_diag(diags, "audio.narration.gain_db", "non_finite")
+    assert_has_diag(diags, "audio.music.gain_db", "non_finite")
+    assert_has_diag(diags, "audio.music.duck_db", "non_finite")
+    assert_has_diag(diags, "scenes[0].duration_beats", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].at_beat", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].zoom", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].pan_x", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].pan_y", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].dolly", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].stiffness", "non_finite")
+    assert_has_diag(diags, "scenes[0].camera[0].damping", "non_finite")
+    assert_has_diag(diags, "scenes[0].highlights[0].x", "non_finite")
+    assert_has_diag(diags, "scenes[0].highlights[0].width", "non_finite")
+    assert_has_diag(diags, "scenes[0].highlights[0].duration_beats", "non_finite")
+    assert_has_diag(diags, "scenes[0].cursor[0].x", "non_finite")
+    assert_has_diag(diags, "scenes[0].cursor[0].y", "non_finite")
+    assert_has_diag(diags, "scenes[0].pip.scale", "non_finite")
+    assert_has_diag(diags, "scenes[0].pip.margin", "non_finite")
+}
+
+test "rejects out-of-range bpm, lufs, camera, stage, cursor, pip, and browser viewport" {
+    let sb = valid_storyboard()
+    sb.beat_grid.bpm = 19.9
+    sb.audio.lufs_target = -5.9
+    sb.scenes[0].duration_beats = 0.0
+    sb.scenes[0].stage.tilt_x_deg = 181.0
+    sb.scenes[0].stage.elevation = -1.0
+    sb.scenes[0].camera.push(CameraKeyframe {
+        at_beat: -0.1,
+        zoom: 0.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        dolly: 0.0,
+        motion: .Ballistic,
+        stiffness: 0.0,
+        damping: -1.0,
+    })
+    sb.scenes[0].cursor.push(CursorCue {
+        at_beat: 0.0,
+        x: 1.1,
+        y: -0.1,
+        action: .Drag,
+        duration_beats: -0.5,
+    })
+    sb.scenes[0].pip = .Some(PipConfig {
+        source: "cam.mp4",
+        corner: "top_left",
+        scale: 0.0,
+        margin: 0.6,
+        rounded: false,
+    })
+    sb.scenes[0].kind = .Browser {
+        url: "https://blood-lang.org",
+        viewport_width: 0,
+        viewport_height: 0,
+        scroll_y: -10.0,
+    }
+
+    let diags = validate_storyboard(sb)
+    assert_has_diag(diags, "beat_grid.bpm", "out_of_range")
+    assert_has_diag(diags, "audio.lufs_target", "out_of_range")
+    assert_has_diag(diags, "scenes[0].duration_beats", "out_of_range")
+    assert_has_diag(diags, "scenes[0].stage.tilt_x_deg", "out_of_range")
+    assert_has_diag(diags, "scenes[0].stage.elevation", "out_of_range")
+    assert_has_diag(diags, "scenes[0].camera[0].at_beat", "out_of_range")
+    assert_has_diag(diags, "scenes[0].camera[0].zoom", "out_of_range")
+    assert_has_diag(diags, "scenes[0].camera[0].stiffness", "out_of_range")
+    assert_has_diag(diags, "scenes[0].camera[0].damping", "out_of_range")
+    assert_has_diag(diags, "scenes[0].cursor[0].x", "out_of_range")
+    assert_has_diag(diags, "scenes[0].cursor[0].y", "out_of_range")
+    assert_has_diag(diags, "scenes[0].cursor[0].duration_beats", "out_of_range")
+    assert_has_diag(diags, "scenes[0].pip.scale", "out_of_range")
+    assert_has_diag(diags, "scenes[0].pip.margin", "out_of_range")
+    assert_has_diag(diags, "scenes[0].kind.viewport_width", "out_of_range")
+    assert_has_diag(diags, "scenes[0].kind.viewport_height", "out_of_range")
+    assert_has_diag(diags, "scenes[0].kind.scroll_y", "out_of_range")
+}
+
+test "rejects privacy blur regions exceeding 8 or violating unit bounds" {
+    let sb = valid_storyboard()
+    sb.scenes[0].blur.push(BlurRect { x: 0.7, y: 0.1, width: 0.4, height: 0.2, radius: 18.0 })
+    sb.scenes[0].blur.push(BlurRect { x: 0.1, y: 0.8, width: 0.2, height: 0.3, radius: 18.0 })
+    sb.scenes[0].blur.push(BlurRect { x: -0.1, y: 1.1, width: 0.0, height: 0.0, radius: -1.0 })
+    sb.scenes[0].blur.push(BlurRect { x: std.f64.NAN, y: 0.1, width: 0.2, height: 0.2, radius: 10.0 })
+    for _ in 0..5 {
+        sb.scenes[0].blur.push(BlurRect { x: 0.1, y: 0.1, width: 0.1, height: 0.1, radius: 12.0 })
+    }
+    assert(sb.scenes[0].blur.len() == 9)
+
+    let diags = validate_storyboard(sb)
+    assert_has_diag(diags, "scenes[0].blur", "too_many_blur_regions")
+    assert_has_diag(diags, "scenes[0].blur[0].width", "exceeds_unit_bounds")
+    assert_has_diag(diags, "scenes[0].blur[1].height", "exceeds_unit_bounds")
+    assert_has_diag(diags, "scenes[0].blur[2].x", "out_of_range")
+    assert_has_diag(diags, "scenes[0].blur[2].y", "out_of_range")
+    assert_has_diag(diags, "scenes[0].blur[2].width", "out_of_range")
+    assert_has_diag(diags, "scenes[0].blur[2].height", "out_of_range")
+    assert_has_diag(diags, "scenes[0].blur[2].radius", "out_of_range")
+    assert_has_diag(diags, "scenes[0].blur[3].x", "non_finite")
+}
