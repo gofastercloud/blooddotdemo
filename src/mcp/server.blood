@@ -47,7 +47,7 @@ priv layer HostRegistryDispatch(
     tools: Vec<RegisteredTool>,
     resources: Vec<RegisteredResource>,
     prompts: Vec<RegisteredPrompt>,
-): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost, RenderControl } {
     fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
         if ctx.name == "check_environment" {
             return match handle_check_environment(ctx) { .Ok(res) => res, .Err(e) => fail e }
@@ -57,6 +57,21 @@ priv layer HostRegistryDispatch(
         }
         if ctx.name == "scaffold_storyboard" {
             return match handle_scaffold_storyboard(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "verify_frames" {
+            return match handle_verify_frames(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "inspect_frame" {
+            return match handle_inspect_frame(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "render_stills" {
+            return match handle_render_stills(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "plan_media" {
+            return match handle_plan_media(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "render_demo" {
+            return match handle_render_demo_host(ctx) { .Ok(res) => res, .Err(e) => fail e }
         }
         for i in 0..tools.len() {
             if tools[i].spec.name == ctx.name {
@@ -130,6 +145,8 @@ pub fn McpServer.new(
     }
     register_env_tools(mut srv)
     register_storyboard_tools(mut srv)
+    register_inspect_tools(mut srv)
+    register_render_tools(mut srv)
     register_resources(mut srv)
     register_prompts(mut srv)
     srv
@@ -233,7 +250,20 @@ priv fn handle_discover(mut srv: McpServer) -> str {
     "{\"protocolVersion\":${std.json.encode(MCP_PROTOCOL_MODERN)},\"serverInfo\":${encode_server_info_json(srv.info)},\"capabilities\":${encode_capabilities_json()},\"tools\":${encode_tools_array(srv.tools)},\"resources\":${encode_resources_array(srv.resources)},\"prompts\":${encode_prompts_array(srv.prompts)}${instr}}"
 }
 
-priv fn handle_tools_call(srv: McpServer, params_opt: Option<std.json.Cursor>) -> str needs { Dispatch } fails { RpcError } {
+priv fn is_request_cancelled(srv: McpServer, id_raw: str) -> bool {
+    for i in 0..srv.cancelled_requests.len() {
+        let req_id = srv.cancelled_requests[i].request_id
+        if req_id == id_raw || "\"${req_id}\"" == id_raw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_tools_call(srv: McpServer, id_raw: str, params_opt: Option<std.json.Cursor>) -> str needs { Dispatch } fails { RpcError } {
+    if is_request_cancelled(srv, id_raw) {
+        fail RpcError { code: JSONRPC_INVALID_REQUEST, message: "request cancelled by notifications/cancelled" }
+    }
     let tool_name = extract_required_str(params_opt, "name")?
     let args_json = extract_optional_object_raw(params_opt, "arguments")?
     let progress_tok = extract_progress_token(params_opt)
@@ -293,6 +323,7 @@ priv fn record_cancelled_notification(mut srv: McpServer, params_opt: Option<std
 
 priv fn dispatch_request(
     mut srv: McpServer,
+    id_raw: str,
     method: str,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { Dispatch } fails { RpcError } {
@@ -300,7 +331,7 @@ priv fn dispatch_request(
     if method == "server/discover" { return handle_discover(mut srv) }
     if method == "ping" { return "{}" }
     if method == "tools/list" { return "{\"tools\":${encode_tools_array(srv.tools)}}" }
-    if method == "tools/call" { return handle_tools_call(srv, params_opt)? }
+    if method == "tools/call" { return handle_tools_call(srv, id_raw, params_opt)? }
     if method == "resources/list" { return "{\"resources\":${encode_resources_array(srv.resources)}}" }
     if method == "resources/read" { return handle_resources_read(srv, params_opt)? }
     if method == "prompts/list" { return "{\"prompts\":${encode_prompts_array(srv.prompts)}}" }
@@ -362,7 +393,7 @@ pub fn McpServer.handle_line_with_dispatch(mut srv: McpServer, line: str) -> Opt
         else if method == "notifications/cancelled" { record_cancelled_notification(mut srv, params_opt) }
         return .None
     }
-    match try dispatch_request(mut srv, method, params_opt) {
+    match try dispatch_request(mut srv, id_raw, method, params_opt) {
         .Ok(result_raw) => .Some(format_rpc_result(id_raw, result_raw)),
         .Err(err) => .Some(format_rpc_error(id_raw, err)),
     }
@@ -447,11 +478,11 @@ pub fn McpServer.run_stdio_with_dispatch(mut srv: McpServer) needs { std.sys.Std
 pub fn McpServer.handle_line_host(
     mut srv: McpServer,
     line: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
+    provide { NoopRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
         srv.handle_line_with_dispatch(line)
     }
 }
@@ -473,11 +504,11 @@ pub fn McpServer.run_stdio(mut srv: McpServer) needs { std.sys.Stdio } fails { s
 //bsq:future-use gofastercloud/blooddotdemo#5
 pub fn McpServer.run_stdio_host(
     mut srv: McpServer,
-) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } fails { std.sys.IoError } {
     let tools_copy = srv.tools.clone()
     let res_copy = srv.resources.clone()
     let prompts_copy = srv.prompts.clone()
-    provide { HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
+    provide { StdioRenderControl, HostRegistryDispatch(tools_copy, res_copy, prompts_copy) } {
         srv.run_stdio_with_dispatch()?
     }
 }

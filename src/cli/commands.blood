@@ -291,7 +291,7 @@ pub fn prepare_mcp_server(
 /// scoped capture allowlists.
 pub fn run_mcp(
     options: McpOptions,
-) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, blooddotdemo.CaptureHost } {
+) -> Output needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddotdemo.CaptureHost } {
     let srv = match try prepare_mcp_server(options) {
         .Ok(s) => s,
         .Err(err) => return err_out(1, "mcp setup failed: ${err.message}\n"),

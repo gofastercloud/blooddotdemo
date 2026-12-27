@@ -1,0 +1,374 @@
+/// End-to-end stdio JSON-RPC and unit tests for `plan_media`, `render_demo`,
+/// and full 5-tool `McpServer` pipeline registration (`src/mcp/render_tools.blood`).
+namespace blooddotdemo.mcp
+
+priv fn make_render_ctx(
+    name: str,
+    arguments_json: str,
+    output_root: Option<OutputRoot>,
+    progress_token: Option<str>,
+) -> ToolCallContext {
+    ToolCallContext {
+        name: name.clone(),
+        arguments_json: arguments_json.clone(),
+        output_root: output_root.clone(),
+        capture_allowlist: CaptureAllowlist.empty(),
+        progress_token: progress_token.clone(),
+    }
+}
+
+priv fn multi_scene_storyboard_json() -> str {
+    "{\"schema\":\"blood.demo/v2\",\"title\":\"Multi-Scene Pipeline\",\"canvas\":{\"width\":64,\"height\":36,\"fps\":10},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"intro\",\"kind\":{\"type\":\"card\",\"title\":\"Blood Demo\",\"subtitle\":\"v2\"},\"duration_beats\":1.0,\"narration\":\"Welcome to blood.demo.\"},{\"id\":\"cli\",\"kind\":{\"type\":\"terminal\",\"command\":\"blood test\",\"lines\":[\"ok\"]},\"duration_beats\":1.0,\"narration\":\"Pure-function rendering.\"}]}"
+}
+
+priv fn mock_sw_caps() -> blooddotdemo.encode.EncoderCapabilities {
+    blooddotdemo.encode.EncoderCapabilities {
+        ffmpeg_available: true,
+        h264_videotoolbox: false,
+        hevc_videotoolbox: false,
+        prores_videotoolbox: false,
+        libx264: true,
+        libvpx_vp9: true,
+        libaom_av1: false,
+    }
+}
+
+priv layer MockRenderMuxProcess: blooddotdemo.encode.MuxProcess needs { std.sys.Fs } {
+    fn run_pass(
+        pass_name: str,
+        _program: str,
+        _args: Vec<str>,
+        frames: Vec<blooddotdemo.encode.RawFrame>,
+        output_path: str,
+    ) -> u64 fails { blooddotdemo.encode.MuxError } {
+        let payload = "MOCK_MP4:${pass_name}:frames=${frames.len()}"
+        let bytes = std.bytes.of_str(payload)
+        std.sys.Fs.write_atomic(output_path, bytes.view_of()) catch {
+            e => fail .IoFailure { operation: "mock_mux_write", message: e.kind.message() },
+        }
+        bytes.len()
+    }
+}
+
+priv layer AdvancingClockRenderControl: RenderControl needs { std.sys.Stdio, std.sys.Clock.TestControl } {
+    fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>) {
+        std.sys.Clock.Test.advance(std.time.nanos(50_000_000))
+        let _ = try emit_progress(progress_token, progress, total, message)
+    }
+    fn is_cancelled() -> bool { false }
+}
+
+priv layer CancelAfterThreeProgress: RenderControl needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn on_progress(progress_token: str, progress: f64, total: Option<f64>, message: Option<str>) {
+        let _ = try emit_progress(progress_token, progress, total, message)
+    }
+    fn is_cancelled() -> bool {
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed => return false }
+        out.lines().len() >= 3
+    }
+}
+
+priv layer PipelineStdioDispatch(
+    tools: Vec<RegisteredTool>,
+    resources: Vec<RegisteredResource>,
+    prompts: Vec<RegisteredPrompt>,
+): Dispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, blooddotdemo.CaptureHost } {
+    fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
+        if ctx.name == "verify_frames" {
+            return match handle_verify_frames(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "inspect_frame" {
+            return match handle_inspect_frame(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "render_stills" {
+            return match handle_render_stills(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "plan_media" {
+            return match handle_plan_media(ctx) { .Ok(res) => res, .Err(e) => fail e }
+        }
+        if ctx.name == "render_demo" {
+            return provide { MockRenderMuxProcess, StdioRenderControl } {
+                match handle_render_demo_with_services(ctx, mock_sw_caps()) {
+                    .Ok(res) => res,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        for i in 0..tools.len() {
+            if tools[i].spec.name == ctx.name {
+                let h = tools[i].handler
+                return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+    }
+    fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
+        for i in 0..resources.len() {
+            if resources[i].spec.uri == uri {
+                let h = resources[i].handler
+                return match h(uri) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown resource: ${uri}" }
+    }
+    fn get_prompt(name: str, arguments_json: str) -> PromptResult fails { RpcError } {
+        for i in 0..prompts.len() {
+            if prompts[i].spec.name == name {
+                let h = prompts[i].handler
+                return match h(arguments_json) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown prompt: ${name}" }
+    }
+}
+
+priv fn assert_dir_has_no_stage_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        assert(!entries[i].name.contains(".stage-"))
+    }
+}
+
+priv fn check_plan_media_determinism_and_confinement(root_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, ConfinementError, std.json.Bad, std.NotFound } {
+    let out_dir = "${root_dir}/out"
+    let outside_dir = "${root_dir}/outside"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.symlink(outside_dir, "${out_dir}/escape_link")?
+    let confined = OutputRoot.new(out_dir)?
+    let _ = confined.write_text_atomic("storyboards/demo.json", multi_scene_storyboard_json(), false)?
+
+    let args_a = "{\"path\":\"storyboards/demo.json\",\"cache_dir\":\"media-cache\",\"music_prompt\":\"calm ambient\",\"output_path\":\"manifests/media.json\"}"
+    let res_a = handle_plan_media(make_render_ctx("plan_media", args_a, .Some(confined.clone()), .None))
+    let .Ok(ok_a) = res_a else { assert(false); return }
+    let doc_a = std.json.Value.parse(ok_a.structured_content_json ?? "")?
+    assert(doc_a.get("schema")?.as_str() == .Some(blooddotdemo.media.MANIFEST_SCHEMA))
+    assert(doc_a.get("total_assets")?.as_u64() == .Some(3))
+    let sha_a0 = doc_a.get("assets")?.at(0)?.get("sha256")?.as_str() ?? ""
+    assert(sha_a0.len() == 64)
+    assert(doc_a.get("assets")?.at(0)?.get("fal_request")?.get("auth_mode")?.as_str() == .Some("oauth_mcp"))
+
+    // Second run without writing produces identical deterministic manifest & SHA-256 keys.
+    let args_b = "{\"storyboard_json\":${std.json.encode(multi_scene_storyboard_json())},\"cache_dir\":\"media-cache\",\"music_prompt\":\"calm ambient\"}"
+    let res_b = handle_plan_media(make_render_ctx("plan_media", args_b, .Some(confined.clone()), .None))
+    let .Ok(ok_b) = res_b else { assert(false); return }
+    assert(ok_a.structured_content_json == ok_b.structured_content_json)
+
+    // Non-clobbering write check: second write without overwrite=true fails closed; overwrite=true succeeds.
+    assert(handle_plan_media(make_render_ctx("plan_media", args_a, .Some(confined.clone()), .None)) is .Err(_))
+    let ow_args = "{\"path\":\"storyboards/demo.json\",\"cache_dir\":\"media-cache\",\"music_prompt\":\"calm ambient\",\"output_path\":\"manifests/media.json\",\"overwrite\":true}"
+    assert(handle_plan_media(make_render_ctx("plan_media", ow_args, .Some(confined.clone()), .None)) is .Ok(_))
+
+    // Confinement rejections for cache_dir and output_path.
+    assert(handle_plan_media(make_render_ctx("plan_media", "{\"path\":\"storyboards/demo.json\",\"cache_dir\":\"../outside\"}", .Some(confined.clone()), .None)) is .Err(_))
+    assert(handle_plan_media(make_render_ctx("plan_media", "{\"path\":\"storyboards/demo.json\",\"cache_dir\":\"escape_link/cache\"}", .Some(confined.clone()), .None)) is .Err(_))
+    assert(handle_plan_media(make_render_ctx("plan_media", "{\"path\":\"storyboards/demo.json\",\"output_path\":\"../outside/m.json\"}", .Some(confined.clone()), .None)) is .Err(_))
+    assert(handle_plan_media_pure(make_render_ctx("plan_media", args_b, .None, .None)) is .Err(_))
+}
+
+priv fn check_full_pipeline_stdio_and_cancel(root_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, blooddotdemo.CaptureHost } fails { std.sys.IoError, std.Malformed, ConfinementError, std.json.Bad, std.NotFound } {
+    let out_dir = "${root_dir}/out"
+    std.sys.Fs.make_dir_all(out_dir)?
+    let confined = OutputRoot.new(out_dir)?
+    let _ = confined.write_text_atomic("storyboards/multi.json", multi_scene_storyboard_json(), false)?
+
+    let srv = McpServer.new(
+        ServerInfo { name: "pipeline-test", version: ENGINE_VERSION, instructions: "" },
+        .Some(confined.clone()),
+        CaptureAllowlist.empty(),
+    )
+
+    // Verify all 5 pipeline tools are registered on McpServer.new.
+    let list_doc = std.json.Value.parse(srv.handle_line_host("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") ?? "")?
+    let tools_arr = list_doc.get("result")?.get("tools")?
+    let found_names: Vec<str> = []
+    for i in 0..tools_arr.len() {
+        found_names.push(tools_arr.at(i)?.get("name")?.as_str() ?? "")
+    }
+    let expected = ["verify_frames", "inspect_frame", "render_stills", "plan_media", "render_demo"]
+    for i in 0..expected.len() {
+        assert(found_names.contains(expected[i]))
+    }
+
+    // End-to-end stdio JSON-RPC pipeline: verify_frames + render_stills (sheet) + render_demo + pre-cancelled request.
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_frames\",\"arguments\":{\"path\":\"storyboards/multi.json\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"render_stills\",\"arguments\":{\"path\":\"storyboards/multi.json\",\"sheet\":true,\"columns\":2,\"output_path\":\"stills/contact.png\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"render_demo\",\"arguments\":{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"launch\"},\"_meta\":{\"progressToken\":\"tok-render\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":13,\"reason\":\"aborted\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"render_demo\",\"arguments\":{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"aborted\"}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(transcript.to_str()?)
+    provide { PipelineStdioDispatch([], [], []) } {
+        srv.run_stdio_with_dispatch()?
+    }
+
+    let stdout_str = std.sys.Stdio.Capture.stdout_text()?
+    let lines = stdout_str.lines()
+    let saw_progress = false
+    let saw_render_phase = false
+    let saw_mux_phase = false
+    let saw_publish_phase = false
+    let saw_render_ok = false
+    let saw_cancel_err = false
+
+    for i in 0..lines.len() {
+        let doc = std.json.Value.parse(lines[i])?
+        let method_opt: Option<str> = match try doc.get("method") { .Ok(v) => v.as_str(), .Err(_) => .None }
+        let id_opt: Option<u64> = match try doc.get("id") { .Ok(v) => v.as_u64(), .Err(_) => .None }
+        if method_opt == .Some("notifications/progress") {
+            saw_progress = true
+            let msg = doc.get("params")?.get("message")?.as_str() ?? ""
+            if msg.contains("phase=render") && msg.contains("eta_ms=") { saw_render_phase = true }
+            if msg.contains("phase=mux") { saw_mux_phase = true }
+            if msg.contains("phase=publish") { saw_publish_phase = true }
+        } else if id_opt == .Some(10) {
+            assert(doc.get("result")?.get("structuredContent")?.get("status")?.as_str() == .Some("CLEAN"))
+        } else if id_opt == .Some(11) {
+            assert(doc.get("result")?.get("structuredContent")?.get("mode")?.as_str() == .Some("sheet"))
+        } else if id_opt == .Some(12) {
+            saw_render_ok = true
+            let paths = doc.get("result")?.get("structuredContent")?.get("telemetry")?.get("paths")?
+            let mp4 = paths.get("video")?.as_str() ?? ""
+            let png = paths.get("poster")?.as_str() ?? ""
+            let vtt = paths.get("vtt")?.as_str() ?? ""
+            let srt = paths.get("srt")?.as_str() ?? ""
+            assert(mp4.ends_with("launch.mp4") && std.sys.Fs.exists(mp4)?)
+            assert(png.ends_with("launch.png") && std.sys.Fs.exists(png)?)
+            assert(vtt.ends_with("launch.vtt") && std.sys.Fs.exists(vtt)?)
+            assert(srt.ends_with("launch.srt") && std.sys.Fs.exists(srt)?)
+            let vtt_text = std.sys.Fs.read_text(vtt)?
+            assert(vtt_text.contains("WEBVTT") && vtt_text.contains("Welcome to blood.demo."))
+        } else if id_opt == .Some(13) {
+            saw_cancel_err = true
+            assert(doc.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_REQUEST))
+        }
+    }
+    assert(saw_progress && saw_render_phase && saw_mux_phase && saw_publish_phase)
+    assert(saw_render_ok && saw_cancel_err)
+    assert(std.sys.Fs.exists("${out_dir}/stills/contact.png")?)
+
+    // Non-overwrite enforcement on render_demo without overwrite=true, and pure fallback rejection.
+    let no_ow = provide { MockRenderMuxProcess, NoopRenderControl } {
+        handle_render_demo_with_services(make_render_ctx("render_demo", "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"launch\"}", .Some(confined.clone()), .None), mock_sw_caps())
+    }
+    assert(no_ow is .Err(_))
+    assert(handle_render_demo_pure(make_render_ctx("render_demo", "{\"storyboard_json\":${std.json.encode(multi_scene_storyboard_json())}}", .None, .None)) is .Err(_))
+
+    // Mid-render cancellation aborts cleanly and removes all temporary staging files.
+    std.sys.Stdio.Capture.feed_text("")
+    let cancel_res = provide { MockRenderMuxProcess, CancelAfterThreeProgress } {
+        handle_render_demo_with_services(make_render_ctx("render_demo", "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"midcancel\"}", .Some(confined.clone()), .Some("tok-cancel")), mock_sw_caps())
+    }
+    assert(cancel_res is .Err(_))
+    assert(!std.sys.Fs.exists("${out_dir}/midcancel.mp4")?)
+    assert_dir_has_no_stage_files(out_dir)?
+}
+
+priv fn check_handle_render_demo_host_clock(root_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, blooddotdemo.CaptureHost } fails { std.sys.IoError, std.Malformed, ConfinementError, std.json.Bad, std.NotFound } {
+    let out_dir = "${root_dir}/out"
+    std.sys.Fs.make_dir_all(out_dir)?
+    let confined = OutputRoot.new(out_dir)?
+    let _ = confined.write_text_atomic("storyboards/multi.json", multi_scene_storyboard_json(), false)?
+
+    // Under Process.Test (no encoders), handle_render_demo_host fails closed without spawning.
+    let no_enc = provide { std.sys.Process.Test, std.sys.Clock.Test, AdvancingClockRenderControl } {
+        std.sys.Clock.Test.reset()
+        handle_render_demo_host(make_render_ctx(
+            "render_demo",
+            "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"no-enc\"}",
+            .Some(confined.clone()),
+            .None,
+        ))
+    }
+    assert(no_enc is .Err(_))
+
+    // When ffmpeg is available on the host, handle_render_demo_host must use the
+    // provided Clock (never Clock.Fixed) so eta_ms, wall_ms, and render_fps are non-zero.
+    let caps = blooddotdemo.encode.probe_encoders()
+    if caps.h264_videotoolbox || caps.libx264 || caps.hevc_videotoolbox {
+        std.sys.Stdio.Capture.feed_text("")
+        let res = provide { std.sys.Clock.Test, AdvancingClockRenderControl } {
+            std.sys.Clock.Test.reset()
+            handle_render_demo_host(make_render_ctx(
+                "render_demo",
+                "{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"host-live\"}",
+                .Some(confined.clone()),
+                .Some("tok-host"),
+            ))
+        }
+        let .Ok(ok_res) = res else { assert(false); return }
+        let doc = std.json.Value.parse(ok_res.structured_content_json ?? "")?
+        let telem = doc.get("telemetry")?
+        let wall_ms = telem.get("wall_ms")?.as_u64() ?? 0
+        let render_fps = telem.get("render_fps")?.as_f64() ?? 0.0
+        assert(wall_ms >= 500)
+        assert(render_fps > 0.0)
+        let mp4 = telem.get("paths")?.get("video")?.as_str() ?? ""
+        assert(mp4.ends_with("host-live.mp4") && std.sys.Fs.exists(mp4)?)
+
+        let stdout_str = std.sys.Stdio.Capture.stdout_text()?
+        let lines = stdout_str.lines()
+        let saw_nonzero_eta = false
+        for i in 0..lines.len() {
+            let pdoc = std.json.Value.parse(lines[i])?
+            let method_opt: Option<str> = match try pdoc.get("method") { .Ok(v) => v.as_str(), .Err(_) => .None }
+            if method_opt == .Some("notifications/progress") {
+                let msg = pdoc.get("params")?.get("message")?.as_str() ?? ""
+                if msg.contains("phase=render") && msg.contains("eta_ms=") && !msg.contains("eta_ms=0") {
+                    saw_nonzero_eta = true
+                }
+            }
+        }
+        assert(saw_nonzero_eta)
+
+        // Also exercise HostRegistryDispatch -> handle_render_demo_host via McpServer.handle_line_host.
+        let srv = McpServer.new(
+            ServerInfo { name: "host-dispatch-test", version: ENGINE_VERSION, instructions: "" },
+            .Some(confined.clone()),
+            CaptureAllowlist.empty(),
+        )
+        let rpc_resp = srv.handle_line_host("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"render_demo\",\"arguments\":{\"path\":\"storyboards/multi.json\",\"bundle_name\":\"host-rpc\"}}}") ?? ""
+        let rpc_doc = std.json.Value.parse(rpc_resp)?
+        assert(rpc_doc.get("id")?.as_u64() == .Some(99))
+        let rpc_mp4 = rpc_doc.get("result")?.get("structuredContent")?.get("telemetry")?.get("paths")?.get("video")?.as_str() ?? ""
+        assert(rpc_mp4.ends_with("host-rpc.mp4") && std.sys.Fs.exists(rpc_mp4)?)
+    }
+}
+
+test "handle_render_demo_host uses host Clock for live ETA, wall_ms, and render_fps" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { blooddotdemo.CaptureHost.Native } {
+            let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-host-")?
+            let root_path = tmp.path().clone()
+            let res: Option<()> = provide { std.sys.Stdio.Capture } {
+                try check_handle_render_demo_host_clock(root_path)
+            }
+            tmp.close()?
+            assert(res is .Some(_))
+        }
+    }
+}
+
+test "plan_media generates deterministic SHA-256 manifests and enforces OutputRoot confinement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-plan-")?
+        let res: Option<()> = try check_plan_media_determinism_and_confinement(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+test "render_demo and McpServer run full 5-tool pipeline with progress and cancellation cleanup" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { blooddotdemo.CaptureHost.Native } {
+            let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-render-")?
+            let root_path = tmp.path().clone()
+            let res: Option<()> = provide { std.sys.Stdio.Capture } {
+                try check_full_pipeline_stdio_and_cancel(root_path)
+            }
+            tmp.close()?
+            assert(res is .Some(_))
+        }
+    }
+}
