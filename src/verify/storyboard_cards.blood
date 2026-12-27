@@ -1,12 +1,12 @@
 /// Pure-function studio surface, `Card`, `CodeDiff`, and burned-in caption
 /// frame renderers for `blood.demo/v2` storyboards.
 ///
-/// Evaluates every frame as a pure function of `(t_ns, local_ns)` in linear
-/// light without wall-clock reads, unseeded RNG, or cross-frame state.
-namespace blooddotdemo.cli
+/// Layer 4 verification/rendering helpers (`blooddotdemo.verify`). Evaluates
+/// every frame as a pure function of `(t_ns, local_ns)` in linear light
+/// without wall-clock reads, unseeded RNG, or cross-frame state.
+namespace blooddotdemo.verify
 
 /// Maps a schema `StudioTheme` to its corresponding `render.StudioPreset`.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn studio_preset_for_theme(theme: blooddotdemo.schema.StudioTheme) -> blooddotdemo.render.StudioPreset {
     match theme {
         .Blood => .Blood,
@@ -43,32 +43,8 @@ priv fn sanitise_f64_alpha(v: f64) -> f64 {
     if std.f64.is_finite(v) { std.f64.clamp(v, 0.0, 1.0) } else { 0.0 }
 }
 
-priv fn render_canvas_to_linear_buffer(
-    canvas: blooddotdemo.render.LinearCanvas,
-) -> blooddotdemo.LinearBuffer fails { blooddotdemo.StageError } {
-    let count = blooddotdemo.validate_buffer_dims(canvas.width, canvas.height)?
-    if canvas.pixels.len() != count {
-        fail .InvalidDimensions
-    }
-    let pixels: Vec<blooddotdemo.LinearPixel> = Vec.with_capacity(count)
-    for i in 0..count {
-        let px = canvas.pixels[i]
-        pixels.push(blooddotdemo.LinearPixel {
-            r: sanitise_f32_nonneg(px.r),
-            g: sanitise_f32_nonneg(px.g),
-            b: sanitise_f32_nonneg(px.b),
-            a: sanitise_f32_alpha(px.a),
-        })
-    }
-    blooddotdemo.LinearBuffer {
-        width: canvas.width,
-        height: canvas.height,
-        pixels: pixels,
-    }
-}
-
 /// Composites a straight-alpha `typography.core.LinearColor` over a
-/// premultiplied/linear `LinearPixel` using linear-light Porter-Duff `Over`.
+/// straight-alpha `LinearPixel` using linear-light Porter-Duff `Over`.
 priv fn blend_straight_over(
     dst: blooddotdemo.LinearPixel,
     src: blooddotdemo.typography.core.LinearColor,
@@ -87,11 +63,17 @@ priv fn blend_straight_over(
     let db = sanitise_f64_nonneg(dst.b)
 
     let inv_sa = 1.0 - sa
+    let out_a = sa + (da * inv_sa)
+    if out_a <= 1.0e-12 {
+        return blooddotdemo.LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    let inv_out_a = 1.0 / out_a
+    let dst_weight = da * inv_sa
     blooddotdemo.LinearPixel {
-        r: (sr * sa) + (dr * inv_sa),
-        g: (sg * sa) + (dg * inv_sa),
-        b: (sb * sa) + (db * inv_sa),
-        a: sa + (da * inv_sa),
+        r: ((sr * sa) + (dr * dst_weight)) * inv_out_a,
+        g: ((sg * sa) + (dg * dst_weight)) * inv_out_a,
+        b: ((sb * sa) + (db * dst_weight)) * inv_out_a,
+        a: out_a,
     }
 }
 
@@ -118,7 +100,6 @@ priv fn composite_typography_over(
 
 /// Renders the studio backdrop for `theme` into a `width x height` `LinearBuffer`
 /// in linear light, rejecting zero or overflowing dimensions fail-closed.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn render_studio_backdrop_buffer(
     width: u64,
     height: u64,
@@ -128,7 +109,7 @@ pub fn render_studio_backdrop_buffer(
     let preset = studio_preset_for_theme(theme)
     let cfg = blooddotdemo.render.surface_config_default(preset, .SculptedVignette)
     let surface = blooddotdemo.render.build_studio_surface(width, height, cfg)
-    render_canvas_to_linear_buffer(surface)?
+    blooddotdemo.canvas_to_linear_buffer(surface)?
 }
 
 priv fn join_card_subtitle(subtitle: Option<str>, body: Option<str>) -> Option<str> {
@@ -151,7 +132,6 @@ priv fn join_card_subtitle(subtitle: Option<str>, body: Option<str>) -> Option<s
 }
 
 /// Renders a `SceneKind.Card` onto a copy of `buf` at `local_ns` in linear light.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn render_card_scene_buffer(
     buf: blooddotdemo.LinearBuffer,
     title: str,
@@ -202,7 +182,6 @@ pub fn render_card_scene_buffer(
 }
 
 /// Renders a `SceneKind.CodeDiff` onto a copy of `buf` at `local_ns` in linear light.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn render_codediff_scene_buffer(
     buf: blooddotdemo.LinearBuffer,
     before: str,
@@ -239,7 +218,6 @@ pub fn render_codediff_scene_buffer(
 }
 
 /// Converts storyboard narration cues and `Timeline` into `blooddotdemo.captions.CaptionCue` records.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn build_storyboard_caption_cues(
     sb: blooddotdemo.schema.Storyboard,
     tl: blooddotdemo.timeline.Timeline,
@@ -250,7 +228,6 @@ pub fn build_storyboard_caption_cues(
 
 /// Applies burned-in captions onto `buf` at `t_ns` when `sb.captions.enabled && sb.captions.burn_in`
 /// and a caption cue is active at `t_ns`, returning `buf` unchanged otherwise.
-//bsq:future-use gofastercloud/blooddotdemo#140
 pub fn apply_storyboard_captions_buffer(
     buf: blooddotdemo.LinearBuffer,
     sb: blooddotdemo.schema.Storyboard,
@@ -272,5 +249,5 @@ pub fn apply_storyboard_captions_buffer(
     let .Some(_) = blooddotdemo.captions.burn_captions_at(mut canvas, cues.view_of(), t_ns, style) else {
         return blooddotdemo.clone_linear_buffer(buf)
     }
-    render_canvas_to_linear_buffer(canvas)?
+    blooddotdemo.canvas_to_linear_buffer(canvas)?
 }

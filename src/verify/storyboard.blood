@@ -359,6 +359,38 @@ priv fn clamp_i64_coord(val: f64, limit: u64) -> i64 {
     clamped.to_i64()
 }
 
+priv fn draw_slab_and_highlights(
+    mut canvas: blooddotdemo.render.LinearCanvas,
+    theme: blooddotdemo.schema.StudioTheme,
+    snap: LayoutSnapshot,
+    w: u64,
+    h: u64,
+) {
+    if snap.boxes.is_empty() {
+        return
+    }
+    let (_, _, accent) = blooddotdemo.render.studio_theme_colours(theme)
+    let slab = snap.boxes[0].bounds
+    let x0 = clamp_i64_coord(slab.min_x, w)
+    let y0 = clamp_i64_coord(slab.min_y, h)
+    let x1 = clamp_i64_coord(slab.max_x, w)
+    let y1 = clamp_i64_coord(slab.max_y, h)
+    fill_rect_over(mut canvas, x0 + 6, y0 + 6, x1 + 6, y1 + 6, lin_rgba(0.0, 0.0, 0.0, 0.42))
+    fill_rect_over(mut canvas, x0, y0, x1, y1, lin_rgba(0.035, 0.04, 0.055, 1.0))
+    fill_rect_over(mut canvas, x0 + 12, y0 + 12, x1 - 12, y0 + std.num.max(20, (y1 - y0) / 8), accent)
+    for bi in 1..snap.boxes.len() {
+        let hb = snap.boxes[bi].bounds
+        fill_rect_over(
+            mut canvas,
+            clamp_i64_coord(hb.min_x, w),
+            clamp_i64_coord(hb.min_y, h),
+            clamp_i64_coord(hb.max_x, w),
+            clamp_i64_coord(hb.max_y, h),
+            lin_rgba(accent.r, accent.g, accent.b, 0.35),
+        )
+    }
+}
+
 /// Purely renders a storyboard frame at `(frame_index, t_ns)` into a `LinearCanvas`.
 pub fn render_storyboard_canvas(
     sb: blooddotdemo.schema.Storyboard,
@@ -371,54 +403,69 @@ pub fn render_storyboard_canvas(
     if w == 0 || h == 0 {
         return .Err("canvas dimensions must be positive")
     }
-    let total_px = std.u64.checked_mul(w, h) catch {
+    let _ = std.u64.checked_mul(w, h) catch {
         std.Overflow => return .Err("canvas pixel overflow"),
     }
-    let (core, edge, accent) = blooddotdemo.render.studio_theme_colours(sb.theme)
-    let canvas = blooddotdemo.render.LinearCanvas {
-        width: w,
-        height: h,
-        pixels: Vec.filled<blooddotdemo.render.LinearRgba>(total_px, lin_rgba(0.0, 0.0, 0.0, 1.0)),
-    }
-    let inv_w = if w <= 1 { 1.0 } else { 1.0 / (w - 1).to_f32() }
-    let inv_h = if h <= 1 { 1.0 } else { 1.0 / (h - 1).to_f32() }
-    for py in 0..h {
-        let dy = (py.to_f32() * inv_h) - 0.44
-        let row = py * w
-        for px in 0..w {
-            let dx = (px.to_f32() * inv_w) - 0.48
-            let k = std.f32.clamp((dx * dx + dy * dy) * 2.2, 0.0, 1.0)
-            let inv = 1.0 - k
-            canvas.pixels[row + px] = lin_rgba(
-                core.r * inv + edge.r * k,
-                core.g * inv + edge.g * k,
-                core.b * inv + edge.b * k,
-                1.0,
-            )
-        }
+
+    let backdrop = match try render_studio_backdrop_buffer(w, h, sb.theme) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("failed to render studio backdrop"),
     }
 
-    let (snap, _, _) = evaluate_storyboard_frame_layout(sb, tl, frame_index, t_ns)
-    if !snap.boxes.is_empty() {
-        let slab = snap.boxes[0].bounds
-        let x0 = clamp_i64_coord(slab.min_x, w)
-        let y0 = clamp_i64_coord(slab.min_y, h)
-        let x1 = clamp_i64_coord(slab.max_x, w)
-        let y1 = clamp_i64_coord(slab.max_y, h)
-        fill_rect_over(mut canvas, x0 + 6, y0 + 6, x1 + 6, y1 + 6, lin_rgba(0.0, 0.0, 0.0, 0.42))
-        fill_rect_over(mut canvas, x0, y0, x1, y1, lin_rgba(0.035, 0.04, 0.055, 1.0))
-        fill_rect_over(mut canvas, x0 + 12, y0 + 12, x1 - 12, y0 + std.num.max(20, (y1 - y0) / 8), accent)
-        for bi in 1..snap.boxes.len() {
-            let hb = snap.boxes[bi].bounds
-            fill_rect_over(
-                mut canvas,
-                clamp_i64_coord(hb.min_x, w),
-                clamp_i64_coord(hb.min_y, h),
-                clamp_i64_coord(hb.max_x, w),
-                clamp_i64_coord(hb.max_y, h),
-                lin_rgba(accent.r, accent.g, accent.b, 0.35),
-            )
+    let scene_buf = if !sb.scenes.is_empty() {
+        let (snap, _, _) = evaluate_storyboard_frame_layout(sb, tl, frame_index, t_ns)
+        let sched = match try tl.evaluate(t_ns) {
+            .Ok(s) => s,
+            .Err(err) => match err {
+                _ => blooddotdemo.timeline.FrameSchedule {
+                    active_scene: "scene_0",
+                    scene_index: 0,
+                    local_ns: 0,
+                    in_hold: false,
+                    transition: .None,
+                    active_cues: [],
+                    beat_phase: blooddotdemo.timeline.BeatPhase { beat: 0, phase: 0.0 },
+                    matching_markers: [],
+                },
+            },
         }
+        let scene_idx = std.num.min(sched.scene_index, sb.scenes.len() - 1)
+        let sc = sb.scenes[scene_idx]
+        match sc.kind {
+            .Card { title, subtitle, badge, body } => {
+                match try render_card_scene_buffer(backdrop, title, subtitle, badge, body, sched.local_ns.to_i64()) {
+                    .Ok(b) => b,
+                    .Err(_) => return .Err("failed to render card scene"),
+                }
+            },
+            .CodeDiff { before, after, language: _, filename: _ } => {
+                match try render_codediff_scene_buffer(backdrop, before, after, sched.local_ns.to_i64()) {
+                    .Ok(b) => b,
+                    .Err(_) => return .Err("failed to render code diff scene"),
+                }
+            },
+            _ => {
+                let canvas = match try blooddotdemo.linear_buffer_to_canvas(backdrop) {
+                    .Ok(c) => c,
+                    .Err(_) => return .Err("failed to convert backdrop to canvas"),
+                }
+                draw_slab_and_highlights(mut canvas, sb.theme, snap, w, h)
+                match try blooddotdemo.canvas_to_linear_buffer(canvas) {
+                    .Ok(b) => b,
+                    .Err(_) => return .Err("failed to convert scene canvas to buffer"),
+                }
+            },
+        }
+    } else {
+        backdrop
     }
-    .Ok(canvas)
+
+    let final_buf = match try apply_storyboard_captions_buffer(scene_buf, sb, tl, t_ns) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("failed to apply storyboard captions"),
+    }
+    match try blooddotdemo.linear_buffer_to_canvas(final_buf) {
+        .Ok(c) => .Ok(c),
+        .Err(_) => .Err("failed to convert final buffer to canvas"),
+    }
 }
