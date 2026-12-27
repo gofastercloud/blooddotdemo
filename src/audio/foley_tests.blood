@@ -1,0 +1,189 @@
+namespace blooddotdemo
+
+priv fn assert_buffer_valid_and_click_free(buf: StereoBuffer, expect_non_silent: bool) {
+    assert(sample_rate_hz(buf.sample_rate) == 48_000)
+    assert(buf.left.len() == buf.frames)
+    assert(buf.right.len() == buf.frames)
+    if buf.frames == 0 {
+        return
+    }
+
+    for i in 0..buf.frames {
+        let l = buf.left[i]
+        let r = buf.right[i]
+        assert(std.f64.is_finite(l))
+        assert(std.f64.is_finite(r))
+        assert(std.f64.abs(l) <= 1.0)
+        assert(std.f64.abs(r) <= 1.0)
+    }
+
+    // Click-free enveloped edges.
+    assert(std.f64.abs(buf.left[0]) < 1.0e-9)
+    assert(std.f64.abs(buf.right[0]) < 1.0e-9)
+    let last = buf.frames - 1
+    assert(std.f64.abs(buf.left[last]) < 1.0e-9)
+    assert(std.f64.abs(buf.right[last]) < 1.0e-9)
+
+    if expect_non_silent {
+        assert(!stereo_buffer_is_digital_silence(buf))
+        assert(stereo_buffer_peak_amplitude(buf) > 0.01)
+    }
+}
+
+priv fn buffers_bit_identical(a: StereoBuffer, b: StereoBuffer) -> bool {
+    if a.frames != b.frames {
+        return false
+    }
+    for i in 0..a.frames {
+        if a.left[i] != b.left[i] || a.right[i] != b.right[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_zero_crossings(samples: [f64]) -> u64 {
+    if samples.len() < 2 {
+        return 0
+    }
+    let crossings: u64 = 0
+    for i in 1..samples.len() {
+        let prev = samples[i - 1]
+        let curr = samples[i]
+        if (prev <= 0.0 && curr > 0.0) || (prev >= 0.0 && curr < 0.0) {
+            crossings += 1
+        }
+    }
+    crossings
+}
+
+priv fn window_rms(buf: StereoBuffer, start: u64, end: u64) -> f64 {
+    if end <= start || end > buf.frames {
+        return 0.0
+    }
+    let sum_sq = 0.0
+    for i in start..end {
+        sum_sq += buf.left[i] * buf.left[i] + buf.right[i] * buf.right[i]
+    }
+    std.f64.sqrt(sum_sq / ((end - start) * 2).to_f64())
+}
+
+test "all FoleyCue variants are bit-identical for the same seed and click-free" {
+    let cues: Vec<FoleyCue> = [
+        .Keystroke { key_code: 42, velocity: 0.8 },
+        .UiHover { pitch_hz: 2_400.0 },
+        .UiClick { pitch_hz: 1_450.0 },
+        .CameraWhoosh { velocity: 1.5, duration_ns: 220_000_000 },
+        .GlassChime { root_hz: 880.0, duration_ns: 300_000_000 },
+        .BeatDrop { root_hz: 52.0, duration_ns: 350_000_000 },
+        .BeatRiser { root_hz: 65.0, duration_ns: 350_000_000 },
+        .AmbientBed { root_hz: 110.0, duration_ns: 400_000_000 },
+    ]
+
+    for i in 0..cues.len() {
+        let a = synthesise_cue(cues[i], 0xdead_beef_cafe_1234)
+        let b = synthesise_cue(cues[i], 0xdead_beef_cafe_1234)
+        assert_buffer_valid_and_click_free(a, true)
+        assert(buffers_bit_identical(a, b))
+    }
+
+    // Different seeds produce distinct output on stochastic cues.
+    let w1 = synthesise_cue(.CameraWhoosh { velocity: 1.2, duration_ns: 150_000_000 }, 1)
+    let w2 = synthesise_cue(.CameraWhoosh { velocity: 1.2, duration_ns: 150_000_000 }, 2)
+    assert(!buffers_bit_identical(w1, w2))
+}
+
+test "keystroke synthesis produces distinct timbres per key_code and velocity" {
+    let k_low = synthesise_cue(.Keystroke { key_code: 0, velocity: 0.85 }, 99)
+    let k_high = synthesise_cue(.Keystroke { key_code: 27, velocity: 0.85 }, 99)
+    assert_buffer_valid_and_click_free(k_low, true)
+    assert_buffer_valid_and_click_free(k_high, true)
+    assert(!buffers_bit_identical(k_low, k_high))
+
+    // Higher key_code index in [0..28] maps to higher resonant frequencies -> more zero crossings.
+    let zc_low = count_zero_crossings(k_low.left)
+    let zc_high = count_zero_crossings(k_high.left)
+    assert(zc_high > zc_low)
+
+    // Velocity scales amplitude monotonically.
+    let k_soft = synthesise_cue(.Keystroke { key_code: 10, velocity: 0.2 }, 99)
+    let k_hard = synthesise_cue(.Keystroke { key_code: 10, velocity: 0.95 }, 99)
+    assert(stereo_buffer_rms_amplitude(k_hard) > stereo_buffer_rms_amplitude(k_soft) * 2.0)
+}
+
+test "UI hover/click, camera whoosh velocity mapping, and launch accents" {
+    let hover = synthesise_cue(.UiHover { pitch_hz: 2_400.0 }, 7)
+    let click = synthesise_cue(.UiClick { pitch_hz: 1_450.0 }, 7)
+    assert_buffer_valid_and_click_free(hover, true)
+    assert_buffer_valid_and_click_free(click, true)
+    assert(click.frames > hover.frames)
+    assert(stereo_buffer_peak_amplitude(click) > stereo_buffer_peak_amplitude(hover))
+
+    // Faster camera whoosh has higher RMS energy and brighter spectrum.
+    let slow_whoosh = synthesise_cue(.CameraWhoosh { velocity: 0.3, duration_ns: 200_000_000 }, 11)
+    let fast_whoosh = synthesise_cue(.CameraWhoosh { velocity: 2.2, duration_ns: 200_000_000 }, 11)
+    assert_buffer_valid_and_click_free(slow_whoosh, true)
+    assert_buffer_valid_and_click_free(fast_whoosh, true)
+    assert(stereo_buffer_rms_amplitude(fast_whoosh) > stereo_buffer_rms_amplitude(slow_whoosh))
+    assert(count_zero_crossings(fast_whoosh.left) > count_zero_crossings(slow_whoosh.left))
+
+    // BeatRiser builds energy toward the end; BeatDrop front-loads impact energy.
+    let drop = synthesise_cue(.BeatDrop { root_hz: 50.0, duration_ns: 400_000_000 }, 5)
+    let riser = synthesise_cue(.BeatRiser { root_hz: 65.0, duration_ns: 400_000_000 }, 5)
+    assert(window_rms(drop, 200, 4_000) > window_rms(drop, 14_000, 18_000))
+    assert(window_rms(riser, 14_000, 18_000) > window_rms(riser, 200, 4_000))
+}
+
+test "ambient bed has subtle stereo harmonic pad and smooth fade-in/fade-out edges" {
+    let bed = synthesise_cue(.AmbientBed { root_hz: 110.0, duration_ns: 500_000_000 }, 0)
+    assert(bed.frames == 24_000)
+    assert_buffer_valid_and_click_free(bed, true)
+
+    // Subtle level suitable under narration/UI.
+    let peak = stereo_buffer_peak_amplitude(bed)
+    assert(peak > 0.05 && peak < 0.45)
+
+    // True stereo width (left != right).
+    let diff = 0.0
+    for i in 0..bed.frames {
+        diff += std.f64.abs(bed.left[i] - bed.right[i])
+    }
+    assert(diff > 1.0)
+
+    // Smooth fade-in and fade-out: edge windows are much quieter than the sustain centre.
+    let edge_in_rms = window_rms(bed, 0, 600)
+    let mid_rms = window_rms(bed, 9_000, 15_000)
+    let edge_out_rms = window_rms(bed, bed.frames - 600, bed.frames)
+    assert(mid_rms > edge_in_rms * 4.0)
+    assert(mid_rms > edge_out_rms * 4.0)
+}
+
+test "zero-length, single-frame, and non-finite parameter edge cases stay safe and finite" {
+    // Zero-duration cues return 0-frame buffers without error.
+    let z_whoosh = synthesise_cue(.CameraWhoosh { velocity: 1.0, duration_ns: 0 }, 1)
+    let z_chime = synthesise_cue(.GlassChime { root_hz: 880.0, duration_ns: 0 }, 1)
+    let z_bed = synthesise_cue(.AmbientBed { root_hz: 110.0, duration_ns: 0 }, 1)
+    assert(z_whoosh.frames == 0)
+    assert(z_chime.frames == 0)
+    assert(z_bed.frames == 0)
+
+    // Single-frame buffer is silent and click-free.
+    let one_frame = synthesise_cue(.GlassChime { root_hz: 880.0, duration_ns: 20_000 }, 1)
+    assert(one_frame.frames == 1)
+    assert_buffer_valid_and_click_free(one_frame, false)
+    assert(stereo_buffer_is_digital_silence(one_frame))
+
+    // Non-finite and negative inputs are sanitised cleanly.
+    let bad_key = synthesise_cue(.Keystroke { key_code: 5, velocity: std.f64.NAN }, 42)
+    let bad_whoosh = synthesise_cue(
+        .CameraWhoosh { velocity: std.f64.INFINITY, duration_ns: 50_000_000 },
+        42,
+    )
+    let bad_chime = synthesise_cue(
+        .GlassChime { root_hz: -100.0, duration_ns: 50_000_000 },
+        42,
+    )
+    assert_buffer_valid_and_click_free(bad_key, true)
+    assert_buffer_valid_and_click_free(bad_whoosh, true)
+    assert_buffer_valid_and_click_free(bad_chime, true)
+}
