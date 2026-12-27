@@ -14,39 +14,6 @@ pub struct PlanMediaCliOutput {
     pub written_path: Option<str>,
 }
 
-priv fn format_publish_error(e: blooddotdemo.encode.PublishError) -> str {
-    match e {
-        .EmptyOutputDir => "output_dir must not be empty",
-        .InvalidPath { path, reason } => "invalid path \"${path}\": ${reason}",
-        .PathTraversal { path } => "path traversal rejected: \"${path}\"",
-        .AbsoluteEscape { path } => "out-of-root absolute path rejected: \"${path}\"",
-        .SymlinkEscape { path, resolved } => "symlink escape rejected for \"${path}\" -> \"${resolved}\"",
-        .DuplicateTarget { path } => "duplicate target path: \"${path}\"",
-        .TargetCollision { target_path, .. } => {
-            "refusing to overwrite existing output without --overwrite: \"${target_path}\""
-        },
-        .MissingStagedFile { path } => "missing staged file: \"${path}\"",
-        .IoFailure { operation, path, message } => {
-            "I/O failure during ${operation} on \"${path}\": ${message}"
-        },
-    }
-}
-
-priv fn format_pipeline_error(e: blooddotdemo.encode.PipelineError) -> str {
-    match e {
-        .InvalidConfig { reason } => "invalid render configuration: ${reason}",
-        .InvalidCaptionCue { index, reason } => "invalid caption cue ${index}: ${reason}",
-        .FrameRenderFailed { frame_index, message } => "frame f${frame_index} failed: ${message}",
-        .InvalidFrame { reason } => "invalid frame: ${reason}",
-        .Raster(_) => "parallel frame rasterisation failed",
-        .Mux(_) => "media muxing failed",
-        .Publish(pe) => format_publish_error(pe),
-        .IoFailure { operation, path, message } => {
-            "I/O failure during ${operation} on \"${path}\": ${message}"
-        },
-    }
-}
-
 priv fn format_plan_media_text(manifest: blooddotdemo.media.Manifest, written_path: Option<str>) -> str {
     let hits: u64 = 0
     for i in 0..manifest.assets.len() {
@@ -118,44 +85,6 @@ priv fn run_plan_media(
     ok_out(format_plan_media_text(manifest, written_path))
 }
 
-priv fn resolve_delivery_preset(
-    sb: blooddotdemo.schema.Storyboard,
-    preset_override: Option<str>,
-) -> blooddotdemo.encode.DeliveryPreset {
-    match preset_override {
-        .Some(p) => {
-            if p == "master" { return .Master }
-            if p == "social-9x16" { return .Social9x16 }
-            if p == "prores" { return .ProRes }
-            .Web
-        },
-        .None => blooddotdemo.encode.DeliveryPreset.from_export_preset(sb.export),
-    }
-}
-
-priv fn extract_caption_cues(
-    sb: blooddotdemo.schema.Storyboard,
-    tl: blooddotdemo.timeline.Timeline,
-) -> Vec<blooddotdemo.encode.CaptionCue> {
-    let cues: Vec<blooddotdemo.encode.CaptionCue> = []
-    let cursor_ns: u64 = 0
-    for i in 0..sb.scenes.len() {
-        let dur_ns = if i < tl.scenes.len() { tl.scenes[i].duration_ns } else { 0 }
-        if sb.scenes[i].narration is .Some(text) {
-            let trimmed = text.trim()
-            if !trimmed.is_empty() && dur_ns > 0 {
-                cues.push(blooddotdemo.encode.CaptionCue {
-                    start_ns: cursor_ns,
-                    end_ns: std.u64.saturating_add(cursor_ns, dur_ns),
-                    text: trimmed,
-                })
-            }
-        }
-        cursor_ns = std.u64.saturating_add(cursor_ns, dur_ns)
-    }
-    cues
-}
-
 priv fn derive_bundle_name(sb: blooddotdemo.schema.Storyboard, explicit: Option<str>) -> str {
     if explicit is .Some(n) {
         return n.clone()
@@ -216,7 +145,7 @@ priv fn build_render_bundle_request(
 
     let export_vtt = export_vtt_opt ?? sb.captions.enabled
     let export_srt = export_srt_opt ?? sb.captions.enabled
-    let captions = extract_caption_cues(sb, tl)
+    let captions = blooddotdemo.encode.extract_caption_cues(sb, tl)
 
     let plan = blooddotdemo.encode.RenderPlan {
         codec: codec_plan.clone(),
@@ -280,7 +209,9 @@ priv fn prepare_render_request(
     let root = blooddotdemo.mcp.OutputRoot.new(output_dir) catch {
         e => fail CliFailure { message: blooddotdemo.mcp.ConfinementError.message(e) },
     }
-    let preset = resolve_delivery_preset(sb, preset_override)
+    let preset = blooddotdemo.encode.DeliveryPreset.resolve(preset_override, sb.export) catch {
+        _ => fail CliFailure { message: "unknown --preset (expected web, master, social-9x16, or prores)" },
+    }
     let codec_plan = blooddotdemo.encode.resolve_codec_plan(preset, caps, false) catch {
         _ => fail CliFailure {
             message: "no supported video encoder found (install ffmpeg with VideoToolbox or libx264)",
@@ -337,7 +268,7 @@ priv fn run_render_with_service(
     }
 
     let tel = blooddotdemo.encode.render_bundle_with_service(req) catch {
-        e => return cli_err(format_pipeline_error(e), json),
+        e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
 }
@@ -371,7 +302,7 @@ priv fn run_render(
         e => return cli_err(e.message, json),
     }
     let tel = blooddotdemo.encode.render_bundle(req) catch {
-        e => return cli_err(format_pipeline_error(e), json),
+        e => return cli_err(blooddotdemo.encode.format_pipeline_error(e, "--overwrite"), json),
     }
     render_telemetry_output(tel, json)
 }

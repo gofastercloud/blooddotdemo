@@ -15,7 +15,13 @@ priv layer MockDemoMuxProcess: blooddotdemo.encode.MuxProcess needs { std.sys.Fs
         frames: Vec<blooddotdemo.encode.RawFrame>,
         output_path: str,
     ) -> u64 fails { blooddotdemo.encode.MuxError } {
-        let payload = "DEMO_MUX:${pass_name}:frames=${frames.len()}"
+        let pixel_tag = ""
+        if !frames.is_empty() && frames[0].bytes.len() >= 4 {
+            let f0 = frames[0]
+            let mid = ((f0.height.to_u64() / 2) * f0.width.to_u64() + (f0.width.to_u64() / 2)) * 4
+            pixel_tag = ":f0=${f0.bytes[0]},${f0.bytes[1]},${f0.bytes[2]}:mid=${f0.bytes[mid]},${f0.bytes[mid + 1]},${f0.bytes[mid + 2]}"
+        }
+        let payload = "DEMO_MUX:${pass_name}:frames=${frames.len()}${pixel_tag}"
         let bytes = std.bytes.of_str(payload)
         std.sys.Fs.write_atomic(output_path, bytes.view_of()) catch {
             e => fail .IoFailure { operation: "mock_mux_write", message: e.kind.message() },
@@ -217,6 +223,22 @@ test "run_demo_with_service enforces preflight, atomic publish, and --force over
         let tel = blooddotdemo.encode.telemetry_from_json(ok_stdout.trim())?
         assert(tel.frames > 0)
         assert(std.sys.Fs.exists(tel.paths.video)?)
+        let mux_text = std.sys.Fs.read_text(tel.paths.video)?
+        let (sb_tl, _) = build_storyboard_timeline(sb)
+        let expected_canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, sb_tl, 0, 0) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert(false)
+                return ()
+            },
+        }
+        let expected_graded = blooddotdemo.render.grade_canvas(expected_canvas, .Agx, .BlueNoise)
+        let exp_mid = ((expected_graded.height / 2) * expected_graded.width + (expected_graded.width / 2)) * 4
+        let corner_tok = "f0=${expected_graded.pixels[0]},${expected_graded.pixels[1]},${expected_graded.pixels[2]}"
+        let mid_tok = "mid=${expected_graded.pixels[exp_mid]},${expected_graded.pixels[exp_mid + 1]},${expected_graded.pixels[exp_mid + 2]}"
+        assert(mux_text.contains(corner_tok))
+        assert(mux_text.contains(mid_tok))
+        assert(corner_tok != "f0=${expected_graded.pixels[exp_mid]},${expected_graded.pixels[exp_mid + 1]},${expected_graded.pixels[exp_mid + 2]}")
         assert(tel.paths.poster is .Some(pp) && std.sys.Fs.exists(pp)?)
         assert(tel.paths.vtt is .Some(vp) && std.sys.Fs.read_text(vp)?.contains("WEBVTT"))
         assert(tel.paths.srt is .Some(sp) && std.sys.Fs.read_text(sp)?.contains("Introducing blood dot demo v2"))
@@ -251,5 +273,78 @@ test "run_demo_with_service enforces preflight, atomic publish, and --force over
         )
         assert(force_code == 0)
         assert(std.sys.Fs.read_text(tel.paths.video)?.contains("DEMO_MUX"))
+    }
+}
+
+test "verify_demo_preflight and run_demo_with_service detect WCAG 2.3.1 flash violations" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        MockDemoMuxProcess,
+    } {
+        let flash_sb = blooddotdemo.schema.Storyboard.default()
+        flash_sb.title = .Some("Demo Flash Violation")
+        flash_sb.theme = .Minimal
+        flash_sb.canvas = blooddotdemo.schema.Canvas { width: 320, height: 180, fps: 10, deep: true, aspect: "16:9" }
+        flash_sb.beat_grid = blooddotdemo.schema.BeatGrid { bpm: 120.0, time_signature: "4/4" }
+        flash_sb.scenes = [
+            blooddotdemo.schema.Scene {
+                id: .Some("flash_scene"),
+                kind: .Card { title: "Flash", subtitle: .None, badge: .None, body: .None },
+                duration_beats: 2.0,
+                stage: blooddotdemo.schema.StageConfig.default(),
+                camera: [],
+                blur: [],
+                highlights: [
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight, x: 0.5, y: 0.5, width: 0.9, height: 0.9,
+                        label: .None, at_beat: 0.2, duration_beats: 0.15,
+                    },
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight, x: 0.5, y: 0.5, width: 0.9, height: 0.9,
+                        label: .None, at_beat: 0.6, duration_beats: 0.15,
+                    },
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight, x: 0.5, y: 0.5, width: 0.9, height: 0.9,
+                        label: .None, at_beat: 1.0, duration_beats: 0.15,
+                    },
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight, x: 0.5, y: 0.5, width: 0.9, height: 0.9,
+                        label: .None, at_beat: 1.4, duration_beats: 0.15,
+                    },
+                ],
+                cursor: [],
+                transition: blooddotdemo.schema.Transition.default(),
+                pip: .None,
+                narration: .None,
+            },
+        ]
+
+        let report = blooddotdemo.verify_demo_preflight(flash_sb)
+        assert(report.status == "FAILED")
+        assert(report.error_count > 0)
+        let saw_flash = false
+        for i in 0..report.defects.len() {
+            if report.defects[i].kind == .WcagFlash {
+                saw_flash = true
+                break
+            }
+        }
+        assert(saw_flash)
+
+        let (code, _, stderr_txt) = blooddotdemo.run_demo_with_service(
+            flash_sb,
+            blooddotdemo.DemoOptions {
+                out_path: "flash-blocked.mp4",
+                preset: .Some("web"),
+                force: false,
+                json: false,
+            },
+            mock_caps(),
+        )
+        assert(code == 1)
+        assert(stderr_txt.contains("preflight verification failed"))
+        assert(!std.sys.Fs.exists("flash-blocked.mp4")?)
     }
 }

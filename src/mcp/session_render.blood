@@ -83,17 +83,6 @@ priv fn blend_over(dst: blooddotdemo.render.LinearRgba, src: blooddotdemo.render
     lin_rgba(src.r + dst.r * inv, src.g + dst.g * inv, src.b + dst.b * inv, src.a + dst.a * inv)
 }
 
-priv fn theme_palette(theme: blooddotdemo.schema.StudioTheme) -> (blooddotdemo.render.LinearRgba, blooddotdemo.render.LinearRgba, blooddotdemo.render.LinearRgba) {
-    match theme {
-        .Blood => (lin_rgba(0.36, 0.032, 0.055, 1.0), lin_rgba(0.016, 0.004, 0.007, 1.0), lin_rgba(0.85, 0.14, 0.18, 1.0)),
-        .Catppuccin => (lin_rgba(0.145, 0.125, 0.255, 1.0), lin_rgba(0.014, 0.014, 0.032, 1.0), lin_rgba(0.54, 0.44, 0.92, 1.0)),
-        .Midnight => (lin_rgba(0.055, 0.135, 0.285, 1.0), lin_rgba(0.005, 0.010, 0.026, 1.0), lin_rgba(0.22, 0.56, 0.96, 1.0)),
-        .Sunset => (lin_rgba(0.42, 0.155, 0.038, 1.0), lin_rgba(0.028, 0.008, 0.022, 1.0), lin_rgba(0.95, 0.45, 0.16, 1.0)),
-        .Aurora => (lin_rgba(0.038, 0.26, 0.185, 1.0), lin_rgba(0.005, 0.018, 0.024, 1.0), lin_rgba(0.16, 0.84, 0.56, 1.0)),
-        .Minimal => (lin_rgba(0.145, 0.148, 0.155, 1.0), lin_rgba(0.014, 0.015, 0.017, 1.0), lin_rgba(0.76, 0.78, 0.82, 1.0)),
-    }
-}
-
 priv fn scene_duration_ns(sc: blooddotdemo.schema.Scene, bpm: f64) -> u64 {
     if !std.f64.is_finite(sc.duration_beats) || sc.duration_beats <= 0.0 || !std.f64.is_finite(bpm) || bpm <= 0.0 { return 1 }
     let ns_f = (sc.duration_beats * NS_PER_MIN_F64) / bpm
@@ -111,26 +100,6 @@ priv fn resolve_active_scene(sb: blooddotdemo.schema.Storyboard, t_ns: u64) -> (
         cursor = end_ns
     }
     (0, 0)
-}
-
-priv fn evaluate_camera_at_beat(kfs: Vec<blooddotdemo.schema.CameraKeyframe>, beat: f64) -> (f64, f64, f64) {
-    if kfs.is_empty() { return (1.0, 0.0, 0.0) }
-    if kfs.len() == 1 || beat <= kfs[0].at_beat {
-        return (std.f64.clamp(kfs[0].zoom, 0.01, 100.0), kfs[0].pan_x, kfs[0].pan_y)
-    }
-    let prev = kfs[0]
-    for i in 1..kfs.len() {
-        let curr = kfs[i]
-        if beat <= curr.at_beat {
-            let span = curr.at_beat - prev.at_beat
-            let u = if span <= 0.0 { 1.0 } else { std.f64.clamp((beat - prev.at_beat) / span, 0.0, 1.0) }
-            let t = match curr.motion { .Linear => u, _ => u * u * (3.0 - 2.0 * u) }
-            return (std.f64.clamp(prev.zoom + (curr.zoom - prev.zoom) * t, 0.01, 100.0), prev.pan_x + (curr.pan_x - prev.pan_x) * t, prev.pan_y + (curr.pan_y - prev.pan_y) * t)
-        }
-        prev = curr
-    }
-    let last = kfs[kfs.len() - 1]
-    (std.f64.clamp(last.zoom, 0.01, 100.0), last.pan_x, last.pan_y)
 }
 
 priv fn fill_rect_over(mut canvas: blooddotdemo.render.LinearCanvas, x0: i64, y0: i64, x1: i64, y1: i64, col: blooddotdemo.render.LinearRgba) {
@@ -181,7 +150,7 @@ priv fn draw_plate_content(mut canvas: blooddotdemo.render.LinearCanvas, store: 
 priv fn render_scene_into_canvas(mut canvas: blooddotdemo.render.LinearCanvas, session: DemoSession, scene: blooddotdemo.schema.Scene, local_ns: u64) {
     let w = canvas.width
     let h = canvas.height
-    let (core, edge, accent) = theme_palette(session.storyboard.theme)
+    let (core, edge, accent) = blooddotdemo.render.studio_theme_colours(session.storyboard.theme)
     let inv_w = if w <= 1 { 1.0 } else { 1.0 / (w - 1).to_f32() }
     let inv_h = if h <= 1 { 1.0 } else { 1.0 / (h - 1).to_f32() }
     for py in 0..h {
@@ -196,7 +165,7 @@ priv fn render_scene_into_canvas(mut canvas: blooddotdemo.render.LinearCanvas, s
     }
 
     let local_beat = (local_ns.to_f64() * session.storyboard.beat_grid.bpm) / NS_PER_MIN_F64
-    let (zoom, pan_x, pan_y) = evaluate_camera_at_beat(scene.camera, local_beat)
+    let (zoom, pan_x, pan_y, _) = blooddotdemo.eval_schema_camera_pose(scene.camera, local_beat)
     let wf = w.to_f64()
     let hf = h.to_f64()
     let stage_w = wf * 0.72 * zoom

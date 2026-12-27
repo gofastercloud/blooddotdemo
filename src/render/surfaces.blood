@@ -335,3 +335,26 @@ pub fn build_studio_surface(width: u64, height: u64, config: SurfaceConfig) -> L
     render_studio_surface(mut canvas, config)
     canvas
 }
+
+/// Returns `(core, edge, highlight_accent)` linear-light colours for a `schema.StudioTheme`.
+pub fn studio_theme_colours(
+    theme: blooddotdemo.schema.StudioTheme,
+) -> (LinearRgba, LinearRgba, LinearRgba) {
+    let p = match theme {
+        .Blood => studio_palette(.Blood),
+        .Catppuccin => studio_palette(.Catppuccin),
+        .Midnight => studio_palette(.Midnight),
+        .Sunset => studio_palette(.Sunset),
+        .Aurora => studio_palette(.Aurora),
+        .Minimal => studio_palette(.Minimal),
+    }
+    let highlight_accent = match theme {
+        .Blood => rgba_new(0.85, 0.14, 0.18, 1.0),
+        .Catppuccin => rgba_new(0.54, 0.44, 0.92, 1.0),
+        .Midnight => rgba_new(0.22, 0.56, 0.96, 1.0),
+        .Sunset => rgba_new(0.95, 0.45, 0.16, 1.0),
+        .Aurora => rgba_new(0.16, 0.84, 0.56, 1.0),
+        .Minimal => rgba_new(0.76, 0.78, 0.82, 1.0),
+    }
+    (p.core, p.edge, highlight_accent)
+}

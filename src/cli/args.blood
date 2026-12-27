@@ -408,8 +408,8 @@ priv fn parse_render_args(args: Vec<str>) -> Command fails { ParseArgsError } {
             i += 2
         } else if arg == "--preset" {
             let p = require_flag_value(args, i, "--preset")?
-            if p != "web" && p != "master" && p != "social-9x16" && p != "prores" {
-                fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)")
+            let _ = blooddotdemo.encode.DeliveryPreset.parse(p) catch {
+                _ => fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)"),
             }
             preset = .Some(p)
             i += 2
@@ -508,8 +508,8 @@ priv fn parse_demo_args(args: Vec<str>) -> Command fails { ParseArgsError } {
             i += 2
         } else if arg == "--preset" {
             let p = require_flag_value(args, i, "--preset")?
-            if p != "web" && p != "master" && p != "social-9x16" && p != "prores" {
-                fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)")
+            let _ = blooddotdemo.encode.DeliveryPreset.parse(p) catch {
+                _ => fail usage_error("unknown --preset \"${p}\" (expected web, master, social-9x16, or prores)"),
             }
             preset = .Some(p)
             i += 2
