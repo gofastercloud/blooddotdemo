@@ -461,3 +461,263 @@ test "render emits video, poster PNG, VTT/SRT captions atomically and refuses si
         assert(bad_dir.stderr.contains("traversal"))
     }
 }
+
+test "verify detects WCAG 2.3.1 flash violations from rapid highlight toggles" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        MockRvCaptureHost,
+        MockRvStdio,
+    } {
+        let sb = blooddotdemo.schema.Storyboard.default()
+        sb.title = .Some("Highlight Flash Test")
+        sb.theme = .Minimal
+        sb.canvas = blooddotdemo.schema.Canvas { width: 320, height: 180, fps: 10 }
+        sb.beat_grid = blooddotdemo.schema.BeatGrid { bpm: 120.0, time_signature: "4/4" }
+        sb.captions = blooddotdemo.schema.CaptionConfig.default()
+
+        // 120 bpm = 2 beats/sec. Toggle a large bright highlight on/off 4 times
+        // within 1.6 beats (0.8s) -> 4 opposing flash pairs in 1s (> 3 limit).
+        let hls: Vec<blooddotdemo.schema.Highlight> = [
+            blooddotdemo.schema.Highlight {
+                kind: .Spotlight,
+                x: 0.5,
+                y: 0.5,
+                width: 0.9,
+                height: 0.9,
+                label: .None,
+                at_beat: 0.2,
+                duration_beats: 0.15,
+            },
+            blooddotdemo.schema.Highlight {
+                kind: .Spotlight,
+                x: 0.5,
+                y: 0.5,
+                width: 0.9,
+                height: 0.9,
+                label: .None,
+                at_beat: 0.6,
+                duration_beats: 0.15,
+            },
+            blooddotdemo.schema.Highlight {
+                kind: .Spotlight,
+                x: 0.5,
+                y: 0.5,
+                width: 0.9,
+                height: 0.9,
+                label: .None,
+                at_beat: 1.0,
+                duration_beats: 0.15,
+            },
+            blooddotdemo.schema.Highlight {
+                kind: .Spotlight,
+                x: 0.5,
+                y: 0.5,
+                width: 0.9,
+                height: 0.9,
+                label: .None,
+                at_beat: 1.4,
+                duration_beats: 0.15,
+            },
+        ]
+
+        sb.scenes = [
+            blooddotdemo.schema.Scene {
+                id: .Some("flash_scene"),
+                kind: .Card {
+                    title: "Flash",
+                    subtitle: .None,
+                    badge: .None,
+                    body: .None,
+                },
+                duration_beats: 2.0,
+                stage: blooddotdemo.schema.StageConfig.default(),
+                camera: [],
+                blur: [],
+                highlights: hls,
+                cursor: [],
+                transition: blooddotdemo.schema.Transition.default(),
+                pip: .None,
+                narration: .None,
+            },
+        ]
+
+        let json = blooddotdemo.mcp.format_storyboard_pretty(sb)
+        std.sys.Fs.write("flash_hl.json", std.bytes.of_str(json))?
+
+        let res = run_cli(["verify", "flash_hl.json", "--json"])
+        assert(res.exit_code == 1)
+        let rep = blooddotdemo.verify.report_from_json(res.stdout.trim())?
+        assert(rep.status == "FAILED")
+        assert(rep.error_count > 0)
+        let saw_wcag = false
+        for i in 0..rep.defects.len() {
+            if rep.defects[i].kind == .WcagFlash {
+                saw_wcag = true
+            }
+        }
+        assert(saw_wcag)
+    }
+}
+
+test "verify detects WCAG 2.3.1 flash violations across rapid scene transitions" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        MockRvCaptureHost,
+        MockRvStdio,
+    } {
+        let sb = blooddotdemo.schema.Storyboard.default()
+        sb.title = .Some("Scene Transition Flash Test")
+        sb.theme = .Minimal
+        sb.canvas = blooddotdemo.schema.Canvas { width: 320, height: 180, fps: 20 }
+        sb.beat_grid = blooddotdemo.schema.BeatGrid { bpm: 120.0, time_signature: "4/4" }
+        sb.captions = blooddotdemo.schema.CaptionConfig.default()
+
+        // 10 alternating 0.15-beat scenes (75ms each = 0.75s total) alternating
+        // between dark zoomed-in slab and bright full-frame highlight (4 flash pairs < 1s).
+        let scenes: Vec<blooddotdemo.schema.Scene> = []
+        for i in 0..10 {
+            let bright = (i % 2) == 1
+            let hls: Vec<blooddotdemo.schema.Highlight> = if bright {
+                [
+                    blooddotdemo.schema.Highlight {
+                        kind: .Spotlight,
+                        x: 0.5,
+                        y: 0.5,
+                        width: 0.95,
+                        height: 0.95,
+                        label: .None,
+                        at_beat: 0.0,
+                        duration_beats: 0.15,
+                    },
+                ]
+            } else {
+                []
+            }
+            let cam: Vec<blooddotdemo.schema.CameraKeyframe> = if bright {
+                []
+            } else {
+                [
+                    blooddotdemo.schema.CameraKeyframe {
+                        at_beat: 0.0,
+                        zoom: 1.5,
+                        pan_x: 0.0,
+                        pan_y: 0.0,
+                        dolly: 0.0,
+                        motion: .Linear,
+                        stiffness: 180.0,
+                        damping: 22.0,
+                    },
+                ]
+            }
+            scenes.push(blooddotdemo.schema.Scene {
+                id: .Some("s_${i}"),
+                kind: .Card {
+                    title: "Scene ${i}",
+                    subtitle: .None,
+                    badge: .None,
+                    body: .None,
+                },
+                duration_beats: 0.15,
+                stage: blooddotdemo.schema.StageConfig.default(),
+                camera: cam,
+                blur: [],
+                highlights: hls,
+                cursor: [],
+                transition: blooddotdemo.schema.Transition { kind: .Cut, duration_beats: 0.0 },
+                pip: .None,
+                narration: .None,
+            })
+        }
+        sb.scenes = scenes
+
+        let json = blooddotdemo.mcp.format_storyboard_pretty(sb)
+        std.sys.Fs.write("flash_scenes.json", std.bytes.of_str(json))?
+
+        let res = run_cli(["verify", "flash_scenes.json", "--json"])
+        assert(res.exit_code == 1)
+        let rep = blooddotdemo.verify.report_from_json(res.stdout.trim())?
+        assert(rep.status == "FAILED")
+        let saw_wcag = false
+        for i in 0..rep.defects.len() {
+            if rep.defects[i].kind == .WcagFlash {
+                saw_wcag = true
+            }
+        }
+        assert(saw_wcag)
+    }
+}
+
+test "evaluate_frame_layout tracks luminance changes across zoom and dissolve transitions" {
+    let sb = blooddotdemo.schema.Storyboard.default()
+    sb.theme = .Aurora
+    sb.canvas = blooddotdemo.schema.Canvas { width: 320, height: 180, fps: 10 }
+    sb.beat_grid = blooddotdemo.schema.BeatGrid { bpm: 120.0, time_signature: "4/4" }
+    sb.scenes = [
+        blooddotdemo.schema.Scene {
+            id: .Some("dark"),
+            kind: .Card { title: "Dark", subtitle: .None, badge: .None, body: .None },
+            duration_beats: 2.0,
+            stage: blooddotdemo.schema.StageConfig.default(),
+            camera: [
+                blooddotdemo.schema.CameraKeyframe {
+                    at_beat: 0.0,
+                    zoom: 1.5,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    dolly: 0.0,
+                    motion: .Linear,
+                    stiffness: 180.0,
+                    damping: 22.0,
+                },
+            ],
+            blur: [],
+            highlights: [],
+            cursor: [],
+            transition: blooddotdemo.schema.Transition.default(),
+            pip: .None,
+            narration: .None,
+        },
+        blooddotdemo.schema.Scene {
+            id: .Some("bright"),
+            kind: .Card { title: "Bright", subtitle: .None, badge: .None, body: .None },
+            duration_beats: 2.0,
+            stage: blooddotdemo.schema.StageConfig.default(),
+            camera: [],
+            blur: [],
+            highlights: [
+                blooddotdemo.schema.Highlight {
+                    kind: .Spotlight,
+                    x: 0.5,
+                    y: 0.5,
+                    width: 0.9,
+                    height: 0.9,
+                    label: .None,
+                    at_beat: 0.0,
+                    duration_beats: 2.0,
+                },
+            ],
+            cursor: [],
+            transition: blooddotdemo.schema.Transition { kind: .Dissolve, duration_beats: 1.0 },
+            pip: .None,
+            narration: .None,
+        },
+    ]
+
+    let (tl, _) = build_storyboard_timeline(sb)
+    let (_, _, s_dark) = evaluate_frame_layout(sb, tl, 0, 0)
+    // Mid-dissolve at 1.25s (scene 1 starts at 1.0s, dissolve is 0.5s).
+    let (_, _, s_mid) = evaluate_frame_layout(sb, tl, 12, 1_250_000_000)
+    // Settled in bright scene at 1.7s.
+    let (_, _, s_bright) = evaluate_frame_layout(sb, tl, 17, 1_700_000_000)
+
+    assert(s_dark.luminance < s_mid.luminance)
+    assert(s_mid.luminance < s_bright.luminance)
+}

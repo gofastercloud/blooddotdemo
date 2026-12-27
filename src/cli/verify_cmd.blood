@@ -191,12 +191,138 @@ priv fn theme_colours(
     }
 }
 
+priv fn clipped_box_area(b: blooddotdemo.verify.BoxBounds, wf: f64, hf: f64) -> f64 {
+    let x0 = std.num.max(0.0, b.min_x)
+    let y0 = std.num.max(0.0, b.min_y)
+    let x1 = std.num.min(wf, b.max_x)
+    let y1 = std.num.min(hf, b.max_y)
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0
+    }
+    (x1 - x0) * (y1 - y0)
+}
+
+priv fn build_scene_boxes(
+    sc: blooddotdemo.schema.Scene,
+    scene_id: str,
+    wf: f64,
+    hf: f64,
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+    local_beat: f64,
+) -> Vec<blooddotdemo.verify.LayoutBox> {
+    let stage_w = wf * 0.72 * zoom
+    let stage_h = hf * 0.72 * zoom
+    let cx = wf * 0.5 - pan_x * wf * zoom
+    let cy = hf * 0.5 - pan_y * hf * zoom
+
+    let boxes: Vec<blooddotdemo.verify.LayoutBox> = [
+        blooddotdemo.verify.LayoutBox {
+            id: "${scene_id}.slab",
+            kind: .Slab,
+            parent_id: .None,
+            group_id: .Some(scene_id.clone()),
+            bounds: blooddotdemo.verify.BoxBounds { min_x: cx - stage_w * 0.5, min_y: cy - stage_h * 0.5, max_x: cx + stage_w * 0.5, max_y: cy + stage_h * 0.5 },
+        },
+    ]
+
+    for j in 0..sc.highlights.len() {
+        let hl = sc.highlights[j]
+        if local_beat >= hl.at_beat && local_beat <= hl.at_beat + hl.duration_beats {
+            let hx = hl.x * wf
+            let hy = hl.y * hf
+            let hw = hl.width * wf
+            let hh = hl.height * hf
+            let kind: blooddotdemo.verify.BoxKind = match hl.kind {
+                .Callout => .Callout,
+                _ => .Badge,
+            }
+            boxes.push(blooddotdemo.verify.LayoutBox {
+                id: "${scene_id}.highlight_${j}",
+                kind: kind,
+                parent_id: .Some("${scene_id}.slab"),
+                group_id: .Some(scene_id.clone()),
+                bounds: blooddotdemo.verify.BoxBounds { min_x: hx - hw * 0.5, min_y: hy - hh * 0.5, max_x: hx + hw * 0.5, max_y: hy + hh * 0.5 },
+            })
+        }
+    }
+    boxes
+}
+
+priv fn eval_scene_linear_rgb(
+    theme: blooddotdemo.schema.StudioTheme,
+    boxes: Vec<blooddotdemo.verify.LayoutBox>,
+    wf: f64,
+    hf: f64,
+) -> (f64, f64, f64) {
+    let viewport_area = wf * hf
+    if viewport_area <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+
+    let (core, edge, accent) = theme_colours(theme)
+    let bg_r = ((core.r + edge.r) * 0.5).to_f64()
+    let bg_g = ((core.g + edge.g) * 0.5).to_f64()
+    let bg_b = ((core.b + edge.b) * 0.5).to_f64()
+
+    let sum_r = bg_r * viewport_area
+    let sum_g = bg_g * viewport_area
+    let sum_b = bg_b * viewport_area
+
+    if !boxes.is_empty() {
+        let slab = boxes[0].bounds
+        let slab_area = clipped_box_area(slab, wf, hf)
+        let slab_r = 0.035
+        let slab_g = 0.04
+        let slab_b = 0.055
+        sum_r += (slab_r - bg_r) * slab_area
+        sum_g += (slab_g - bg_g) * slab_area
+        sum_b += (slab_b - bg_b) * slab_area
+
+        let bar_h = std.num.max(20.0, (slab.max_y - slab.min_y) / 8.0)
+        let bar_bounds = blooddotdemo.verify.BoxBounds {
+            min_x: slab.min_x + 12.0,
+            min_y: slab.min_y + 12.0,
+            max_x: slab.max_x - 12.0,
+            max_y: std.num.min(slab.max_y, slab.min_y + bar_h),
+        }
+        let bar_area = clipped_box_area(bar_bounds, wf, hf)
+        sum_r += (accent.r.to_f64() - slab_r) * bar_area
+        sum_g += (accent.g.to_f64() - slab_g) * bar_area
+        sum_b += (accent.b.to_f64() - slab_b) * bar_area
+
+        let hl_alpha = 0.35
+        let hl_inv = 1.0 - hl_alpha
+        for bi in 1..boxes.len() {
+            let hl_area = clipped_box_area(boxes[bi].bounds, wf, hf)
+            if hl_area > 0.0 {
+                let under_r = std.f64.clamp(sum_r / viewport_area, 0.0, 1.0)
+                let under_g = std.f64.clamp(sum_g / viewport_area, 0.0, 1.0)
+                let under_b = std.f64.clamp(sum_b / viewport_area, 0.0, 1.0)
+                let out_r = std.f64.clamp(accent.r.to_f64() + under_r * hl_inv, 0.0, 1.0)
+                let out_g = std.f64.clamp(accent.g.to_f64() + under_g * hl_inv, 0.0, 1.0)
+                let out_b = std.f64.clamp(accent.b.to_f64() + under_b * hl_inv, 0.0, 1.0)
+                sum_r += (out_r - under_r) * hl_area
+                sum_g += (out_g - under_g) * hl_area
+                sum_b += (out_b - under_b) * hl_area
+            }
+        }
+    }
+
+    (
+        std.f64.clamp(sum_r / viewport_area, 0.0, 1.0),
+        std.f64.clamp(sum_g / viewport_area, 0.0, 1.0),
+        std.f64.clamp(sum_b / viewport_area, 0.0, 1.0),
+    )
+}
+
 priv fn evaluate_frame_layout(
     sb: blooddotdemo.schema.Storyboard,
     tl: blooddotdemo.timeline.Timeline,
     frame_index: u64,
     t_ns: u64,
-) -> (blooddotdemo.verify.LayoutSnapshot, blooddotdemo.CameraState, f64) {
+) -> (blooddotdemo.verify.LayoutSnapshot, blooddotdemo.CameraState, blooddotdemo.verify.FrameLuminanceSample) {
     let sched = match try tl.evaluate(t_ns) {
         .Ok(s) => s,
         .Err(err) => match err {
@@ -221,89 +347,36 @@ priv fn evaluate_frame_layout(
     let vh = sb.canvas.height.to_u64()
     let wf = vw.to_f64()
     let hf = vh.to_f64()
-    let stage_w = wf * 0.72 * zoom
-    let stage_h = hf * 0.72 * zoom
-    let cx = wf * 0.5 - pan_x * wf * zoom
-    let cy = hf * 0.5 - pan_y * hf * zoom
-    let slab_min_x = cx - stage_w * 0.5
-    let slab_min_y = cy - stage_h * 0.5
-    let slab_max_x = cx + stage_w * 0.5
-    let slab_max_y = cy + stage_h * 0.5
+    let boxes = build_scene_boxes(sc, sched.active_scene, wf, hf, zoom, pan_x, pan_y, local_beat)
 
-    let boxes: Vec<blooddotdemo.verify.LayoutBox> = [
-        blooddotdemo.verify.LayoutBox {
-            id: "${sched.active_scene}.slab",
-            kind: .Slab,
-            parent_id: .None,
-            group_id: .Some(sched.active_scene.clone()),
-            bounds: blooddotdemo.verify.BoxBounds {
-                min_x: slab_min_x,
-                min_y: slab_min_y,
-                max_x: slab_max_x,
-                max_y: slab_max_y,
-            },
-        },
-    ]
-
-    for j in 0..sc.highlights.len() {
-        let hl = sc.highlights[j]
-        let end_beat = hl.at_beat + hl.duration_beats
-        if local_beat >= hl.at_beat && local_beat <= end_beat {
-            let hx = hl.x * wf
-            let hy = hl.y * hf
-            let hw = hl.width * wf
-            let hh = hl.height * hf
-            let kind: blooddotdemo.verify.BoxKind = match hl.kind {
-                .Callout => .Callout,
-                _ => .Badge,
-            }
-            boxes.push(blooddotdemo.verify.LayoutBox {
-                id: "${sched.active_scene}.highlight_${j}",
-                kind: kind,
-                parent_id: .Some("${sched.active_scene}.slab"),
-                group_id: .Some(sched.active_scene.clone()),
-                bounds: blooddotdemo.verify.BoxBounds {
-                    min_x: hx - hw * 0.5,
-                    min_y: hy - hh * 0.5,
-                    max_x: hx + hw * 0.5,
-                    max_y: hy + hh * 0.5,
-                },
-            })
+    let (r, g, b) = eval_scene_linear_rgb(sb.theme, boxes, wf, hf)
+    if sched.transition is .Some(tr) {
+        if scene_idx > 0 {
+            let prev_sc = sb.scenes[scene_idx - 1]
+            let prev_beat = prev_sc.duration_beats
+            let (pz, ppx, ppy) = eval_camera(prev_sc.camera, prev_beat)
+            let prev_boxes = build_scene_boxes(prev_sc, tr.from_scene, wf, hf, pz, ppx, ppy, prev_beat)
+            let (pr, pg, pb) = eval_scene_linear_rgb(sb.theme, prev_boxes, wf, hf)
+            let p = std.f64.clamp(tr.progress, 0.0, 1.0)
+            let inv_p = 1.0 - p
+            r = pr * inv_p + r * p
+            g = pg * inv_p + g * p
+            b = pb * inv_p + b * p
         }
     }
 
     let snap = blooddotdemo.verify.LayoutSnapshot {
-        frame_index: frame_index,
-        t_ns: t_ns,
-        viewport_w: vw,
-        viewport_h: vh,
-        scene_id: sched.active_scene,
-        boxes: boxes,
-        visual_hash: .None,
+        frame_index: frame_index, t_ns: t_ns, viewport_w: vw, viewport_h: vh,
+        scene_id: sched.active_scene, boxes: boxes, visual_hash: .None,
     }
     let cam = blooddotdemo.CameraState {
-        pan_x: pan_x,
-        pan_y: pan_y,
-        zoom: zoom,
-        dolly: 0.0,
-        tilt_x: sc.stage.tilt_x_deg,
-        tilt_y: sc.stage.tilt_y_deg,
-        focus_depth: 1.0,
-        vx: 0.0,
-        vy: 0.0,
-        vzoom: 0.0,
-        vdolly: 0.0,
-        angular_vx: 0.0,
-        angular_vy: 0.0,
-        linear_speed: 0.0,
-        angular_speed: 0.0,
+        pan_x: pan_x, pan_y: pan_y, zoom: zoom, dolly: 0.0,
+        tilt_x: sc.stage.tilt_x_deg, tilt_y: sc.stage.tilt_y_deg, focus_depth: 1.0,
+        vx: 0.0, vy: 0.0, vzoom: 0.0, vdolly: 0.0,
+        angular_vx: 0.0, angular_vy: 0.0, linear_speed: 0.0, angular_speed: 0.0,
     }
-    let (core, edge, _) = theme_colours(sb.theme)
-    let avg_r = ((core.r + edge.r) * 0.5).to_f64()
-    let avg_g = ((core.g + edge.g) * 0.5).to_f64()
-    let avg_b = ((core.b + edge.b) * 0.5).to_f64()
-    let lum = blooddotdemo.verify.relative_luminance_linear(avg_r, avg_g, avg_b)
-    (snap, cam, lum)
+    let lum_sample = blooddotdemo.verify.FrameLuminanceSample.from_linear(frame_index, t_ns, r, g, b)
+    (snap, cam, lum_sample)
 }
 
 priv fn blend_over(dst: blooddotdemo.render.LinearRgba, src: blooddotdemo.render.LinearRgba) -> blooddotdemo.render.LinearRgba {
@@ -422,9 +495,9 @@ pub fn run_verify(path: str, json: bool) -> Output needs { std.sys.Fs } {
     let lums: Vec<blooddotdemo.verify.FrameLuminanceSample> = Vec.with_capacity(total_frames)
     for f in 0..total_frames {
         let t_ns = (f * 1_000_000_000) / fps
-        let (snap, _, lum) = evaluate_frame_layout(sb, tl, f, t_ns)
+        let (snap, _, lum_sample) = evaluate_frame_layout(sb, tl, f, t_ns)
         snapshots.push(snap)
-        lums.push(blooddotdemo.verify.FrameLuminanceSample.from_luminance(f, t_ns, lum))
+        lums.push(lum_sample)
     }
 
     let report = blooddotdemo.verify.verify_frames(
