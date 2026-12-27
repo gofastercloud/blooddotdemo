@@ -179,3 +179,38 @@ test "render_stills writes keyframe and contact-sheet PNGs and enforces OutputRo
         assert(res is .Some(_))
     }
 }
+
+test "inspect_frame handles off-screen camera pan bounds without integer wraparound panic" {
+    let pan_cases: Vec<(f64, f64)> = [
+        (2.0, 0.0),
+        (0.0, 2.0),
+        (-2.0, -2.0),
+        (1.0e308, -1.0e308),
+    ]
+    for i in 0..pan_cases.len() {
+        let (px, py) = pan_cases[i]
+        let sb_raw = "{\"schema\":\"blood.demo/v2\",\"title\":\"Pan Clamp\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"beat_grid\":{\"bpm\":120.0},\"scenes\":[{\"id\":\"panned\",\"kind\":{\"type\":\"card\",\"title\":\"Offscreen\"},\"duration_beats\":4.0,\"camera\":[{\"at_beat\":0.0,\"zoom\":1.0,\"pan_x\":${px},\"pan_y\":${py}}]}]}"
+        let sb_enc = std.json.encode(sb_raw)
+        let res = handle_inspect_frame_pure(make_inspect_ctx("inspect_frame", "{\"storyboard_json\":${sb_enc},\"at\":\"f0\",\"pick\":\"160,90\"}", .None))?
+        let doc = std.json.Value.parse(res.structured_content_json ?? "")?
+        assert(doc.get("pick")?.get("srgb")?.get("a")?.as_u64() == .Some(255))
+    }
+}
+
+test "verify_frames enforces schema bounds on safe_title_margin_ratio and max_defects" {
+    let sb_enc = std.json.encode(clean_storyboard_json())
+
+    let neg_margin = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":-0.1}", .None))
+    assert(neg_margin is .Err(_))
+    let high_margin = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.6}", .None))
+    assert(high_margin is .Err(_))
+    let zero_defects = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"max_defects\":0}", .None))
+    assert(zero_defects is .Err(_))
+    let high_defects = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"max_defects\":65}", .None))
+    assert(high_defects is .Err(_))
+
+    let ok_min = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.0,\"max_defects\":1}", .None))
+    assert(ok_min is .Ok(_))
+    let ok_max = handle_verify_frames_pure(make_inspect_ctx("verify_frames", "{\"storyboard_json\":${sb_enc},\"safe_title_margin_ratio\":0.5,\"max_defects\":64}", .None))
+    assert(ok_max is .Ok(_))
+}

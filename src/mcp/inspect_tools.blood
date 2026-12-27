@@ -93,9 +93,21 @@ priv fn parse_verify_frames_args(arguments_json: str) -> VerifyFramesArgs fails 
         let k = keys[i]; let v = values[i]
         if k == "storyboard_json" && !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) }
         else if k == "path" && !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) }
-        else if k == "safe_title_margin_ratio" && !(v is .Null) { cfg.safe_title_margin_ratio = expect_f64_arg(v, "safe_title_margin_ratio")? }
+        else if k == "safe_title_margin_ratio" && !(v is .Null) {
+            let ratio = expect_f64_arg(v, "safe_title_margin_ratio")?
+            if !std.f64.is_finite(ratio) || ratio < 0.0 || ratio > 0.5 {
+                fail invalid_params("safe_title_margin_ratio must be between 0.0 and 0.5")
+            }
+            cfg.safe_title_margin_ratio = ratio
+        }
         else if k == "dead_air_threshold_ns" && !(v is .Null) { cfg.dead_air_threshold_ns = expect_u64_arg(v, "dead_air_threshold_ns")? }
-        else if k == "max_defects" && !(v is .Null) { cfg.max_defects = expect_u64_arg(v, "max_defects")? }
+        else if k == "max_defects" && !(v is .Null) {
+            let limit = expect_u64_arg(v, "max_defects")?
+            if limit < 1 || limit > 64 {
+                fail invalid_params("max_defects must be between 1 and 64")
+            }
+            cfg.max_defects = limit
+        }
         else if k != "storyboard_json" && k != "path" && k != "safe_title_margin_ratio" && k != "dead_air_threshold_ns" && k != "max_defects" {
             fail invalid_params("unknown argument: ${k}")
         }
@@ -281,6 +293,19 @@ priv fn eval_frame_luminance(sb: blooddotdemo.schema.Storyboard, frame_index: u6
     )
 }
 
+priv fn finite_or(val: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(val) { val } else { fallback }
+}
+
+priv fn clamp_px_coord(val: f64, limit: u64) -> u64 {
+    if !std.f64.is_finite(val) {
+        return if val > 0.0 { limit } else { 0 }
+    }
+    let lim_i = limit.to_i64()
+    let clamped_f = std.f64.clamp(std.f64.round(val), 0.0, limit.to_f64())
+    std.num.clamp(clamped_f.to_i64(), 0, lim_i).to_u64()
+}
+
 priv fn render_storyboard_canvas(sb: blooddotdemo.schema.Storyboard, tl: blooddotdemo.timeline.Timeline, t_ns: u64) -> std.Result<blooddotdemo.render.LinearCanvas, str> {
     let w = sb.canvas.width.to_u64(); let h = sb.canvas.height.to_u64()
     if w == 0 || h == 0 { return .Err("canvas dimensions must be positive") }
@@ -299,17 +324,22 @@ priv fn render_storyboard_canvas(sb: blooddotdemo.schema.Storyboard, tl: blooddo
         }
     }
     let sc = sb.scenes[sched.scene_index]
-    let (zoom, pan_x, pan_y, _) = eval_camera_pose(sc.camera, (sched.local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64)
+    let (raw_zoom, raw_pan_x, raw_pan_y, _) = eval_camera_pose(sc.camera, (sched.local_ns.to_f64() * sb.beat_grid.bpm) / NS_PER_MIN_F64)
+    let zoom = std.f64.clamp(finite_or(raw_zoom, 1.0), 0.01, 100.0)
+    let pan_x = finite_or(raw_pan_x, 0.0)
+    let pan_y = finite_or(raw_pan_y, 0.0)
     let wf = w.to_f64(); let hf = h.to_f64()
     let sw = wf * 0.72 * zoom; let sh = hf * 0.72 * zoom
     let cx = wf * 0.5 - pan_x * wf * zoom; let cy = hf * 0.5 - pan_y * hf * zoom
-    let x0 = std.num.max(0, std.f64.round(cx - sw * 0.5).to_i64()).to_u64()
-    let y0 = std.num.max(0, std.f64.round(cy - sh * 0.5).to_i64()).to_u64()
-    let x1 = std.num.min(w.to_i64(), std.f64.round(cx + sw * 0.5).to_i64()).to_u64()
-    let y1 = std.num.min(h.to_i64(), std.f64.round(cy + sh * 0.5).to_i64()).to_u64()
-    for py in y0..y1 {
-        let row = py * w; let col = if py < y0 + std.num.max(2, (y1 - y0) / 10) { accent } else { lin_rgba(0.05, 0.06, 0.08, 1.0) }
-        for px in x0..x1 { pixels[row + px] = col }
+    let x0 = clamp_px_coord(cx - sw * 0.5, w)
+    let y0 = clamp_px_coord(cy - sh * 0.5, h)
+    let x1 = clamp_px_coord(cx + sw * 0.5, w)
+    let y1 = clamp_px_coord(cy + sh * 0.5, h)
+    if x0 < x1 && y0 < y1 {
+        for py in y0..y1 {
+            let row = py * w; let col = if py < y0 + std.num.max(2, (y1 - y0) / 10) { accent } else { lin_rgba(0.05, 0.06, 0.08, 1.0) }
+            for px in x0..x1 { pixels[row + px] = col }
+        }
     }
     .Ok(blooddotdemo.render.LinearCanvas { width: w, height: h, pixels })
 }
