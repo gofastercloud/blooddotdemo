@@ -1,0 +1,601 @@
+/// Deterministic native Blood throughput benchmark suite for `blood.demo`.
+///
+/// Targets the flagship 1080p60 showcase (`examples/hero-launch.json`) with
+/// fixed seeds and reproducible workloads, measuring:
+/// 1. Frame rasterisation throughput (FPS and ms/frame)
+/// 2. Zero-render `src/verify` latency (ms)
+/// 3. Procedural audio DSP + BS.1770-4 mastering time (ms)
+/// 4. End-to-end 1080p60 render time (s and realtime multiplier)
+///
+/// All monotonic clock instrumentation (`std.time.Timer`) is isolated strictly
+/// to this harness; engine frame evaluation remains pure (`t_ns -> Frame`).
+namespace blooddotdemo.bench
+
+priv const BENCH_SCHEMA: str = "blood.demo.bench/v1"
+priv const BLOOD_VERSION: str = "0.0.23"
+priv const DEFAULT_STORYBOARD_PATH: str = "examples/hero-launch.json"
+priv const FRAME_SEED: u64 = 1
+priv const AUDIO_SEED: u64 = 0x424c_4f4f_445f_4445
+priv const NS_PER_MS_F64: f64 = 1_000_000.0
+priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
+priv const NS_PER_MIN_F64: f64 = 60_000_000_000.0
+
+priv const DEFAULT_WARMUP_ITERS: u64 = 1
+priv const DEFAULT_RASTER_ITERS: u64 = 5
+priv const DEFAULT_VERIFY_ITERS: u64 = 7
+priv const DEFAULT_AUDIO_ITERS: u64 = 5
+priv const DEFAULT_E2E_ITERS: u64 = 3
+priv const DEFAULT_RASTER_SAMPLE_FRAMES: u64 = 60
+
+@derive(Eq)
+priv struct BenchFailure {
+    pub message: str,
+}
+
+@derive(Eq)
+priv struct SuiteConfig {
+    pub storyboard_path: str,
+    pub json: bool,
+    pub warmup_iters: u64,
+    pub raster_iters: u64,
+    pub verify_iters: u64,
+    pub audio_iters: u64,
+    pub e2e_iters: u64,
+    pub raster_sample_frames: u64,
+    pub out_dir: Option<str>,
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct TimingStats {
+    pub iterations: u64,
+    pub warmup_iterations: u64,
+    pub median_ms: f64,
+    pub p95_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+}
+
+@derive(Eq, std.Json)
+priv struct RasterMetric {
+    pub frames_per_iter: u64,
+    pub width: u32,
+    pub height: u32,
+    pub median_fps: f64,
+    pub p95_fps: f64,
+    pub median_ms_per_frame: f64,
+    pub p95_ms_per_frame: f64,
+    pub timing: TimingStats,
+}
+
+@derive(Eq, std.Json)
+priv struct VerifyMetric {
+    pub total_frames: u64,
+    pub status: str,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub timing: TimingStats,
+}
+
+@derive(Eq, std.Json)
+priv struct AudioMetric {
+    pub duration_ms: f64,
+    pub sample_rate_hz: u32,
+    pub audio_frames: u64,
+    pub integrated_lufs: f64,
+    pub timing: TimingStats,
+}
+
+@derive(Eq, std.Json)
+priv struct EndToEndMetric {
+    pub total_frames: u64,
+    pub fps: u32,
+    pub duration_s: f64,
+    pub encoder_backend: str,
+    pub output_bytes: u64,
+    pub median_s: f64,
+    pub p95_s: f64,
+    pub median_realtime_x: f64,
+    pub p95_realtime_x: f64,
+    pub timing: TimingStats,
+}
+
+@derive(Eq, std.Json)
+priv struct SuiteReport {
+    pub schema: str,
+    pub blood_version: str,
+    pub engine_version: str,
+    pub storyboard_path: str,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub canvas_fps: u32,
+    pub total_frames: u64,
+    pub frame_seed: u64,
+    pub audio_seed: u64,
+    pub rasterisation: RasterMetric,
+    pub verify: VerifyMetric,
+    pub audio: AudioMetric,
+    pub end_to_end: EndToEndMetric,
+}
+
+@derive(Copy)
+priv struct CountingSink {
+    pub frames: u64,
+    pub checksum: u64,
+}
+
+impl blooddotdemo.encode.FrameSink<u64> for CountingSink {
+    fn push_frame(mut sink: Self, _frame_index: u64, move frame: u64) -> std.Result<(), str> {
+        sink.frames += 1
+        sink.checksum ^= frame
+        .Ok(())
+    }
+
+    fn on_progress(mut _sink: Self, _progress: blooddotdemo.encode.RasterProgress) {}
+}
+
+priv layer NullBenchMuxProcess: blooddotdemo.encode.MuxProcess needs { std.sys.Fs } {
+    fn run_pass(
+        pass_name: str,
+        _program: str,
+        _args: Vec<str>,
+        frames: Vec<blooddotdemo.encode.RawFrame>,
+        output_path: str,
+    ) -> u64 fails { blooddotdemo.encode.MuxError } {
+        let checksum: u64 = 0
+        for i in 0..frames.len() {
+            if !frames[i].bytes.is_empty() {
+                checksum ^= frames[i].bytes[0].to_u64() + i
+            }
+        }
+        let payload = "BENCH_NULL_MUX:${pass_name}:frames=${frames.len()}:csum=${checksum}"
+        let bytes = std.bytes.of_str(payload)
+        std.sys.Fs.write_atomic(output_path, bytes.view_of()) catch {
+            e => fail .IoFailure { operation: "null_mux_write", message: e.kind.message() },
+        }
+        bytes.len()
+    }
+}
+
+priv fn default_config() -> SuiteConfig {
+    SuiteConfig {
+        storyboard_path: DEFAULT_STORYBOARD_PATH,
+        json: false,
+        warmup_iters: DEFAULT_WARMUP_ITERS,
+        raster_iters: DEFAULT_RASTER_ITERS,
+        verify_iters: DEFAULT_VERIFY_ITERS,
+        audio_iters: DEFAULT_AUDIO_ITERS,
+        e2e_iters: DEFAULT_E2E_ITERS,
+        raster_sample_frames: DEFAULT_RASTER_SAMPLE_FRAMES,
+        out_dir: .None,
+    }
+}
+
+priv fn format_usage() -> str {
+    "blood-demo bench — deterministic native Blood throughput benchmark suite\n\nUsage:\n  blood run --release blooddotdemo.bench.main -- [--json] [--storyboard <path>] [--out-dir <dir>] [--warmup <n>] [--iters <n>]\n"
+}
+
+priv fn parse_u64_flag(args: Vec<str>, idx: u64, flag: str) -> u64 fails { BenchFailure } {
+    if idx + 1 >= args.len() {
+        fail BenchFailure { message: "missing value for ${flag}" }
+    }
+    let val = std.num.parse_u64(args[idx + 1]) catch {
+        _ => fail BenchFailure { message: "invalid integer for ${flag}: \"${args[idx + 1]}\"" },
+    }
+    if val == 0 {
+        fail BenchFailure { message: "${flag} must be >= 1" }
+    }
+    val
+}
+
+priv fn parse_args(args: Vec<str>) -> Option<SuiteConfig> fails { BenchFailure } {
+    let cfg = default_config()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .None
+        } else if arg == "--json" {
+            cfg.json = true
+        } else if arg == "--storyboard" {
+            if i + 1 >= args.len() { fail BenchFailure { message: "missing value for --storyboard" } }
+            cfg.storyboard_path = args[i + 1].clone()
+            i += 1
+        } else if arg == "--out-dir" {
+            if i + 1 >= args.len() { fail BenchFailure { message: "missing value for --out-dir" } }
+            cfg.out_dir = .Some(args[i + 1].clone())
+            i += 1
+        } else if arg == "--warmup" {
+            if i + 1 >= args.len() { fail BenchFailure { message: "missing value for --warmup" } }
+            let w = std.num.parse_u64(args[i + 1]) catch {
+                _ => fail BenchFailure { message: "invalid integer for --warmup" },
+            }
+            cfg.warmup_iters = w
+            i += 1
+        } else if arg == "--iters" {
+            let n = parse_u64_flag(args, i, "--iters")?
+            cfg.raster_iters = n
+            cfg.verify_iters = n
+            cfg.audio_iters = n
+            cfg.e2e_iters = n
+            i += 1
+        } else {
+            fail BenchFailure { message: "unknown flag: ${arg}" }
+        }
+        i += 1
+    }
+    .Some(cfg)
+}
+
+priv fn round_3(v: f64) -> f64 {
+    std.f64.round(v * 1000.0) / 1000.0
+}
+
+priv fn compute_timing_stats(samples_ns: Vec<u64>, warmup_iters: u64) -> TimingStats fails { BenchFailure } {
+    if samples_ns.is_empty() {
+        fail BenchFailure { message: "cannot compute timing statistics over zero samples" }
+    }
+    let sorted = samples_ns.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let median_ns = if n % 2 == 1 {
+        sorted[n / 2].to_f64()
+    } else {
+        (sorted[n / 2 - 1].to_f64() + sorted[n / 2].to_f64()) / 2.0
+    }
+    let p95_rank = (n * 95 + 99) / 100
+    let p95_idx = if p95_rank == 0 { 0 } else { std.num.min(n - 1, p95_rank - 1) }
+    TimingStats {
+        iterations: n,
+        warmup_iterations: warmup_iters,
+        median_ms: round_3(median_ns / NS_PER_MS_F64),
+        p95_ms: round_3(sorted[p95_idx].to_f64() / NS_PER_MS_F64),
+        min_ms: round_3(sorted[0].to_f64() / NS_PER_MS_F64),
+        max_ms: round_3(sorted[n - 1].to_f64() / NS_PER_MS_F64),
+    }
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000.0).to_i64()
+    let sign = if scaled < 0 { "-" } else { "" }
+    let abs_s = if scaled < 0 { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_s / 1000
+    let frac = abs_s % 1000
+    let frac_str = if frac < 10 { "00${frac}" } else if frac < 100 { "0${frac}" } else { "${frac}" }
+    "${sign}${whole}.${frac_str}"
+}
+
+priv fn bench_rasterisation(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    total_frames: u64,
+    sample_frames: u64,
+    warmup_iters: u64,
+    iters: u64,
+) -> RasterMetric needs { std.sys.Clock, std.tasks.Tasks } fails { BenchFailure } {
+    let frames_per_iter = std.num.max(1, std.num.min(sample_frames, total_frames))
+    let fps = sb.canvas.fps
+    let stride = std.num.max(1, total_frames / frames_per_iter)
+    let raster_cfg = blooddotdemo.encode.RasterConfig {
+        total_frames: frames_per_iter, fps: fps, worker_count: 4, max_in_flight: 8,
+    }
+    let samples_ns: Vec<u64> = []
+    let total_runs = warmup_iters + iters
+    for run in 0..total_runs {
+        let timer = std.time.Timer.start()
+        let sink = CountingSink { frames: 0, checksum: FRAME_SEED }
+        let _ = blooddotdemo.encode.rasterise_frames<u64, CountingSink>(
+            raster_cfg,
+            |sample_idx, _sample_t_ns| {
+                let target_idx = std.num.min(total_frames - 1, sample_idx * stride)
+                let t_ns = match try blooddotdemo.encode.frame_timestamp_ns(target_idx, fps) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("invalid frame timestamp"),
+                }
+                let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, target_idx, t_ns) {
+                    .Ok(c) => c,
+                    .Err(msg) => return .Err(msg),
+                }
+                let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
+                let px_len = graded.pixels.len()
+                let sample_byte = if px_len > 0 { graded.pixels[0].to_u64() } else { 0 }
+                .Ok(px_len ^ sample_byte ^ target_idx)
+            },
+            mut sink,
+        ) catch {
+            _ => fail BenchFailure { message: "frame rasterisation benchmark failed" },
+        }
+        let elapsed = timer.elapsed_ns()
+        if run >= warmup_iters { samples_ns.push(elapsed) }
+    }
+    let timing = compute_timing_stats(samples_ns, warmup_iters)?
+    let f_count = frames_per_iter.to_f64()
+    let median_ms_per_frame = if timing.median_ms > 0.0 { timing.median_ms / f_count } else { 0.0 }
+    let p95_ms_per_frame = if timing.p95_ms > 0.0 { timing.p95_ms / f_count } else { 0.0 }
+    let median_fps = if median_ms_per_frame > 0.0 { 1000.0 / median_ms_per_frame } else { 0.0 }
+    let p95_fps = if p95_ms_per_frame > 0.0 { 1000.0 / p95_ms_per_frame } else { 0.0 }
+    RasterMetric {
+        frames_per_iter: frames_per_iter, width: sb.canvas.width, height: sb.canvas.height,
+        median_fps: round_3(median_fps), p95_fps: round_3(p95_fps),
+        median_ms_per_frame: round_3(median_ms_per_frame), p95_ms_per_frame: round_3(p95_ms_per_frame),
+        timing: timing,
+    }
+}
+
+priv fn bench_verify(
+    sb: blooddotdemo.schema.Storyboard,
+    warmup_iters: u64,
+    iters: u64,
+) -> VerifyMetric needs { std.sys.Clock } fails { BenchFailure } {
+    let samples_ns: Vec<u64> = []
+    let last_status = "CLEAN"
+    let last_total: u64 = 0
+    let last_errors: u64 = 0
+    let last_warnings: u64 = 0
+    let total_runs = warmup_iters + iters
+    for run in 0..total_runs {
+        let timer = std.time.Timer.start()
+        let report = blooddotdemo.verify.verify_storyboard_frames(sb)
+        let elapsed = timer.elapsed_ns()
+        last_status = report.status.clone()
+        last_total = report.total_frames
+        last_errors = report.error_count
+        last_warnings = report.warning_count
+        if run >= warmup_iters { samples_ns.push(elapsed) }
+    }
+    let timing = compute_timing_stats(samples_ns, warmup_iters)?
+    VerifyMetric {
+        total_frames: last_total, status: last_status,
+        error_count: last_errors, warning_count: last_warnings, timing: timing,
+    }
+}
+
+priv fn bench_audio_dsp_master(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    warmup_iters: u64,
+    iters: u64,
+) -> (AudioMetric, blooddotdemo.StereoBuffer) needs { std.sys.Clock } fails { BenchFailure } {
+    let total_ns = tl.total_duration_ns()
+    if total_ns == 0 {
+        fail BenchFailure { message: "storyboard timeline duration must be positive" }
+    }
+    let samples_ns: Vec<u64> = []
+    let last_audio_frames: u64 = 0
+    let last_buf = blooddotdemo.StereoBuffer { sample_rate: .Hz48000, frames: 0, left: [], right: [] }
+    let total_runs = warmup_iters + iters
+    for run in 0..total_runs {
+        let timer = std.time.Timer.start()
+        let mastered = blooddotdemo.synthesise_demo_audio(sb, tl, AUDIO_SEED) catch {
+            e => fail BenchFailure { message: e.message },
+        }
+        let elapsed = timer.elapsed_ns()
+        last_audio_frames = mastered.frames
+        last_buf = mastered
+        if run >= warmup_iters { samples_ns.push(elapsed) }
+    }
+    let timing = compute_timing_stats(samples_ns, warmup_iters)?
+    let metric = AudioMetric {
+        duration_ms: round_3(total_ns.to_f64() / NS_PER_MS_F64),
+        sample_rate_hz: 48_000, audio_frames: last_audio_frames,
+        integrated_lufs: sb.audio.lufs_target, timing: timing,
+    }
+    (metric, last_buf)
+}
+
+priv fn resolve_codec_for_bench(
+    caps: blooddotdemo.encode.EncoderCapabilities,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> (blooddotdemo.encode.CodecPlan, str, bool) fails { BenchFailure } {
+    if caps.ffmpeg_available {
+        match try blooddotdemo.encode.resolve_codec_plan(.Master, caps, false) {
+            .Ok(plan) => {
+                plan.spec.width = width
+                plan.spec.height = height
+                plan.spec.fps = fps
+                return (plan, "ffmpeg", true)
+            },
+            .Err(_) => (),
+        }
+    }
+    let fallback_caps = blooddotdemo.encode.EncoderCapabilities {
+        ffmpeg_available: true, h264_videotoolbox: false, hevc_videotoolbox: false,
+        prores_videotoolbox: false, libx264: true, libvpx_vp9: false, libaom_av1: false,
+    }
+    let plan = blooddotdemo.encode.resolve_codec_plan(.Master, fallback_caps, false) catch {
+        _ => fail BenchFailure { message: "failed to resolve fallback codec plan" },
+    }
+    plan.spec.width = width
+    plan.spec.height = height
+    plan.spec.fps = fps
+    (plan, "null-mux-fallback", false)
+}
+
+priv fn bench_end_to_end_with_service(
+    sb: blooddotdemo.schema.Storyboard,
+    tl: blooddotdemo.timeline.Timeline,
+    total_frames: u64,
+    move audio: blooddotdemo.StereoBuffer,
+    codec_plan: blooddotdemo.encode.CodecPlan,
+    backend_label: str,
+    out_dir: str,
+    warmup_iters: u64,
+    iters: u64,
+) -> EndToEndMetric needs { blooddotdemo.encode.MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { BenchFailure } {
+    let captions = blooddotdemo.encode.extract_caption_cues(sb, tl)
+    let plan = blooddotdemo.encode.RenderPlan {
+        codec: codec_plan.clone(),
+        frame_spec: blooddotdemo.encode.FrameSpec {
+            width: sb.canvas.width, height: sb.canvas.height, fps: sb.canvas.fps,
+            pixel_format: .Rgba8, seed: FRAME_SEED,
+        },
+        total_frames: total_frames, worker_count: 4, max_in_flight: 8, audio: audio,
+        peak_lufs: sb.audio.lufs_target, captions: captions,
+        export_vtt: sb.captions.enabled && sb.captions.export_vtt,
+        export_srt: sb.captions.enabled && sb.captions.export_srt,
+    }
+    let req = blooddotdemo.encode.BundleRequest {
+        plan: plan, output_dir: out_dir.clone(), bundle_name: "bench-hero-launch",
+        poster_time_ns: .None, overwrite: true, emit_poster: true,
+        stage_tag: "stage", recovery_tag: "clot-recovery",
+    }
+    let samples_ns: Vec<u64> = []
+    let last_bytes: u64 = 0
+    let total_runs = warmup_iters + iters
+    for run in 0..total_runs {
+        let timer = std.time.Timer.start()
+        let tel = blooddotdemo.encode.render_bundle_with_service_and_fn(
+            req,
+            |frame_index, t_ns| {
+                let canvas = match blooddotdemo.verify.render_storyboard_canvas(sb, tl, frame_index, t_ns) {
+                    .Ok(c) => c,
+                    .Err(msg) => return .Err(msg),
+                }
+                let graded = blooddotdemo.render.grade_canvas(canvas, .Agx, .BlueNoise)
+                .Ok(blooddotdemo.encode.RawFrame {
+                    frame_index: frame_index, timestamp_ns: t_ns,
+                    width: graded.width.to_u32(), height: graded.height.to_u32(),
+                    pixel_format: .Rgba8, bytes: graded.pixels,
+                })
+            },
+        ) catch {
+            e => fail BenchFailure { message: blooddotdemo.encode.format_pipeline_error(e, "--overwrite") },
+        }
+        let elapsed = timer.elapsed_ns()
+        last_bytes = tel.output_bytes
+        if run >= warmup_iters { samples_ns.push(elapsed) }
+    }
+    let timing = compute_timing_stats(samples_ns, warmup_iters)?
+    let duration_s = tl.total_duration_ns().to_f64() / NS_PER_SEC_F64
+    let median_s = timing.median_ms / 1000.0
+    let p95_s = timing.p95_ms / 1000.0
+    let median_rt = if median_s > 0.0 { duration_s / median_s } else { 0.0 }
+    let p95_rt = if p95_s > 0.0 { duration_s / p95_s } else { 0.0 }
+    EndToEndMetric {
+        total_frames: total_frames, fps: sb.canvas.fps, duration_s: round_3(duration_s),
+        encoder_backend: backend_label.clone(), output_bytes: last_bytes,
+        median_s: round_3(median_s), p95_s: round_3(p95_s),
+        median_realtime_x: round_3(median_rt), p95_realtime_x: round_3(p95_rt),
+        timing: timing,
+    }
+}
+
+priv fn format_table(r: SuiteReport) -> str {
+    let out = "blood.demo benchmark suite (${r.schema})\n"
+    out.push("blood: ${r.blood_version} | engine: ${r.engine_version} | storyboard: ${r.storyboard_path}\n")
+    out.push("canvas: ${r.canvas_width}x${r.canvas_height} @ ${r.canvas_fps} fps (${r.total_frames} frames) | seeds: frame=${r.frame_seed}, audio=${r.audio_seed}\n\n")
+    out.push("Metric                                  | Median           | p95              | Details\n")
+    out.push("----------------------------------------|------------------|------------------|----------------------------------------\n")
+    out.push("Frame rasterisation throughput          | ${format_f64_3(r.rasterisation.median_fps)} FPS | ${format_f64_3(r.rasterisation.p95_fps)} FPS | ${format_f64_3(r.rasterisation.median_ms_per_frame)} ms/frame (p95 ${format_f64_3(r.rasterisation.p95_ms_per_frame)} ms/f, ${r.rasterisation.frames_per_iter}f x ${r.rasterisation.timing.iterations})\n")
+    out.push("Zero-render src/verify latency          | ${format_f64_3(r.verify.timing.median_ms)} ms   | ${format_f64_3(r.verify.timing.p95_ms)} ms   | ${r.verify.status} (${r.verify.total_frames} frames, ${r.verify.timing.iterations} iters)\n")
+    out.push("Procedural audio DSP + BS.1770-4 master | ${format_f64_3(r.audio.timing.median_ms)} ms   | ${format_f64_3(r.audio.timing.p95_ms)} ms   | ${format_f64_3(r.audio.integrated_lufs)} LUFS (${r.audio.sample_rate_hz} Hz, ${r.audio.timing.iterations} iters)\n")
+    out.push("End-to-end 1080p60 render               | ${format_f64_3(r.end_to_end.median_s)} s     | ${format_f64_3(r.end_to_end.p95_s)} s     | ${format_f64_3(r.end_to_end.median_realtime_x)}x realtime (p95 ${format_f64_3(r.end_to_end.p95_realtime_x)}x, ${r.end_to_end.encoder_backend})\n")
+    out
+}
+
+priv fn resolve_bench_out_dir(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { BenchFailure } {
+    let raw = match explicit {
+        .Some(d) => d,
+        .None => {
+            let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            std.path.join_in(std.path.host_flavor(), tmp, "blood-demo-bench")
+        },
+    }
+    std.sys.Fs.make_dir_all(raw) catch {
+        e => fail BenchFailure { message: "failed to create benchmark output directory \"${raw}\": ${e.kind.message()}" },
+    }
+    blooddotdemo.encode.canonicalise_output_dir(raw) catch {
+        _ => fail BenchFailure { message: "failed to canonicalise benchmark output directory \"${raw}\"" },
+    }
+}
+
+priv fn run_suite(
+    cfg: SuiteConfig,
+    sb: blooddotdemo.schema.Storyboard,
+    caps: blooddotdemo.encode.EncoderCapabilities,
+    out_dir: str,
+) -> SuiteReport needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BenchFailure } {
+    let (tl, total_frames) = blooddotdemo.verify.build_storyboard_timeline(sb)
+    let raster = bench_rasterisation(
+        sb, tl, total_frames, cfg.raster_sample_frames, cfg.warmup_iters, cfg.raster_iters,
+    )?
+    let verify = bench_verify(sb, cfg.warmup_iters, cfg.verify_iters)?
+    let (audio_metric, audio_buf) = bench_audio_dsp_master(sb, tl, cfg.warmup_iters, cfg.audio_iters)?
+    let (codec_plan, backend_label, use_system_mux) = resolve_codec_for_bench(
+        caps, sb.canvas.width, sb.canvas.height, sb.canvas.fps,
+    )?
+    let e2e = if use_system_mux {
+        provide { blooddotdemo.encode.SystemMuxProcess } {
+            bench_end_to_end_with_service(
+                sb, tl, total_frames, move audio_buf, codec_plan, backend_label,
+                out_dir, cfg.warmup_iters, cfg.e2e_iters,
+            )?
+        }
+    } else {
+        provide { NullBenchMuxProcess } {
+            bench_end_to_end_with_service(
+                sb, tl, total_frames, move audio_buf, codec_plan, backend_label,
+                out_dir, cfg.warmup_iters, cfg.e2e_iters,
+            )?
+        }
+    }
+    SuiteReport {
+        schema: BENCH_SCHEMA, blood_version: BLOOD_VERSION,
+        engine_version: blooddotdemo.cli.version_string(),
+        storyboard_path: cfg.storyboard_path.clone(),
+        canvas_width: sb.canvas.width, canvas_height: sb.canvas.height,
+        canvas_fps: sb.canvas.fps, total_frames: total_frames,
+        frame_seed: FRAME_SEED, audio_seed: AUDIO_SEED,
+        rasterisation: raster, verify: verify, audio: audio_metric, end_to_end: e2e,
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks } {
+        let cfg_opt = parse_args(std.os.args()) catch {
+            e => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
+                return 2
+            },
+        }
+        let .Some(cfg) = cfg_opt else {
+            std.sys.Stdio.write_out(std.bytes.of_str(format_usage()))?
+            return 0
+        }
+        let raw = std.sys.Fs.read_text(cfg.storyboard_path) catch {
+            _ => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to read storyboard: ${cfg.storyboard_path}\n"))?
+                return 1
+            },
+        }
+        let sb = blooddotdemo.schema.load_storyboard(raw) catch {
+            _ => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("failed to parse storyboard: ${cfg.storyboard_path}\n"))?
+                return 1
+            },
+        }
+        let out_dir = resolve_bench_out_dir(cfg.out_dir) catch {
+            e => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
+                return 1
+            },
+        }
+        let caps = blooddotdemo.encode.probe_encoders()
+        let report = run_suite(cfg, sb, caps, out_dir) catch {
+            e => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("${e.message}\n"))?
+                return 1
+            },
+        }
+        if cfg.json {
+            let pretty = std.json.format_pretty(std.json.encode(report)) catch {
+                std.json.Bad { .. } => std.json.encode(report),
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("${pretty}\n"))?
+        } else {
+            std.sys.Stdio.write_out(std.bytes.of_str(format_table(report)))?
+        }
+        0
+    }
+}

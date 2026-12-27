@@ -52,6 +52,51 @@ blood lint
 blood test
 blood build blooddotdemo.main -o target/blood-demo
 ./target/blood-demo doctor
+./target/blood-demo demo --out blood-demo-launch.mp4
+```
+
+`blood-demo demo --out blood-demo-launch.mp4` runs zero-render `src/verify` preflight, synthesises beat-synced procedural foley mastered to `-14.0 LUFS`, emits `.vtt`/`.srt` caption sidecars and a poster PNG, and renders the flagship 1080p60 showcase atomically without overwriting existing files unless `--force` is passed.
+
+## MCP Tool Reference (`blood-demo mcp`)
+
+`blood-demo mcp` exposes 13 deterministic tools over stdio JSON-RPC 2.0 (`2025-11-25` and `2026-07-28`), confining all file writes to `--output-dir` and desktop capture to explicit `--allow-window` / `--allow-app` allowlists:
+
+| Tool | Purpose | Key Parameters |
+|---|---|---|
+| `check_environment` | Report Blood engine version, host platform, video encoders, CDP Chromium readiness, and ScreenCaptureKit permission state | _(none)_ |
+| `list_presets` | Return canonical studio surfaces, camera curves, device mockups, foley kits, typing cadences, caption styles, and delivery presets | `category` (`all`, `studio_surfaces`, `camera_curves`, `device_mockups`, `foley_kits`, `typing_cadences`, `caption_styles`, `delivery_presets`) |
+| `validate_storyboard` | Validate a `blood.demo/v2` or `demo-builder/v1` storyboard and return structured schema/semantic diagnostics | `storyboard_json` or `path` |
+| `scaffold_storyboard` | Generate a valid `blood.demo/v2` starter storyboard, optionally writing atomically inside `--output-dir` | `template` (`launch-teaser`, `saas-walkthrough`, `cli-showcase`, `vertical-reel`), `title`, `theme`, `output_path`, `overwrite` |
+| `verify_frames` | Run zero-render layout, pacing, transition, and WCAG 2.3.1 flash verification across all frames | `storyboard_json` or `path`, `safe_title_margin_ratio`, `dead_air_threshold_ns`, `max_defects` |
+| `inspect_frame` | Inspect a deterministic frame by selector with bounding boxes, beat/scene metadata, camera telemetry, and optional pixel sampling | `storyboard_json` or `path`, `at` (`fN`, `1.5s`, `1500ms`, `MM:SS.mmm`), `pick` (`x,y`), `tone_map` |
+| `render_stills` | Render a deterministic keyframe PNG still or tiled contact sheet PNG inside `--output-dir` | `storyboard_json` or `path`, `output_path`, `at`, `sheet`, `columns`, `overwrite`, `include_png`, `tone_map` |
+| `plan_media` | Plan deterministic SHA-256 narration and music manifests inside `--output-dir` without embedded credentials | `storyboard_json` or `path`, `cache_dir`, `narration_model`, `narration_voice`, `narration_speed`, `music_model`, `music_prompt`, `music_duration_sec`, `output_path`, `overwrite` |
+| `render_demo` | Render a storyboard into an MP4 (and optional WebM) movie with poster PNG and `.vtt`/`.srt` sidecars inside `--output-dir` | `storyboard_json` or `path`, `bundle_name`, `preset` (`web`, `master`, `social-9x16`, `prores`), `include_webm`, `overwrite`, `emit_poster`, `export_vtt`, `export_srt`, `tone_map`, `poster_at` |
+| `session_open` | Open a stateful in-memory storyboard editing session | `storyboard_json` or `path` |
+| `session_set` | Atomically mutate a typed dotted field path on an active session (returns `revision` and `undo_depth`) | `session_id`, `path`, `value` |
+| `session_undo` | Undo the most recent mutation on an active storyboard editing session | `session_id` |
+| `session_render` | Render a deterministic session frame or crop with dirty-tile telemetry and optional base64 PNG preview | `session_id`, `at`, `include_preview`, `crop` (`x`, `y`, `w`, `h`), `crop_to_dirty` |
+
+## Benchmark Numbers
+
+Measured with the native Blood benchmark suite ([bench/suite.blood](bench/suite.blood)) targeting the flagship 1080p60 showcase ([examples/hero-launch.json](examples/hero-launch.json): `1920x1080 @ 60 fps`, `600` frames / `10.0 s`, fixed seeds `frame_seed=1`, `audio_seed=4777280506601358405`):
+
+- **Toolchain:** Blood `0.0.23` (`#d1b78d0b`, `--release`)
+- **Platform:** `macos` `arm64` (`arm64-apple-darwin`, Apple Silicon)
+- **Encoder:** `ffmpeg` (`h264_videotoolbox` / `libx264`, `2,071,801` bytes MP4 output)
+
+| Metric | Median | p95 | Workload & Configuration |
+|---|---:|---:|---|
+| Frame rasterisation throughput | **8.374 FPS** (`119.412 ms/frame`) | **7.538 FPS** (`132.660 ms/frame`) | `60` strided `1920x1080` frames/iter, `4` workers, `1` warmup + `5` measured iters |
+| Zero-render `src/verify` latency | **0.077 ms** | **0.106 ms** | Full `600`-frame `CLEAN` check (`0` errors, `0` warnings), `1` warmup + `7` measured iters |
+| Procedural audio DSP + BS.1770-4 mastering | **104.437 ms** | **126.944 ms** | `10,000.0 ms` (`480,000` stereo frames @ `48,000 Hz`, `-14.0 LUFS`), `1` warmup + `5` measured iters |
+| End-to-end 1080p60 render | **103.625 s** (`0.097x realtime`) | **105.010 s** (`0.095x realtime`) | Full `600`-frame `1080p60` pipeline + `ffmpeg` muxing + poster/captions, `1` warmup + `3` measured iters |
+
+Reproduce locally:
+
+```sh
+blood run --release blooddotdemo.bench.main
+blood run --release blooddotdemo.bench.main -- --json
 ```
 
 ## Inspiration & Ecosystem
