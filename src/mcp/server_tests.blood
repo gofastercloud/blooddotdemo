@@ -1,0 +1,411 @@
+/// Deterministic unit and stdio round-trip tests for the native Blood MCP
+/// JSON-RPC 2.0 server (`src/mcp/server.blood`).
+namespace blooddotdemo.mcp
+
+priv fn test_server_info() -> ServerInfo {
+    ServerInfo {
+        name: "blood-demo-test",
+        version: "0.1.0",
+        instructions: "Test MCP server",
+    }
+}
+
+priv layer TestMcpDispatch: Dispatch needs { std.sys.Fs, std.sys.Stdio } {
+    fn call_tool(ctx: ToolCallContext) -> ToolCallResult fails { RpcError } {
+        if ctx.progress_token is .Some(tok) {
+            emit_progress(tok, 1.0, .Some(1.0), .Some("done")) catch {
+                e => fail RpcError { code: JSONRPC_INTERNAL_ERROR, message: e.kind.message() },
+            }
+        }
+        let bytes = std.bytes.of_str(ctx.arguments_json)
+        let src = bytes.view_of()
+        let cur = std.json.Cursor.new(src)
+        let msg = cur.str_or("message", "empty") catch {
+            std.json.Bad => fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "invalid arguments" },
+        }
+        if ctx.output_root is .Some(root) {
+            let rel_opt = cur.opt_str("write_rel") catch { std.json.Bad => .None }
+            if rel_opt is .Some(rel) {
+                let written = root.write_text_atomic(rel, msg, false) catch {
+                    e => fail RpcError { code: JSONRPC_INVALID_PARAMS, message: ConfinementError.message(e) },
+                }
+                return ToolCallResult {
+                    content: [ToolContent.text("wrote ${written}")],
+                    is_error: false,
+                    structured_content_json: .Some("{\"ok\":true}"),
+                }
+            }
+        }
+        ToolCallResult {
+            content: [ToolContent.text("echo:${msg}")],
+            is_error: false,
+            structured_content_json: .None,
+        }
+    }
+
+    fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
+        ResourceContent {
+            uri: uri.clone(),
+            mime_type: "application/json",
+            text: .Some("{\"schema\":\"blood.demo/v2\"}"),
+            blob_base64: .None,
+        }
+    }
+
+    fn get_prompt(name: str, args_json: str) -> PromptResult fails { RpcError } {
+        let bytes = std.bytes.of_str(args_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let topic = cur.str_or("topic", "launch") catch {
+            std.json.Bad => fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "invalid prompt arguments" },
+        }
+        PromptResult {
+            description: "Demo prompt",
+            messages: [PromptMessage { role: "user", content_text: "Write demo for ${topic}" }],
+        }
+    }
+}
+
+priv fn pure_echo_handler(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    let tok = ctx.progress_token ?? "none"
+    .Ok(ToolCallResult {
+        content: [ToolContent.text("pure:${ctx.name}:${tok}:${ctx.arguments_json}")],
+        is_error: false,
+        structured_content_json: .None,
+    })
+}
+
+priv fn pure_failing_tool_handler(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
+    .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "tool failed:${ctx.name}" })
+}
+
+priv fn pure_resource_handler(uri: str) -> std.Result<ResourceContent, RpcError> {
+    .Ok(ResourceContent {
+        uri: uri.clone(),
+        mime_type: "application/json",
+        text: .Some("{\"schema\":\"blood.demo/v2\"}"),
+        blob_base64: .None,
+    })
+}
+
+priv fn pure_failing_resource_handler(uri: str) -> std.Result<ResourceContent, RpcError> {
+    .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "resource failed:${uri}" })
+}
+
+priv fn pure_prompt_handler(args_json: str) -> std.Result<PromptResult, RpcError> {
+    .Ok(PromptResult {
+        description: "Demo prompt",
+        messages: [PromptMessage { role: "user", content_text: args_json.clone() }],
+    })
+}
+
+priv fn pure_failing_prompt_handler(args_json: str) -> std.Result<PromptResult, RpcError> {
+    .Err(RpcError { code: JSONRPC_INVALID_PARAMS, message: "prompt failed:${args_json}" })
+}
+
+priv fn make_configured_server(out_root: Option<OutputRoot>) -> McpServer {
+    let srv = McpServer.new(test_server_info(), out_root)
+    srv.register_tool(
+        echo_confined_spec(),
+        pure_echo_handler,
+    )
+    srv.register_resource(
+        ResourceSpec {
+            uri: "blood-demo://schema/v2",
+            name: "v2 Schema",
+            description: "Storyboard schema",
+            mime_type: "application/json",
+        },
+        pure_resource_handler,
+    )
+    srv.register_prompt(
+        PromptSpec {
+            name: "writer_brief",
+            description: "Generates a writer brief",
+            arguments: [PromptArgument { name: "topic", description: "Product topic", required: true }],
+        },
+        pure_prompt_handler,
+    )
+    srv
+}
+
+priv fn echo_confined_spec() -> ToolSpec {
+    ToolSpec {
+        name: "echo_confined",
+        description: "Echoes a message and optionally writes a confined file",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}",
+    }
+}
+
+priv fn parse_json_val(resp: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(resp)?
+}
+
+test "McpServer negotiates 2025-11-25 initialize and notifications/initialized" {
+    provide { std.sys.Host } {
+        let srv = make_configured_server(.None)
+        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+        let init_resp = srv.handle_line(init_req) ?? ""
+        assert(!init_resp.is_empty())
+        assert(srv.negotiated_era == .Legacy20251125)
+        assert(srv.negotiated_version == MCP_PROTOCOL_LEGACY)
+        assert(!srv.initialized)
+
+        let val = parse_json_val(init_resp)?
+        assert(val.get("id")?.as_u64() == .Some(1))
+        let result = val.get("result")?
+        assert(result.get("protocolVersion")?.as_str() == .Some("2025-11-25"))
+        let sinfo = result.get("serverInfo")?
+        assert(sinfo.get("name")?.as_str() == .Some("blood-demo-test"))
+
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert(srv.handle_line(notif) is .None)
+        assert(srv.initialized)
+    }
+}
+
+test "McpServer negotiates 2026-07-28 server/discover with manifests" {
+    provide { std.sys.Host } {
+        let srv = make_configured_server(.None)
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":\"disc-1\",\"method\":\"server/discover\"}"
+        let resp = srv.handle_line(req) ?? ""
+        assert(!resp.is_empty())
+        assert(srv.negotiated_era == .Modern20260728)
+        assert(srv.negotiated_version == MCP_PROTOCOL_MODERN)
+        assert(srv.initialized)
+
+        let val = parse_json_val(resp)?
+        assert(val.get("id")?.as_str() == .Some("disc-1"))
+        let result = val.get("result")?
+        assert(result.get("protocolVersion")?.as_str() == .Some("2026-07-28"))
+        assert(result.get("tools")?.is_array())
+        assert(result.get("resources")?.is_array())
+        assert(result.get("prompts")?.is_array())
+    }
+}
+
+test "McpServer handles malformed JSON-RPC requests and invalid params fail-closed" {
+    provide { std.sys.Host } {
+        let srv = make_configured_server(.None)
+
+        // Blank lines are ignored.
+        assert(srv.handle_line("   \t  ") is .None)
+
+        // Malformed JSON -> -32700 Parse error.
+        let r_parse = srv.handle_line("{bad json") ?? ""
+        assert(parse_json_val(r_parse)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_PARSE_ERROR))
+
+        // Non-object -> -32600 Invalid Request.
+        let r_arr = srv.handle_line("[1,2,3]") ?? ""
+        assert(parse_json_val(r_arr)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_REQUEST))
+
+        // Wrong jsonrpc version -> -32600 echoing id.
+        let r_ver = srv.handle_line("{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"ping\"}") ?? ""
+        let v_ver = parse_json_val(r_ver)?
+        assert(v_ver.get("id")?.as_u64() == .Some(9))
+        assert(v_ver.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_REQUEST))
+
+        // Invalid id type -> -32600.
+        let r_id = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"ping\"}") ?? ""
+        assert(parse_json_val(r_id)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_REQUEST))
+
+        // Unknown method -> -32601.
+        let r_meth = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no/such\"}") ?? ""
+        assert(parse_json_val(r_meth)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_METHOD_NOT_FOUND))
+
+        // Missing required tool name / unknown tool / missing resource uri -> -32602.
+        let r_tp = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{}}") ?? ""
+        assert(parse_json_val(r_tp)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        let r_tu = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"missing\"}}") ?? ""
+        assert(parse_json_val(r_tu)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+        let r_rr = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"nope\"}}") ?? ""
+        assert(parse_json_val(r_rr)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+    }
+}
+
+priv fn check_stdio_roundtrip_in(root: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, ConfinementError } {
+    let out_dir = "${root}/mcp_out"
+    std.sys.Fs.make_dir_all(out_dir)?
+    let confined = OutputRoot.new(out_dir)?
+    let srv = make_configured_server(.Some(confined.clone()))
+
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_confined\",\"arguments\":{\"message\":\"hello\",\"write_rel\":\"sub/out.txt\"},\"_meta\":{\"progressToken\":\"tok-1\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_confined\",\"arguments\":{\"message\":\"evil\",\"write_rel\":\"../escape.txt\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://schema/v2\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"prompts/list\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer_brief\",\"arguments\":{\"topic\":\"blood\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"tok-1\",\"progress\":0.5,\"total\":1.0,\"message\":\"halfway\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":4,\"reason\":\"user_abort\"}}\n")
+
+    std.sys.Stdio.Capture.feed_text(transcript.to_str()?)
+    provide { TestMcpDispatch } {
+        srv.run_stdio_with_dispatch()?
+    }
+
+    let stdout_str = std.sys.Stdio.Capture.stdout_text()?
+    let lines = stdout_str.lines()
+    // 9 requests + 1 progress notification emitted by echo_confined = 10 lines.
+    assert(lines.len() == 10)
+
+    // Line 0: server/discover
+    assert(parse_json_val(lines[0])?.get("result")?.get("protocolVersion")?.as_str() == .Some("2026-07-28"))
+    // Line 1: ping
+    assert(parse_json_val(lines[1])?.get("id")?.as_u64() == .Some(2))
+    // Line 3: progress notification emitted during tools/call id=4
+    assert(parse_json_val(lines[3])?.get("method")?.as_str() == .Some("notifications/progress"))
+    // Line 4: tools/call id=4 succeeded & wrote confined file
+    let call_ok = parse_json_val(lines[4])?
+    assert(call_ok.get("id")?.as_u64() == .Some(4))
+    assert(call_ok.get("result")?.get("isError")?.as_bool() == .Some(false))
+    let written_bytes = confined.read_bytes_confined("sub/out.txt", 1024)?
+    assert(written_bytes.to_str()? == "hello")
+
+    // Line 5: tools/call id=5 rejected traversal escape
+    let call_esc = parse_json_val(lines[5])?
+    assert(call_esc.get("id")?.as_u64() == .Some(5))
+    assert(call_esc.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+
+    // Line 7: resources/read id=7
+    let res_read = parse_json_val(lines[7])?
+    assert(res_read.get("id")?.as_u64() == .Some(7))
+    assert(res_read.get("result")?.get("contents")?.is_array())
+
+    // Line 9: prompts/get id=9
+    let prompt_get = parse_json_val(lines[9])?
+    assert(prompt_get.get("id")?.as_u64() == .Some(9))
+    assert(prompt_get.get("result")?.get("description")?.as_str() == .Some("Demo prompt"))
+
+    // Notifications recorded cleanly without emitting responses.
+    assert(srv.progress_log.len() == 1)
+    assert(srv.progress_log[0].progress_token == "tok-1")
+    assert(srv.cancelled_requests.len() == 1)
+    assert(srv.cancelled_requests[0].request_id == "4")
+}
+
+test "McpServer.run_stdio_with_dispatch round-trips tools, resources, prompts, notifications, and confinement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-stdio-")?
+        let root_path = tmp.path().clone()
+        let res: Option<()> = provide { std.sys.Stdio.Capture } {
+            try check_stdio_roundtrip_in(root_path)
+        }
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+test "McpServer.handle_line exercises PureRegistryDispatch for tools, resources, prompts, and errors" {
+    provide { std.sys.Host } {
+        let srv = make_configured_server(.None)
+        srv.register_tool(
+            ToolSpec {
+                name: "failing_tool",
+                description: "Always fails",
+                input_schema_json: "{\"type\":\"object\"}",
+            },
+            pure_failing_tool_handler,
+        )
+        srv.register_resource(
+            ResourceSpec {
+                uri: "blood-demo://broken",
+                name: "Broken",
+                description: "Always fails",
+                mime_type: "text/plain",
+            },
+            pure_failing_resource_handler,
+        )
+        srv.register_prompt(
+            PromptSpec {
+                name: "failing_prompt",
+                description: "Always fails",
+                arguments: [],
+            },
+            pure_failing_prompt_handler,
+        )
+
+        // PureRegistryDispatch.call_tool success (with arguments and progressToken)
+        let r_tool_ok = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_confined\",\"arguments\":{\"message\":\"hi\"},\"_meta\":{\"progressToken\":\"p-9\"}}}") ?? ""
+        let v_tool_ok = parse_json_val(r_tool_ok)?
+        assert(v_tool_ok.get("id")?.as_u64() == .Some(10))
+        let content_arr = v_tool_ok.get("result")?.get("content")?
+        assert(content_arr.at(0)?.get("text")?.as_str() == .Some("pure:echo_confined:p-9:{\"message\":\"hi\"}"))
+
+        // PureRegistryDispatch.call_tool error propagation
+        let r_tool_err = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"failing_tool\"}}") ?? ""
+        let v_tool_err = parse_json_val(r_tool_err)?
+        assert(v_tool_err.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INTERNAL_ERROR))
+        assert(v_tool_err.get("error")?.get("message")?.as_str() == .Some("tool failed:failing_tool"))
+
+        // PureRegistryDispatch.read_resource success and error propagation
+        let r_res_ok = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://schema/v2\"}}") ?? ""
+        let v_res_ok = parse_json_val(r_res_ok)?
+        assert(v_res_ok.get("result")?.get("contents")?.at(0)?.get("text")?.as_str() == .Some("{\"schema\":\"blood.demo/v2\"}"))
+
+        let r_res_err = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://broken\"}}") ?? ""
+        assert(parse_json_val(r_res_err)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INTERNAL_ERROR))
+
+        // PureRegistryDispatch.get_prompt success and error propagation
+        let r_prompt_ok = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer_brief\",\"arguments\":{\"topic\":\"mcp\"}}}") ?? ""
+        let v_prompt_ok = parse_json_val(r_prompt_ok)?
+        assert(v_prompt_ok.get("result")?.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() == .Some("{\"topic\":\"mcp\"}"))
+
+        let r_prompt_err = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"prompts/get\",\"params\":{\"name\":\"failing_prompt\",\"arguments\":{\"bad\":1}}}") ?? ""
+        assert(parse_json_val(r_prompt_err)?.get("error")?.get("code")?.as_i64() == .Some(JSONRPC_INVALID_PARAMS))
+    }
+}
+
+priv fn check_pure_run_stdio() needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let srv = make_configured_server(.None)
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_confined\",\"arguments\":{\"message\":\"pure\"}}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood-demo://schema/v2\"}}\n")
+    transcript.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"writer_brief\",\"arguments\":{\"topic\":\"stdio\"}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(transcript.to_str()?)
+    srv.run_stdio()?
+
+    assert(srv.negotiated_era == .Legacy20251125)
+    assert(srv.negotiated_version == MCP_PROTOCOL_LEGACY)
+    assert(srv.initialized)
+
+    let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+    assert(lines.len() == 4)
+    assert(parse_json_val(lines[0])?.get("result")?.get("protocolVersion")?.as_str() == .Some(MCP_PROTOCOL_LEGACY))
+    assert(parse_json_val(lines[1])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() == .Some("pure:echo_confined:none:{\"message\":\"pure\"}"))
+    assert(parse_json_val(lines[2])?.get("result")?.get("contents")?.at(0)?.get("uri")?.as_str() == .Some("blood-demo://schema/v2"))
+    assert(parse_json_val(lines[3])?.get("result")?.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() == .Some("{\"topic\":\"stdio\"}"))
+}
+
+test "McpServer.run_stdio dispatches end-to-end through PureRegistryDispatch" {
+    provide { std.sys.Host } {
+        let res: Option<()> = provide { std.sys.Stdio.Capture } {
+            try check_pure_run_stdio()
+        }
+        assert(res is .Some(_))
+    }
+}
+
+test "McpServer initialize handles modern version and missing params" {
+    provide { std.sys.Host } {
+        let srv_modern = make_configured_server(.None)
+        let r_mod = srv_modern.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-07-28\"}}") ?? ""
+        assert(srv_modern.negotiated_era == .Modern20260728)
+        assert(srv_modern.negotiated_version == MCP_PROTOCOL_MODERN)
+        assert(!srv_modern.initialized)
+        assert(parse_json_val(r_mod)?.get("result")?.get("protocolVersion")?.as_str() == .Some(MCP_PROTOCOL_MODERN))
+
+        let srv_bare = make_configured_server(.None)
+        let r_bare = srv_bare.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}") ?? ""
+        assert(srv_bare.negotiated_era == .Legacy20251125)
+        assert(srv_bare.negotiated_version == MCP_PROTOCOL_LEGACY)
+        assert(parse_json_val(r_bare)?.get("result")?.get("protocolVersion")?.as_str() == .Some(MCP_PROTOCOL_LEGACY))
+    }
+}
