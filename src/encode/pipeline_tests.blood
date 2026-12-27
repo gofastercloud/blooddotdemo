@@ -1,0 +1,250 @@
+/// Unit tests for poster PNG emission, caption formatting, and end-to-end
+/// encode pipeline orchestration (`src/encode/pipeline.blood`).
+namespace blooddotdemo.encode
+
+priv fn test_codec_plan() -> CodecPlan {
+    let spec = PresetSpec {
+        preset: .Web,
+        width: 8,
+        height: 4,
+        fps: 30,
+        bit_depth: 8,
+        pixel_format: "yuv420p",
+        container_ext: ".mp4",
+        faststart: true,
+        max_bytes: WEB_MAX_BYTES,
+        audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+        audio_codec: "aac",
+        audio_bitrate_kbps: 128,
+        video_bitrate_kbps: 2500,
+        crf: 24,
+    }
+    let primary = CodecInvocation {
+        program: "ffmpeg",
+        codec: "libx264",
+        hardware_accelerated: false,
+        container_ext: ".mp4",
+        pixel_format: "yuv420p",
+        audio_codec: "aac",
+        audio_sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+        faststart: true,
+        args: ["-c:v", "libx264"],
+    }
+    CodecPlan {
+        preset: .Web,
+        spec: spec,
+        primary: primary,
+        webm: .None,
+    }
+}
+
+priv fn test_audio(frames: u64) -> blooddotdemo.StereoBuffer {
+    blooddotdemo.StereoBuffer {
+        sample_rate: .Hz48000,
+        frames: frames,
+        left: Vec.filled(frames, 0.125),
+        right: Vec.filled(frames, -0.125),
+    }
+}
+
+priv fn test_plan(total_frames: u64) -> RenderPlan {
+    RenderPlan {
+        codec: test_codec_plan(),
+        frame_spec: FrameSpec {
+            width: 8,
+            height: 4,
+            fps: 30,
+            pixel_format: .Rgba8,
+            seed: 42,
+        },
+        total_frames: total_frames,
+        worker_count: 2,
+        max_in_flight: 4,
+        audio: test_audio(4800),
+        peak_lufs: -14.0,
+        captions: [
+            CaptionCue { start_ns: 0, end_ns: 1_250_000_000, text: "Hello blood.demo" },
+            CaptionCue { start_ns: 1_500_000_000, end_ns: 3_000_000_000, text: "Pure-function render" },
+        ],
+        export_vtt: true,
+        export_srt: true,
+    }
+}
+
+priv layer MockMuxProcess: MuxProcess needs { std.sys.Fs } {
+    fn run_pass(
+        pass_name: str,
+        _program: str,
+        _args: Vec<str>,
+        frames: Vec<RawFrame>,
+        output_path: str,
+    ) -> u64 fails { MuxError } {
+        let payload = "MUXED:${pass_name}:frames=${frames.len()}"
+        let bytes = std.bytes.of_str(payload)
+        std.sys.Fs.write_atomic(output_path, bytes.view_of()) catch {
+            e => fail .IoFailure { operation: "mock_mux_write", message: e.kind.message() },
+        }
+        bytes.len()
+    }
+}
+
+priv fn read_u32_be(bytes: Vec<u8>, off: u64) -> u32 {
+    ((bytes[off].to_u32() << 24)
+        | (bytes[off + 1].to_u32() << 16)
+        | (bytes[off + 2].to_u32() << 8)
+        | bytes[off + 3].to_u32())
+}
+
+priv fn check_poster_png(root: str) needs { std.sys.Fs } fails { std.sys.IoError, PipelineError } {
+    let plan = test_plan(6)
+    let poster_a = "${root}/poster_a.png"
+    let poster_b = "${root}/poster_b.png"
+
+    let bytes_a = render_poster_png(plan, 100_000_000, poster_a)?
+    let bytes_b = render_poster_png(plan, 100_000_000, poster_b)?
+    assert(bytes_a > 40)
+    assert(bytes_a == bytes_b)
+
+    let raw_a = std.sys.Fs.read(poster_a)?
+    let raw_b = std.sys.Fs.read(poster_b)?
+    assert(raw_a.len() == raw_b.len())
+    for i in 0..raw_a.len() {
+        assert(raw_a[i] == raw_b[i])
+    }
+
+    // Verify PNG magic signature and IHDR dimensions (8x4).
+    assert(raw_a[0] == 137 && raw_a[1] == 80 && raw_a[2] == 78 && raw_a[3] == 71)
+    assert(raw_a[4] == 13 && raw_a[5] == 10 && raw_a[6] == 26 && raw_a[7] == 10)
+    assert(read_u32_be(raw_a, 16) == 8)
+    assert(read_u32_be(raw_a, 20) == 4)
+
+    // Verify dimension mismatch fails closed.
+    let bad_plan = RenderPlan {
+        codec: test_codec_plan(),
+        frame_spec: FrameSpec {
+            width: 16,
+            height: 4,
+            fps: 30,
+            pixel_format: .Rgba8,
+            seed: 1,
+        },
+        total_frames: 2,
+        worker_count: 1,
+        max_in_flight: 2,
+        audio: test_audio(4800),
+        peak_lufs: -14.0,
+        captions: [],
+        export_vtt: false,
+        export_srt: false,
+    }
+    let bad_res = try render_poster_png(bad_plan, 0, "${root}/bad.png")
+    assert(bad_res is .Err(.InvalidFrame { .. }))
+}
+
+test "render_poster_png emits deterministic valid RGBA PNG at poster_time_ns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-poster-")?
+        let res: Option<()> = try check_poster_png(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+test "format_webvtt and format_srt produce valid sidecars and reject inverted cues" {
+    let cues: Vec<CaptionCue> = [
+        CaptionCue { start_ns: 0, end_ns: 1_250_000_000, text: "First line" },
+        CaptionCue { start_ns: 62_005_000_000, end_ns: 65_500_000_000, text: "Second line" },
+    ]
+    let vtt = format_webvtt(cues)?
+    assert(vtt.starts_with("WEBVTT\n\n"))
+    assert(vtt.contains("00:00:00.000 --> 00:00:01.250\nFirst line\n\n"))
+    assert(vtt.contains("00:01:02.005 --> 00:01:05.500\nSecond line\n\n"))
+
+    let srt = format_srt(cues)?
+    assert(srt.starts_with("1\n00:00:00,000 --> 00:00:01,250\nFirst line\n\n"))
+    assert(srt.contains("2\n00:01:02,005 --> 00:01:05,500\nSecond line\n\n"))
+
+    let bad_cues: Vec<CaptionCue> = [CaptionCue { start_ns: 500, end_ns: 100, text: "bad" }]
+    assert((try format_webvtt(bad_cues)) is .Err(.InvalidCaptionCue { .. }))
+    assert((try format_srt(bad_cues)) is .Err(.InvalidCaptionCue { .. }))
+}
+
+priv fn check_render_bundle_orchestration(root: str) needs { MuxProcess, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, PipelineError } {
+    let out_dir = "${root}/out"
+    let req = BundleRequest {
+        plan: test_plan(6),
+        output_dir: out_dir.clone(),
+        bundle_name: "launch",
+        poster_time_ns: .Some(66_666_666),
+        overwrite: false,
+        emit_poster: true,
+        stage_tag: "s1",
+        recovery_tag: "clot-recovery",
+    }
+
+    let telemetry = render_bundle_with_service(req)?
+    assert(telemetry.frames == 6)
+    assert(telemetry.fps == 30)
+    assert(telemetry.output_bytes > 0)
+    assert(telemetry.peak_lufs == -14.0)
+    assert(telemetry.paths.video.ends_with("/launch.mp4"))
+    assert(telemetry.paths.poster is .Some(_))
+    assert(telemetry.paths.vtt is .Some(_))
+    assert(telemetry.paths.srt is .Some(_))
+
+    let video_text = std.sys.Fs.read_text(telemetry.paths.video)?
+    assert(video_text == "MUXED:primary:frames=6")
+
+    let poster_bytes = std.sys.Fs.read(telemetry.paths.poster ?? "")?
+    assert(poster_bytes[0] == 137 && poster_bytes[1] == 80 && poster_bytes[2] == 78 && poster_bytes[3] == 71)
+
+    let vtt_text = std.sys.Fs.read_text(telemetry.paths.vtt ?? "")?
+    assert(vtt_text.starts_with("WEBVTT\n\n"))
+
+    let srt_text = std.sys.Fs.read_text(telemetry.paths.srt ?? "")?
+    assert(srt_text.contains("Pure-function render"))
+
+    // Collision with overwrite == false preserves staged artefacts at recovery paths.
+    let collide_req = BundleRequest {
+        plan: test_plan(6),
+        output_dir: out_dir.clone(),
+        bundle_name: "launch",
+        poster_time_ns: .None,
+        overwrite: false,
+        emit_poster: true,
+        stage_tag: "s2",
+        recovery_tag: "clot-recovery",
+    }
+    let collide_res = try render_bundle_with_service(collide_req)
+    let .Err(.Publish(.TargetCollision { target_path, recovery_paths })) = collide_res else {
+        assert(false)
+        return
+    }
+    assert(target_path.ends_with("/launch.mp4"))
+    assert(recovery_paths.len() == 4)
+    assert(std.sys.Fs.exists(recovery_paths[0])?)
+
+    // Explicit overwrite == true replaces existing artefacts cleanly.
+    let overwrite_req = BundleRequest {
+        plan: test_plan(4),
+        output_dir: out_dir.clone(),
+        bundle_name: "launch",
+        poster_time_ns: .None,
+        overwrite: true,
+        emit_poster: true,
+        stage_tag: "s3",
+        recovery_tag: "clot-recovery",
+    }
+    let ow_tel = render_bundle_with_service(overwrite_req)?
+    assert(ow_tel.frames == 4)
+    assert(std.sys.Fs.read_text(ow_tel.paths.video)? == "MUXED:primary:frames=4")
+}
+
+test "render_bundle_with_service orchestrates pipeline and populates RenderTelemetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MockMuxProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-pipe-ok-")?
+        let res: Option<()> = try check_render_bundle_orchestration(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
