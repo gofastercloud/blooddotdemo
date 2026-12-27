@@ -1,0 +1,356 @@
+/// Fail-closed bounds and semantic validator for `blood.demo/v2` storyboards.
+///
+/// Pure, deterministic validation with zero filesystem access, zero `unsafe`,
+/// and zero cross-call mutable state.
+namespace blooddotdemo.schema
+
+priv const MAX_CANVAS_WIDTH: u32 = 3840
+priv const MAX_CANVAS_HEIGHT: u32 = 2160
+priv const MAX_FPS: u32 = 120
+priv const MAX_DURATION_MS: f64 = 600_000.0
+priv const MAX_SCENES: u64 = 128
+priv const MAX_PER_SCENE_ITEMS: u64 = 256
+priv const MAX_BLUR_REGIONS: u64 = 8
+priv const MIN_BPM: f64 = 20.0
+priv const MAX_BPM: f64 = 300.0
+priv const MIN_LUFS: f64 = -36.0
+priv const MAX_LUFS: f64 = -6.0
+priv const MAX_BLUR_RADIUS: f64 = 64.0
+priv const MIN_GAIN_DB: f64 = -96.0
+priv const MAX_GAIN_DB: f64 = 24.0
+priv const MAX_VIEWPORT_WIDTH: u32 = 7680
+priv const MAX_VIEWPORT_HEIGHT: u32 = 4320
+
+/// Structured validation diagnostic with a stable dot-path and machine-readable code.
+@derive(Eq, std.Json)
+pub struct Diagnostic {
+    pub path: str,
+    pub code: str,
+    pub message: str,
+}
+
+/// Complete storyboard validation report.
+@derive(Eq, std.Json)
+pub struct ValidationReport {
+    pub valid: bool,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Builds a `ValidationReport` from a list of diagnostics.
+pub fn ValidationReport.from_diagnostics(move diagnostics: Vec<Diagnostic>) -> ValidationReport {
+    let valid = diagnostics.is_empty()
+    ValidationReport {
+        valid: valid,
+        diagnostics: diagnostics,
+    }
+}
+
+priv fn push_diag(mut diags: Vec<Diagnostic>, path: str, code: str, message: str) {
+    diags.push(Diagnostic {
+        path: path.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn check_u32_range(
+    mut diags: Vec<Diagnostic>,
+    path: str,
+    val: u32,
+    min_val: u32,
+    max_val: u32,
+) {
+    if val < min_val || val > max_val {
+        push_diag(
+            mut diags,
+            path,
+            "out_of_range",
+            "${path} must be in ${min_val}..=${max_val}, got ${val}",
+        )
+    }
+}
+
+priv fn check_finite(mut diags: Vec<Diagnostic>, path: str, val: f64) -> bool {
+    if !std.f64.is_finite(val) {
+        push_diag(mut diags, path, "non_finite", "${path} must be a finite number")
+        return false
+    }
+    true
+}
+
+priv fn check_f64_range(
+    mut diags: Vec<Diagnostic>,
+    path: str,
+    val: f64,
+    min_val: f64,
+    max_val: f64,
+) -> bool {
+    if !check_finite(mut diags, path, val) {
+        return false
+    }
+    if val < min_val || val > max_val {
+        push_diag(
+            mut diags,
+            path,
+            "out_of_range",
+            "${path} must be in ${min_val}..=${max_val}",
+        )
+        return false
+    }
+    true
+}
+
+priv fn check_f64_min(
+    mut diags: Vec<Diagnostic>,
+    path: str,
+    val: f64,
+    min_val: f64,
+    strict: bool,
+) -> bool {
+    if !check_finite(mut diags, path, val) {
+        return false
+    }
+    if strict && val <= min_val {
+        push_diag(mut diags, path, "out_of_range", "${path} must be > ${min_val}")
+        return false
+    }
+    if !strict && val < min_val {
+        push_diag(mut diags, path, "out_of_range", "${path} must be >= ${min_val}")
+        return false
+    }
+    true
+}
+
+priv fn check_f64_unit_positive(mut diags: Vec<Diagnostic>, path: str, val: f64) -> bool {
+    if !check_finite(mut diags, path, val) {
+        return false
+    }
+    if val <= 0.0 || val > 1.0 {
+        push_diag(mut diags, path, "out_of_range", "${path} must be in (0.0, 1.0]")
+        return false
+    }
+    true
+}
+
+priv fn check_unit_rect(
+    mut diags: Vec<Diagnostic>,
+    prefix: str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    check_sum: bool,
+) {
+    let x_ok = check_f64_range(mut diags, "${prefix}.x", x, 0.0, 1.0)
+    let y_ok = check_f64_range(mut diags, "${prefix}.y", y, 0.0, 1.0)
+    let w_ok = check_f64_unit_positive(mut diags, "${prefix}.width", width)
+    let h_ok = check_f64_unit_positive(mut diags, "${prefix}.height", height)
+
+    if check_sum {
+        if x_ok && w_ok && (x + width > 1.0) {
+            push_diag(
+                mut diags,
+                "${prefix}.width",
+                "exceeds_unit_bounds",
+                "${prefix}.x + ${prefix}.width must be <= 1.0",
+            )
+        }
+        if y_ok && h_ok && (y + height > 1.0) {
+            push_diag(
+                mut diags,
+                "${prefix}.height",
+                "exceeds_unit_bounds",
+                "${prefix}.y + ${prefix}.height must be <= 1.0",
+            )
+        }
+    }
+}
+
+priv fn validate_audio(mut diags: Vec<Diagnostic>, audio: AudioConfig) {
+    let _ = check_f64_range(mut diags, "audio.lufs_target", audio.lufs_target, MIN_LUFS, MAX_LUFS)
+    if audio.narration is .Some(n) {
+        let _ = check_f64_range(mut diags, "audio.narration.gain_db", n.gain_db, MIN_GAIN_DB, MAX_GAIN_DB)
+    }
+    if audio.music is .Some(m) {
+        let _ = check_f64_range(mut diags, "audio.music.gain_db", m.gain_db, MIN_GAIN_DB, MAX_GAIN_DB)
+        let _ = check_f64_range(mut diags, "audio.music.duck_db", m.duck_db, MIN_GAIN_DB, 0.0)
+    }
+}
+
+priv fn validate_scene_camera(mut diags: Vec<Diagnostic>, sp: str, camera: Vec<CameraKeyframe>) {
+    if camera.len() > MAX_PER_SCENE_ITEMS {
+        push_diag(
+            mut diags,
+            "${sp}.camera",
+            "too_many_items",
+            "${sp}.camera exceeds maximum of ${MAX_PER_SCENE_ITEMS} keyframes",
+        )
+    }
+    for k in 0..camera.len() {
+        let kf = camera[k]
+        let kp = "${sp}.camera[${k}]"
+        let _ = check_f64_min(mut diags, "${kp}.at_beat", kf.at_beat, 0.0, false)
+        let _ = check_f64_min(mut diags, "${kp}.zoom", kf.zoom, 0.0, true)
+        let _ = check_finite(mut diags, "${kp}.pan_x", kf.pan_x)
+        let _ = check_finite(mut diags, "${kp}.pan_y", kf.pan_y)
+        let _ = check_finite(mut diags, "${kp}.dolly", kf.dolly)
+        let _ = check_f64_min(mut diags, "${kp}.stiffness", kf.stiffness, 0.0, true)
+        let _ = check_f64_min(mut diags, "${kp}.damping", kf.damping, 0.0, false)
+    }
+}
+
+priv fn validate_scene_blur(mut diags: Vec<Diagnostic>, sp: str, blur: Vec<BlurRect>) {
+    if blur.len() > MAX_BLUR_REGIONS {
+        push_diag(
+            mut diags,
+            "${sp}.blur",
+            "too_many_blur_regions",
+            "${sp}.blur exceeds maximum of ${MAX_BLUR_REGIONS} regions",
+        )
+    }
+    for b in 0..blur.len() {
+        let rect = blur[b]
+        let bp = "${sp}.blur[${b}]"
+        check_unit_rect(mut diags, bp, rect.x, rect.y, rect.width, rect.height, true)
+        let _ = check_f64_range(mut diags, "${bp}.radius", rect.radius, 0.0, MAX_BLUR_RADIUS)
+    }
+}
+
+priv fn validate_scene_highlights(mut diags: Vec<Diagnostic>, sp: str, highlights: Vec<Highlight>) {
+    if highlights.len() > MAX_PER_SCENE_ITEMS {
+        push_diag(
+            mut diags,
+            "${sp}.highlights",
+            "too_many_items",
+            "${sp}.highlights exceeds maximum of ${MAX_PER_SCENE_ITEMS} highlights",
+        )
+    }
+    for h in 0..highlights.len() {
+        let hl = highlights[h]
+        let hp = "${sp}.highlights[${h}]"
+        check_unit_rect(mut diags, hp, hl.x, hl.y, hl.width, hl.height, false)
+        let _ = check_f64_min(mut diags, "${hp}.at_beat", hl.at_beat, 0.0, false)
+        let _ = check_f64_min(mut diags, "${hp}.duration_beats", hl.duration_beats, 0.0, true)
+    }
+}
+
+priv fn validate_scene_cursor(mut diags: Vec<Diagnostic>, sp: str, cursor: Vec<CursorCue>) {
+    if cursor.len() > MAX_PER_SCENE_ITEMS {
+        push_diag(
+            mut diags,
+            "${sp}.cursor",
+            "too_many_items",
+            "${sp}.cursor exceeds maximum of ${MAX_PER_SCENE_ITEMS} cues",
+        )
+    }
+    for c in 0..cursor.len() {
+        let cue = cursor[c]
+        let cp = "${sp}.cursor[${c}]"
+        let _ = check_f64_min(mut diags, "${cp}.at_beat", cue.at_beat, 0.0, false)
+        let _ = check_f64_range(mut diags, "${cp}.x", cue.x, 0.0, 1.0)
+        let _ = check_f64_range(mut diags, "${cp}.y", cue.y, 0.0, 1.0)
+        let _ = check_f64_min(mut diags, "${cp}.duration_beats", cue.duration_beats, 0.0, false)
+    }
+}
+
+priv fn validate_scene(mut diags: Vec<Diagnostic>, idx: u64, scene: Scene) -> (bool, f64) {
+    let sp = "scenes[${idx}]"
+    let dur_ok = check_f64_min(mut diags, "${sp}.duration_beats", scene.duration_beats, 0.0, true)
+
+    let _ = check_f64_range(mut diags, "${sp}.stage.tilt_x_deg", scene.stage.tilt_x_deg, -180.0, 180.0)
+    let _ = check_f64_range(mut diags, "${sp}.stage.tilt_y_deg", scene.stage.tilt_y_deg, -180.0, 180.0)
+    let _ = check_f64_min(mut diags, "${sp}.stage.elevation", scene.stage.elevation, 0.0, false)
+    let _ = check_f64_min(mut diags, "${sp}.stage.corner_radius", scene.stage.corner_radius, 0.0, false)
+
+    validate_scene_camera(mut diags, sp, scene.camera)
+    validate_scene_blur(mut diags, sp, scene.blur)
+    validate_scene_highlights(mut diags, sp, scene.highlights)
+    validate_scene_cursor(mut diags, sp, scene.cursor)
+
+    let _ = check_f64_min(mut diags, "${sp}.transition.duration_beats", scene.transition.duration_beats, 0.0, false)
+
+    if scene.pip is .Some(p) {
+        let _ = check_f64_unit_positive(mut diags, "${sp}.pip.scale", p.scale)
+        let _ = check_f64_range(mut diags, "${sp}.pip.margin", p.margin, 0.0, 0.5)
+    }
+
+    match scene.kind {
+        .Browser { url: _, viewport_width, viewport_height, scroll_y } => {
+            check_u32_range(mut diags, "${sp}.kind.viewport_width", viewport_width, 1, MAX_VIEWPORT_WIDTH)
+            check_u32_range(mut diags, "${sp}.kind.viewport_height", viewport_height, 1, MAX_VIEWPORT_HEIGHT)
+            let _ = check_f64_min(mut diags, "${sp}.kind.scroll_y", scroll_y, 0.0, false)
+        },
+        _ => {},
+    }
+
+    if dur_ok {
+        (true, scene.duration_beats)
+    } else {
+        (false, 0.0)
+    }
+}
+
+/// Validates a `Storyboard` IR value fail-closed against schema, resource, numeric,
+/// and privacy blur invariants.
+///
+/// Returns an empty `Vec<Diagnostic>` when valid.
+pub fn validate_storyboard(sb: Storyboard) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+
+    if sb.schema != SCHEMA_V2 {
+        push_diag(
+            mut diags,
+            "schema",
+            "unsupported_schema",
+            "unsupported schema \"${sb.schema}\" (expected \"${SCHEMA_V2}\")",
+        )
+    }
+
+    check_u32_range(mut diags, "canvas.width", sb.canvas.width, 1, MAX_CANVAS_WIDTH)
+    check_u32_range(mut diags, "canvas.height", sb.canvas.height, 1, MAX_CANVAS_HEIGHT)
+    check_u32_range(mut diags, "canvas.fps", sb.canvas.fps, 1, MAX_FPS)
+
+    let bpm_ok = check_f64_range(mut diags, "beat_grid.bpm", sb.beat_grid.bpm, MIN_BPM, MAX_BPM)
+    validate_audio(mut diags, sb.audio)
+
+    if sb.scenes.is_empty() {
+        push_diag(mut diags, "scenes", "empty_scenes", "storyboard must contain at least 1 scene")
+    } else if sb.scenes.len() > MAX_SCENES {
+        push_diag(
+            mut diags,
+            "scenes",
+            "too_many_scenes",
+            "storyboard contains ${sb.scenes.len()} scenes (maximum ${MAX_SCENES})",
+        )
+    }
+
+    let total_beats: f64 = 0.0
+    let all_durations_ok = true
+    for i in 0..sb.scenes.len() {
+        let (ok, beats) = validate_scene(mut diags, i, sb.scenes[i])
+        if ok {
+            total_beats += beats
+        } else {
+            all_durations_ok = false
+        }
+    }
+
+    if bpm_ok && all_durations_ok && !sb.scenes.is_empty() {
+        let total_ms = total_beats * (60_000.0 / sb.beat_grid.bpm)
+        if !std.f64.is_finite(total_ms) || total_ms > MAX_DURATION_MS {
+            push_diag(
+                mut diags,
+                "scenes",
+                "duration_too_long",
+                "total storyboard duration exceeds ${MAX_DURATION_MS} ms",
+            )
+        }
+    }
+
+    diags
+}
+
+/// Validates a `Storyboard` and returns a structured `ValidationReport`.
+pub fn validate_report(sb: Storyboard) -> ValidationReport {
+    ValidationReport.from_diagnostics(move validate_storyboard(sb))
+}
