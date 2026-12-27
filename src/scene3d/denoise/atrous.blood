@@ -1,0 +1,239 @@
+/// Edge-preserving À-Trous wavelet spatial denoiser for linear-light `HdrFrame`
+/// buffers, guided by albedo, normal, and depth AOV edge-stopping weights.
+///
+/// Pure function with zero hidden state: identical inputs always produce
+/// bit-identical denoised frames, and `exact: true` returns the input unmodified.
+namespace blooddotdemo.scene3d.denoise
+
+/// Configuration for the multi-scale À-Trous wavelet spatial denoiser.
+pub struct AtrousConfig {
+    pub step_scales: Vec<u64>,
+    pub sigma_colour: f64,
+    pub sigma_albedo: f64,
+    pub sigma_normal: f64,
+    pub sigma_depth: f64,
+    pub exact: bool,
+}
+
+/// Returns default À-Trous denoiser settings across wavelet scales `1, 2, 4, 8`.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn atrous_config_default() -> AtrousConfig {
+    AtrousConfig {
+        step_scales: [1, 2, 4, 8],
+        sigma_colour: 1.50,
+        sigma_albedo: 0.15,
+        sigma_normal: 0.25,
+        sigma_depth: 0.20,
+        exact: false,
+    }
+}
+
+priv fn sanitise_nonneg_f64(x: f64) -> f64 {
+    if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 }
+}
+
+priv fn sanitise_alpha_f32(a: f32) -> f32 {
+    let v = a.to_f64()
+    if !std.f64.is_finite(v) { return 0.0 }
+    std.f64.clamp(v, 0.0, 1.0).to_f32()
+}
+
+priv fn luminance_f64(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn b3_kernel_weight(offset: i64) -> f64 {
+    let abs_off = if offset < 0 { -offset } else { offset }
+    match abs_off {
+        0 => 0.375,
+        1 => 0.25,
+        2 => 0.0625,
+        _ => 0.0,
+    }
+}
+
+priv fn gaussian_weight(dist_sq: f64, denom: f64) -> f64 {
+    if denom <= 0.0 { return 1.0 }
+    std.f64.exp(-dist_sq / denom)
+}
+
+priv fn edge_stopping_weight(
+    cp: blooddotdemo.scene3d.trace.HdrPixel,
+    cq: blooddotdemo.scene3d.trace.HdrPixel,
+    ap: blooddotdemo.scene3d.trace.AovPixel,
+    aq: blooddotdemo.scene3d.trace.AovPixel,
+    sigma_colour: f64,
+    sigma_albedo: f64,
+    sigma_normal: f64,
+    sigma_depth: f64,
+) -> f64 {
+    let pr = sanitise_nonneg_f64(cp.r.to_f64())
+    let pg = sanitise_nonneg_f64(cp.g.to_f64())
+    let pb = sanitise_nonneg_f64(cp.b.to_f64())
+    let qr = sanitise_nonneg_f64(cq.r.to_f64())
+    let qg = sanitise_nonneg_f64(cq.g.to_f64())
+    let qb = sanitise_nonneg_f64(cq.b.to_f64())
+
+    let dr = pr - qr
+    let dg = pg - qg
+    let db = pb - qb
+    let d_rgb = dr * dr + dg * dg + db * db
+    let lum_avg = 0.5 * (luminance_f64(pr, pg, pb) + luminance_f64(qr, qg, qb))
+    let w_c = if sigma_colour > 0.0 {
+        let denom_c = 2.0 * sigma_colour * sigma_colour * (1.0 + lum_avg * lum_avg) + 1.0e-6
+        gaussian_weight(d_rgb, denom_c)
+    } else {
+        1.0
+    }
+
+    let dar = ap.albedo_r.to_f64() - aq.albedo_r.to_f64()
+    let dag = ap.albedo_g.to_f64() - aq.albedo_g.to_f64()
+    let dab = ap.albedo_b.to_f64() - aq.albedo_b.to_f64()
+    let d_alb = dar * dar + dag * dag + dab * dab
+    let w_a = if sigma_albedo > 0.0 {
+        gaussian_weight(d_alb, 2.0 * sigma_albedo * sigma_albedo + 1.0e-6)
+    } else {
+        1.0
+    }
+
+    let dnx = ap.normal_x.to_f64() - aq.normal_x.to_f64()
+    let dny = ap.normal_y.to_f64() - aq.normal_y.to_f64()
+    let dnz = ap.normal_z.to_f64() - aq.normal_z.to_f64()
+    let d_nrm = dnx * dnx + dny * dny + dnz * dnz
+    let w_n = if sigma_normal > 0.0 {
+        gaussian_weight(d_nrm, 2.0 * sigma_normal * sigma_normal + 1.0e-6)
+    } else {
+        1.0
+    }
+
+    let dd = ap.depth.to_f64() - aq.depth.to_f64()
+    let d_dep = dd * dd
+    let p_dep = sanitise_nonneg_f64(ap.depth.to_f64())
+    let w_d = if sigma_depth > 0.0 {
+        gaussian_weight(d_dep, 2.0 * sigma_depth * sigma_depth * (1.0 + p_dep * p_dep) + 1.0e-6)
+    } else {
+        1.0
+    }
+
+    w_c * w_a * w_n * w_d
+}
+
+priv fn atrous_pass(
+    pixels: Vec<blooddotdemo.scene3d.trace.HdrPixel>,
+    aovs: Vec<blooddotdemo.scene3d.trace.AovPixel>,
+    width: u64,
+    height: u64,
+    step: u64,
+    sigma_colour: f64,
+    config: AtrousConfig,
+) -> Vec<blooddotdemo.scene3d.trace.HdrPixel> {
+    let total = width * height
+    let out: Vec<blooddotdemo.scene3d.trace.HdrPixel> = Vec.with_capacity<blooddotdemo.scene3d.trace.HdrPixel>(total)
+    let w_i = width.to_i64()
+    let h_i = height.to_i64()
+    let step_i = step.to_i64()
+
+    for y in 0..height {
+        let y_i = y.to_i64()
+        for x in 0..width {
+            let x_i = x.to_i64()
+            let p_idx = y * width + x
+            let cp = pixels[p_idx]
+            let ap = aovs[p_idx]
+
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_w: f64 = 0.0
+
+            let dy: i64 = -2
+            while dy <= 2 {
+                let ny_i = y_i + dy * step_i
+                if ny_i >= 0 && ny_i < h_i {
+                    let ky = b3_kernel_weight(dy)
+                    let ny = ny_i.to_u64()
+                    let dx: i64 = -2
+                    while dx <= 2 {
+                        let nx_i = x_i + dx * step_i
+                        if nx_i >= 0 && nx_i < w_i {
+                            let kx = b3_kernel_weight(dx)
+                            let q_idx = ny * width + nx_i.to_u64()
+                            let cq = pixels[q_idx]
+                            let aq = aovs[q_idx]
+                            let ew = if dx == 0 && dy == 0 {
+                                1.0
+                            } else {
+                                edge_stopping_weight(
+                                    cp, cq, ap, aq,
+                                    sigma_colour,
+                                    config.sigma_albedo,
+                                    config.sigma_normal,
+                                    config.sigma_depth,
+                                )
+                            }
+                            let w = kx * ky * ew
+                            sum_r += w * sanitise_nonneg_f64(cq.r.to_f64())
+                            sum_g += w * sanitise_nonneg_f64(cq.g.to_f64())
+                            sum_b += w * sanitise_nonneg_f64(cq.b.to_f64())
+                            sum_w += w
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+
+            if sum_w > 1.0e-12 {
+                out.push(blooddotdemo.scene3d.trace.HdrPixel {
+                    r: sanitise_nonneg_f64(sum_r / sum_w).to_f32(),
+                    g: sanitise_nonneg_f64(sum_g / sum_w).to_f32(),
+                    b: sanitise_nonneg_f64(sum_b / sum_w).to_f32(),
+                    a: sanitise_alpha_f32(cp.a),
+                })
+            } else {
+                out.push(blooddotdemo.scene3d.trace.HdrPixel {
+                    r: sanitise_nonneg_f64(cp.r.to_f64()).to_f32(),
+                    g: sanitise_nonneg_f64(cp.g.to_f64()).to_f32(),
+                    b: sanitise_nonneg_f64(cp.b.to_f64()).to_f32(),
+                    a: sanitise_alpha_f32(cp.a),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Applies the multi-scale edge-preserving À-Trous wavelet spatial denoiser to `frame`.
+///
+/// When `config.exact` is `true`, returns `frame` unmodified for ground-truth
+/// verification and golden comparisons.
+//bsq:future-use gofastercloud/blooddotdemo#109
+pub fn atrous_denoise(
+    frame: blooddotdemo.scene3d.trace.HdrFrame,
+    config: AtrousConfig,
+) -> blooddotdemo.scene3d.trace.HdrFrame {
+    if config.exact { return frame.clone() }
+    let w = frame.width
+    let h = frame.height
+    let total = w * h
+    if w == 0 || h == 0 || frame.pixels.len() != total || frame.aovs.len() != total {
+        return frame.clone()
+    }
+    if config.step_scales.len() == 0 {
+        return frame.clone()
+    }
+
+    let current = frame.pixels.clone()
+    for i in 0..config.step_scales.len() {
+        let step = if config.step_scales[i] > 0 { config.step_scales[i] } else { 1 }
+        let pass_sigma_c = config.sigma_colour / (1.0 + 0.5 * i.to_f64())
+        current = atrous_pass(current, frame.aovs, w, h, step, pass_sigma_c, config)
+    }
+
+    blooddotdemo.scene3d.trace.HdrFrame {
+        width: w,
+        height: h,
+        pixels: current,
+        aovs: frame.aovs.clone(),
+    }
+}
