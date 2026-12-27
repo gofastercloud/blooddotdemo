@@ -52,7 +52,6 @@ pub struct SessionRenderOutput {
     pub valid: bool,
 }
 
-priv enum SessionOpenSource { Inline(str), FilePath(str) }
 priv struct SessionSetArgs { session_id: str, path: str, value_json: str }
 priv struct SessionRenderArgs { session_id: str, at: str, include_preview: bool, crop: Option<DirtyRect>, crop_to_dirty: bool }
 
@@ -86,22 +85,6 @@ priv fn render_error_to_rpc(err: SessionRenderError) -> RpcError {
     }
 }
 
-priv fn expect_nonempty_str(val: std.json.Value, name: str) -> str fails { RpcError } {
-    match val {
-        .Str { value } => {
-            if value.is_empty() { fail invalid_params("${name} must not be empty") }
-            value.clone()
-        },
-        _ => fail invalid_params("${name} must be a string"),
-    }
-}
-
-priv fn expect_min_u64(val: std.json.Value, name: str, min_val: u64) -> u64 fails { RpcError } {
-    let u = expect_u64_arg(val, name)?
-    if u < min_val { fail invalid_params("${name} must be >= ${min_val}") }
-    u
-}
-
 priv fn parse_crop_rect(val: std.json.Value) -> DirtyRect fails { RpcError } {
     let .Object { keys, values } = val else { fail invalid_params("crop must be a JSON object") }
     let x_opt: Option<u64> = .None
@@ -111,10 +94,18 @@ priv fn parse_crop_rect(val: std.json.Value) -> DirtyRect fails { RpcError } {
     for i in 0..keys.len() {
         let k = keys[i]
         let v = values[i]
-        if k == "x" { x_opt = .Some(expect_min_u64(v, "crop.x", 0)?) }
-        else if k == "y" { y_opt = .Some(expect_min_u64(v, "crop.y", 0)?) }
-        else if k == "w" { w_opt = .Some(expect_min_u64(v, "crop.w", 1)?) }
-        else if k == "h" { h_opt = .Some(expect_min_u64(v, "crop.h", 1)?) }
+        if k == "x" { x_opt = .Some(expect_u64_arg(v, "crop.x")?) }
+        else if k == "y" { y_opt = .Some(expect_u64_arg(v, "crop.y")?) }
+        else if k == "w" {
+            let w = expect_u64_arg(v, "crop.w")?
+            if w < 1 { fail invalid_params("crop.w must be >= 1") }
+            w_opt = .Some(w)
+        }
+        else if k == "h" {
+            let h = expect_u64_arg(v, "crop.h")?
+            if h < 1 { fail invalid_params("crop.h must be >= 1") }
+            h_opt = .Some(h)
+        }
         else { fail invalid_params("unknown crop field: ${k}") }
     }
     let .Some(x) = x_opt else { fail invalid_params("crop.x is required") }
@@ -124,23 +115,18 @@ priv fn parse_crop_rect(val: std.json.Value) -> DirtyRect fails { RpcError } {
     DirtyRect { x, y, w, h }
 }
 
-priv fn parse_open_args(arguments_json: str) -> SessionOpenSource fails { RpcError } {
+priv fn parse_open_args(arguments_json: str) -> StoryboardSource fails { RpcError } {
     let (keys, values) = parse_json_object(arguments_json)?
     let inline_opt: Option<str> = .None
     let path_opt: Option<str> = .None
     for i in 0..keys.len() {
         let k = keys[i]
         let v = values[i]
-        if k == "storyboard_json" { if !(v is .Null) { inline_opt = .Some(expect_nonempty_str(v, "storyboard_json")?) } }
-        else if k == "path" { if !(v is .Null) { path_opt = .Some(expect_nonempty_str(v, "path")?) } }
+        if k == "storyboard_json" { if !(v is .Null) { inline_opt = .Some(expect_str_arg(v, "storyboard_json")?) } }
+        else if k == "path" { if !(v is .Null) { path_opt = .Some(expect_str_arg(v, "path")?) } }
         else { fail invalid_params("unknown argument: ${k}") }
     }
-    match (inline_opt, path_opt) {
-        (.Some(s), .None) => .Inline(s),
-        (.None, .Some(p)) => .FilePath(p),
-        (.Some(_), .Some(_)) => fail invalid_params("provide either storyboard_json or path, not both"),
-        (.None, .None) => fail invalid_params("one of storyboard_json or path is required"),
-    }
+    resolve_source_pair(inline_opt, path_opt)?
 }
 
 priv fn extract_raw_value_json(arguments_json: str) -> str fails { RpcError } {
@@ -162,8 +148,8 @@ priv fn parse_set_args(arguments_json: str) -> SessionSetArgs fails { RpcError }
     for i in 0..keys.len() {
         let k = keys[i]
         let v = values[i]
-        if k == "session_id" { session_id_opt = .Some(expect_nonempty_str(v, "session_id")?) }
-        else if k == "path" { path_opt = .Some(expect_nonempty_str(v, "path")?) }
+        if k == "session_id" { session_id_opt = .Some(expect_str_arg(v, "session_id")?) }
+        else if k == "path" { path_opt = .Some(expect_str_arg(v, "path")?) }
         else if k == "value" { has_value = true }
         else { fail invalid_params("unknown argument: ${k}") }
     }
@@ -180,7 +166,7 @@ priv fn parse_undo_args(arguments_json: str) -> str fails { RpcError } {
     for i in 0..keys.len() {
         let k = keys[i]
         let v = values[i]
-        if k == "session_id" { session_id_opt = .Some(expect_nonempty_str(v, "session_id")?) }
+        if k == "session_id" { session_id_opt = .Some(expect_str_arg(v, "session_id")?) }
         else { fail invalid_params("unknown argument: ${k}") }
     }
     let .Some(session_id) = session_id_opt else { fail invalid_params("missing required parameter: session_id") }
@@ -197,8 +183,8 @@ priv fn parse_render_args(arguments_json: str) -> SessionRenderArgs fails { RpcE
     for i in 0..keys.len() {
         let k = keys[i]
         let v = values[i]
-        if k == "session_id" { session_id_opt = .Some(expect_nonempty_str(v, "session_id")?) }
-        else if k == "at" { if !(v is .Null) { at = expect_nonempty_str(v, "at")? } }
+        if k == "session_id" { session_id_opt = .Some(expect_str_arg(v, "session_id")?) }
+        else if k == "at" { if !(v is .Null) { at = expect_str_arg(v, "at")? } }
         else if k == "include_preview" { include_preview = expect_bool_arg(v, "include_preview", false)? }
         else if k == "crop" { if !(v is .Null) { crop = .Some(parse_crop_rect(v)?) } }
         else if k == "crop_to_dirty" { crop_to_dirty = expect_bool_arg(v, "crop_to_dirty", false)? }
@@ -340,15 +326,11 @@ pub fn session_render_spec() -> ToolSpec {
     }
 }
 
-priv fn session_requires_server_handler(ctx: ToolCallContext) -> std.Result<ToolCallResult, RpcError> {
-    .Err(RpcError { code: JSONRPC_INTERNAL_ERROR, message: "session tool \"${ctx.name}\" requires stateful McpServer dispatch" })
-}
-
 /// Registers `session_open`, `session_set`, `session_undo`, and `session_render`
 /// tool descriptors on `srv`.
 pub fn register_session_tools(mut srv: McpServer) {
-    srv.register_tool(session_open_spec(), session_requires_server_handler)
-    srv.register_tool(session_set_spec(), session_requires_server_handler)
-    srv.register_tool(session_undo_spec(), session_requires_server_handler)
-    srv.register_tool(session_render_spec(), session_requires_server_handler)
+    register_tool_spec(mut srv, session_open_spec())
+    register_tool_spec(mut srv, session_set_spec())
+    register_tool_spec(mut srv, session_undo_spec())
+    register_tool_spec(mut srv, session_render_spec())
 }

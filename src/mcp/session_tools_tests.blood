@@ -183,3 +183,30 @@ test "McpServer session_open fails closed on path without output_root and on tra
         }
     }
 }
+
+test "McpServer session argument validation rejects empty strings, conflicting sources, and zero-sized crops" {
+    let srv = session_test_server(.None)
+
+    // session_open: neither source, both sources, and empty storyboard_json
+    let neither_doc = std.json.Value.parse(srv.handle_line(call_tool_rpc(1, "session_open", "{}")) ?? "")?
+    assert((try neither_doc.get("error")).is_ok())
+
+    let both_doc = std.json.Value.parse(srv.handle_line(call_tool_rpc(2, "session_open", "{\"storyboard_json\":\"{}\",\"path\":\"demo.json\"}")) ?? "")?
+    assert((try both_doc.get("error")).is_ok())
+
+    let empty_doc = std.json.Value.parse(srv.handle_line(call_tool_rpc(3, "session_open", "{\"storyboard_json\":\"\"}")) ?? "")?
+    assert((try empty_doc.get("error")).is_ok())
+
+    // Open a valid session, then validate crop bounds and valid crop
+    let open_res = parse_rpc_result(srv.handle_line(call_tool_rpc(4, "session_open", "{\"storyboard_json\":${std.json.encode(sample_session_storyboard_json())}}")))?
+    let sid = parse_structured_content(open_res)?.get("session_id")?.as_str() ?? ""
+
+    let zero_w_doc = std.json.Value.parse(srv.handle_line(call_tool_rpc(5, "session_render", "{\"session_id\":${std.json.encode(sid)},\"crop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":8}}")) ?? "")?
+    assert((try zero_w_doc.get("error")).is_ok())
+
+    let zero_h_doc = std.json.Value.parse(srv.handle_line(call_tool_rpc(6, "session_render", "{\"session_id\":${std.json.encode(sid)},\"crop\":{\"x\":0,\"y\":0,\"w\":8,\"h\":0}}")) ?? "")?
+    assert((try zero_h_doc.get("error")).is_ok())
+
+    let ok_crop_res = parse_rpc_result(srv.handle_line(call_tool_rpc(7, "session_render", "{\"session_id\":${std.json.encode(sid)},\"crop\":{\"x\":0,\"y\":0,\"w\":16,\"h\":16}}")))?
+    assert(parse_structured_content(ok_crop_res)?.get("valid")?.as_bool() == .Some(true))
+}

@@ -94,13 +94,7 @@ priv layer PipelineStdioDispatch(
                 }
             }
         }
-        for i in 0..tools.len() {
-            if tools[i].spec.name == ctx.name {
-                let h = tools[i].handler
-                return match h(ctx) { .Ok(res) => res.clone(), .Err(e) => fail e.clone() }
-            }
-        }
-        fail RpcError { code: JSONRPC_INVALID_PARAMS, message: "unknown tool: ${ctx.name}" }
+        dispatch_registered_tool(tools, ctx)?
     }
     fn read_resource(uri: str) -> ResourceContent fails { RpcError } {
         for i in 0..resources.len() {
