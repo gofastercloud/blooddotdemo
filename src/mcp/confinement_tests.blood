@@ -1,0 +1,112 @@
+/// Unit tests for fail-closed MCP output-directory confinement and atomic
+/// non-destructive file writes (`src/mcp/confinement.blood`).
+namespace blooddotdemo.mcp
+
+priv fn seed_raw_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn check_confinement_rejections(root: str) needs { std.sys.Fs } fails { std.sys.IoError, ConfinementError } {
+    let out_dir = "${root}/out"
+    let outside_dir = "${root}/outside"
+    let sibling_dir = "${root}/out_evil"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.make_dir_all(sibling_dir)?
+    seed_raw_file("${outside_dir}/secret.txt", "secret")?
+    seed_raw_file("${sibling_dir}/trap.txt", "trap")?
+
+    assert((try OutputRoot.new("")) is .Err(.EmptyOutputDir))
+    assert((try OutputRoot.new("bad\0dir")) is .Err(.InvalidPath { .. }))
+    assert((try OutputRoot.new("../escape")) is .Err(.PathTraversal { .. }))
+
+    let file_as_dir = "${root}/not_a_dir.txt"
+    seed_raw_file(file_as_dir, "nope")?
+    assert((try OutputRoot.new(file_as_dir)) is .Err(.InvalidPath { .. }))
+
+    let confined = OutputRoot.new(out_dir)?
+
+    // Empty, dot-only, and control-character paths.
+    assert((try confined.resolve_file_path("")) is .Err(.InvalidPath { .. }))
+    assert((try confined.resolve_file_path(".")) is .Err(.InvalidPath { .. }))
+    assert((try confined.resolve_file_path("bad\0.txt")) is .Err(.InvalidPath { .. }))
+    assert((try confined.resolve_file_path("bad\n.txt")) is .Err(.InvalidPath { .. }))
+
+    // Parent traversal in Unix and Windows forms.
+    assert((try confined.resolve_file_path("../outside/secret.txt")) is .Err(.PathTraversal { .. }))
+    assert((try confined.resolve_file_path("sub/../../outside/secret.txt")) is .Err(.PathTraversal { .. }))
+    assert((try confined.resolve_file_path("sub\\..\\..\\outside.txt")) is .Err(.PathTraversal { .. }))
+
+    // Out-of-root absolute paths and sibling-prefix trap.
+    assert((try confined.resolve_file_path("/etc/passwd")) is .Err(.AbsoluteEscape { .. }))
+    assert((try confined.resolve_file_path("C:\\evil.txt")) is .Err(.AbsoluteEscape { .. }))
+    assert((try confined.resolve_file_path("${sibling_dir}/trap.txt")) is .Err(.AbsoluteEscape { .. }))
+    assert((try confined.resolve_file_path(confined.canonical)) is .Err(.InvalidPath { .. }))
+
+    // Symlink escapes (directory, leaf, and sibling prefix).
+    std.sys.Fs.symlink(outside_dir, "${out_dir}/escape_dir")?
+    assert((try confined.resolve_file_path("escape_dir/new.txt")) is .Err(.SymlinkEscape { .. }))
+
+    std.sys.Fs.symlink("${outside_dir}/secret.txt", "${out_dir}/escape_leaf.txt")?
+    assert((try confined.resolve_file_path("escape_leaf.txt")) is .Err(.SymlinkEscape { .. }))
+
+    std.sys.Fs.symlink(sibling_dir, "${out_dir}/sib_link")?
+    assert((try confined.resolve_file_path("sib_link/trap.txt")) is .Err(.SymlinkEscape { .. }))
+
+    // Valid relative and in-root absolute paths resolve strictly inside canonical root.
+    let rel_ok = confined.resolve_file_path("nested/demo.json")?
+    assert(rel_ok == "${confined.canonical}/nested/demo.json")
+
+    let abs_ok = confined.resolve_file_path("${confined.canonical}/nested/demo.json")?
+    assert(abs_ok == "${confined.canonical}/nested/demo.json")
+}
+
+test "OutputRoot rejects traversal, out-of-root absolute, sibling-prefix, and symlink escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-confine-")?
+        let res: Option<()> = try check_confinement_rejections(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
+
+priv fn check_atomic_non_destructive_writes(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ConfinementError } {
+    let out_dir = "${root}/out"
+    let outside_dir = "${root}/outside"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(outside_dir)?
+    std.sys.Fs.symlink(outside_dir, "${out_dir}/sym_out")?
+
+    let confined = OutputRoot.new(out_dir)?
+
+    // First write creates nested parent directory inside output_dir.
+    let written = confined.write_text_atomic("renders/shot1/meta.json", "{\"v\":1}", false)?
+    assert(written == "${confined.canonical}/renders/shot1/meta.json")
+    let read_back = confined.read_bytes_confined("renders/shot1/meta.json", 4096)?.to_str()?
+    assert(read_back == "{\"v\":1}")
+
+    // Second write without allow_overwrite fails closed and preserves original contents.
+    let r_dup = try confined.write_text_atomic("renders/shot1/meta.json", "{\"v\":2}", false)
+    assert(r_dup is .Err(.FileAlreadyExists { .. }))
+    let preserved = confined.read_bytes_confined("renders/shot1/meta.json", 4096)?.to_str()?
+    assert(preserved == "{\"v\":1}")
+
+    // Explicit opt-in overwrite succeeds atomically.
+    let overwritten = confined.write_text_atomic("renders/shot1/meta.json", "{\"v\":2}", true)?
+    assert(overwritten == written)
+    let updated = confined.read_bytes_confined("renders/shot1/meta.json", 4096)?.to_str()?
+    assert(updated == "{\"v\":2}")
+
+    // Writing through an escaping symlink fails closed before creating any file.
+    assert((try confined.write_text_atomic("sym_out/pwn.txt", "evil", true)) is .Err(.SymlinkEscape { .. }))
+    assert(!std.sys.Fs.exists("${outside_dir}/pwn.txt")?)
+}
+
+test "OutputRoot.write_text_atomic enforces non-destructive writes and confinement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddemo-mcp-write-")?
+        let res: Option<()> = try check_atomic_non_destructive_writes(tmp.path().clone())
+        tmp.close()?
+        assert(res is .Some(_))
+    }
+}
