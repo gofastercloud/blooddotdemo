@@ -24,7 +24,7 @@ You are the **Editor** for Pass 2 of a `blood-demo` production. Your job is to r
 
 ### 4. Visual Hierarchy & Zero-Render Verification (`verify_frames` & `inspect_frame`)
 - Use `highlights` (`spotlight`, `callout`, `ring`) and `cursor` cues sparingly — **one focal area per beat**.
-- Run `verify_frames` (`strict_wcag` / default config) and confirm `CLEAN` status:
+- Run `verify_frames` (default config, or with `safe_title_margin_ratio` / `dead_air_threshold_ns` / `max_defects`; `strict_wcag` is an `editor` prompt argument) and confirm `CLEAN` status:
   - Zero safe-title margin clipping or unintended element overlaps.
   - Zero excessive dead-air gaps.
   - Zero WCAG 2.3.1 flash violations (`<= 3` opposing general or saturated-red flashes per 1-second window).

@@ -29,7 +29,7 @@ Maximum JSON payload size is `1,048,576` bytes (1 MiB).
 | `narration` | `string \| null` | `null` | Spoken voiceover / caption text for this scene. |
 | `kind` | `object` | *(required)* | Discriminated by `kind.type` (see below). |
 | `stage` | `object` | `floating_slab` | `device`, `tilt_x_deg` (`-180..180`), `tilt_y_deg` (`-180..180`), `elevation` (`>= 0`, default `24.0`), `corner_radius` (`>= 0`, default `16.0`), `shadow` (`true`). |
-| `camera` | `array` | `[]` | Up to `256` keyframes (`at_beat >= 0`, `zoom > 0`, `pan_x`, `pan_y`, `dolly`, `motion`, `stiffness > 0`, `damping >= 0`). |
+| `camera` | `array` | `[]` | Up to `256` keyframes (`at_beat >= 0`, `zoom > 0`, `pan_x`, `pan_y`, `dolly`, `motion`, `stiffness > 0`, `damping >= 0`, default `22.0`). |
 | `blur` | `array` | `[]` | Up to `8` privacy blur rectangles (`x`, `y`, `width`, `height`, `radius` `0..64`, default `18.0`). |
 | `highlights` | `array` | `[]` | Up to `256` overlays (`kind`: `spotlight` \| `callout` \| `ring`, `x`, `y`, `width`, `height`, `label`, `at_beat >= 0`, `duration_beats > 0`). |
 | `cursor` | `array` | `[]` | Up to `256` waypoints (`at_beat >= 0`, `x` `0..1`, `y` `0..1`, `action`: `move` \| `click` \| `double_click` \| `drag`, `duration_beats >= 0`). |
@@ -57,7 +57,7 @@ Maximum JSON payload size is `1,048,576` bytes (1 MiB).
 ## Canonical Presets (`blood-demo://presets`)
 
 - **Studio Surfaces (`theme`):** `midnight`, `catppuccin`, `sunset`, `aurora`, `blood`, `minimal` (finishes: `sculpted_vignette`, `glass`, `brushed_metal`).
-- **Camera Motion Curves (`camera[].motion`):** `spring` (stiffness `180`, damping `20`), `ballistic` (stiffness `320`, damping `24`), `ease_in_out` (cubic Hermite `3u^2 - 2u^3`), `linear` (constant rate), `step` (instantaneous hold; MCP preset catalogue). Note: `blood.demo/v2` scene camera keyframes validate `spring`, `ballistic`, `linear`, and `ease_in_out`.
+- **Camera Motion Curves (`camera[].motion`):** `spring` (preset `stiffness` `180`, preset `default_damping` `20`; `CameraKeyframe` schema default `damping` `22.0`), `ballistic` (stiffness `320`, damping `24`), `ease_in_out` (cubic Hermite `3u^2 - 2u^3`), `linear` (constant rate), `step` (instantaneous hold; MCP preset catalogue). Note: `blood.demo/v2` scene camera keyframes validate `spring`, `ballistic`, `linear`, and `ease_in_out`.
 - **Device Mockups (`stage.device`):** `floating_slab`, `macbook_pro`, `studio_display`, `iphone`, `browser_window`, `terminal_window`, `none`.
 - **Typing Cadences:** `smooth` (`42 ms`, jitter `4 ms`), `brisk` (`24 ms`, jitter `5 ms`), `human` (`58 ms`, jitter `22 ms`), `typewriter` (`85 ms`, jitter `10 ms`).
 - **Caption Styles (`captions.style`):** `clean`, `high_contrast`, `minimal`.
@@ -72,7 +72,7 @@ Maximum JSON payload size is `1,048,576` bytes (1 MiB).
 Legacy `demo-builder/v1` storyboards (with `"schema": "demo-builder/v1"` or implicit v1 root keys `mode`, `scenes`, `steps`, `frame`, or `terminal`) normalise automatically into the `blood.demo/v2` IR:
 - Enforces the same `1 MiB` payload limit, max nesting depth `16`, and max array length `256`.
 - Maps top-level `bpm`, `theme`, `export`, `frame`, `narration`, `music`, `captions`, `zoom`, and `highlight`/`highlights` into v2 equivalents.
-- Maps `scenes` or `steps` (including `browser`, `terminal`, `card`, and `window` modes) into `blood.demo/v2` scenes.
+- Maps `scenes` or `steps` (`browser`, `terminal`, and `card` modes) into `blood.demo/v2` scenes.
 
 ## WCAG 2.3.1 & Privacy-Blur Invariants
 

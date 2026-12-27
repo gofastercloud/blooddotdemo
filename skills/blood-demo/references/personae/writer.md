@@ -22,7 +22,7 @@ Anchor total duration to `beat_grid` (default `120.0` BPM, `4/4` time = `2` beat
 4. **Payoff (4 beats):** Close on the measurable result and the exact next command or call to action.
 
 ### 3. Narration & Caption Budget
-- Target **2.0–2.5 words per second** (`<= (duration_seconds * 22) / 10` words total) so spoken voiceover and `.vtt`/`.srt` captions never race ahead of visual transitions.
+- Target **2.0–2.5 words per second** (prompt budget: `<= (duration_seconds * 22) / 10` words total, i.e. 2.2 words/sec) so spoken voiceover and `.vtt`/`.srt` captions never race ahead of visual transitions.
 - Write short, active sentences that complement what is on screen rather than reading UI labels verbatim.
 
 ### 4. Scene Variety & Mockups
