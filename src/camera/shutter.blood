@@ -1,0 +1,227 @@
+/// 180-degree Hann shutter tap scheduling and linear-light multi-tap accumulation.
+///
+/// Shutter blur accumulation occurs strictly in linear light prior to tone-mapping.
+namespace blooddotdemo
+
+/// Maximum number of temporal shutter taps permitted per frame.
+pub const MAX_SHUTTER_TAPS: u64 = 64
+
+/// Default 180-degree cinema shutter angle.
+pub const DEFAULT_SHUTTER_ANGLE_DEG: f64 = 180.0
+
+/// Configuration for Hann-windowed temporal shutter sampling.
+@derive(Copy, Eq)
+pub struct ShutterConfig {
+    /// Shutter angle in degrees (`0.0..=360.0`; `180.0` is half-frame exposure).
+    pub shutter_angle_deg: f64,
+    /// Number of temporal taps when motion exceeds `speed_threshold`.
+    pub tap_count: u64,
+    /// Speed below which scheduling collapses to a single unit-weight tap at `t_ns`.
+    pub speed_threshold: f64,
+}
+
+/// A single weighted temporal sample within a frame's shutter interval.
+@derive(Copy, Eq)
+pub struct ShutterTap {
+    pub t_ns: i64,
+    pub weight: f64,
+}
+
+/// Linear-light RGBA pixel (pre-tone-mapping).
+@derive(Copy, Eq)
+pub struct LinearPixel {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Linear-light framebuffer used for shutter accumulation before tone-mapping.
+pub struct LinearBuffer {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<LinearPixel>,
+}
+
+/// Errors raised by fail-closed linear-light shutter accumulation.
+@derive(Copy, Eq)
+pub enum ShutterError {
+    EmptyTaps,
+    TapFrameMismatch,
+    InvalidDimensions,
+    DimensionMismatch,
+    InvalidWeight,
+}
+
+/// Standard 180-degree Hann shutter configuration.
+priv fn shutter_config_default_180(tap_count: u64, speed_threshold: f64) -> ShutterConfig {
+    ShutterConfig {
+        shutter_angle_deg: DEFAULT_SHUTTER_ANGLE_DEG,
+        tap_count: tap_count,
+        speed_threshold: speed_threshold,
+    }
+}
+
+/// Creates a linear-light RGBA pixel.
+priv fn linear_pixel_new(r: f64, g: f64, b: f64, a: f64) -> LinearPixel {
+    LinearPixel { r: r, g: g, b: b, a: a }
+}
+
+/// Zeroed transparent black pixel in linear light.
+priv fn linear_pixel_zero() -> LinearPixel {
+    LinearPixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+/// Allocates a linear-light framebuffer filled with `fill`.
+priv fn linear_buffer_filled(width: u64, height: u64, fill: LinearPixel) -> LinearBuffer {
+    let count = width * height
+    let pixels = Vec.filled(count, fill)
+    LinearBuffer {
+        width: width,
+        height: height,
+        pixels: pixels,
+    }
+}
+
+/// Constructs a linear-light framebuffer from an explicit pixel vector.
+priv fn linear_buffer_from_pixels(
+    width: u64,
+    height: u64,
+    move pixels: Vec<LinearPixel>,
+) -> LinearBuffer fails { ShutterError } {
+    if width == 0 || height == 0 || pixels.len() != width * height {
+        fail .InvalidDimensions
+    }
+    LinearBuffer {
+        width: width,
+        height: height,
+        pixels: pixels,
+    }
+}
+
+priv fn finite_nonneg(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) && x >= 0.0 { x } else { fallback }
+}
+
+/// Computes normalised Hann-windowed shutter taps across `[t_ns - shutter_ns / 2, t_ns + shutter_ns / 2]`.
+///
+/// Collapses to a single unit-weight tap at `t_ns` when `speed` is below `config.speed_threshold`,
+/// non-finite, or when `frame_dt_ns <= 0` / `tap_count <= 1`.
+priv fn compute_shutter_taps(
+    t_ns: i64,
+    frame_dt_ns: i64,
+    speed: f64,
+    config: ShutterConfig,
+) -> Vec<ShutterTap> {
+    let threshold = finite_nonneg(config.speed_threshold, 0.0)
+    let angle = std.f64.clamp(finite_nonneg(config.shutter_angle_deg, 0.0), 0.0, 360.0)
+    let taps_n = if config.tap_count == 0 {
+        1
+    } else if config.tap_count > MAX_SHUTTER_TAPS {
+        MAX_SHUTTER_TAPS
+    } else {
+        config.tap_count
+    }
+
+    if !std.f64.is_finite(speed) || speed < threshold || taps_n <= 1 || frame_dt_ns <= 0 || angle <= 0.0 {
+        return [ShutterTap { t_ns: t_ns, weight: 1.0 }]
+    }
+
+    let shutter_ns_f = frame_dt_ns.to_f64() * (angle / 360.0)
+    let shutter_ns = std.f64.round(shutter_ns_f).to_i64()
+    if shutter_ns <= 0 {
+        return [ShutterTap { t_ns: t_ns, weight: 1.0 }]
+    }
+
+    let raw_taps: Vec<ShutterTap> = Vec.with_capacity(taps_n)
+    let weight_sum: f64 = 0.0
+    let n_f = taps_n.to_f64()
+
+    for i in 0..taps_n {
+        // Midpoint sampling in (0, 1) ensures strictly positive interior Hann weights
+        // and symmetric coverage across [t_ns - shutter_ns / 2, t_ns + shutter_ns / 2].
+        let u = (i.to_f64() + 0.5) / n_f
+        let hann = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * u))
+        let offset_f = (u - 0.5) * shutter_ns.to_f64()
+        let tap_t = t_ns + std.f64.round(offset_f).to_i64()
+        raw_taps.push(ShutterTap { t_ns: tap_t, weight: hann })
+        weight_sum += hann
+    }
+
+    if !std.f64.is_finite(weight_sum) || weight_sum <= 0.0 {
+        return [ShutterTap { t_ns: t_ns, weight: 1.0 }]
+    }
+
+    let inv_sum = 1.0 / weight_sum
+    [ShutterTap { t_ns: tap.t_ns, weight: tap.weight * inv_sum } for tap in raw_taps]
+}
+
+/// Accumulates multiple rendered linear-light framebuffers according to `taps`.
+///
+/// Fails closed on empty inputs, tap/frame count mismatches, invalid dimensions,
+/// or non-finite/negative tap weights.
+priv fn accumulate_shutter_taps(
+    taps: Vec<ShutterTap>,
+    frames: Vec<LinearBuffer>,
+) -> LinearBuffer fails { ShutterError } {
+    let count = taps.len()
+    if count == 0 {
+        fail .EmptyTaps
+    }
+    if frames.len() != count {
+        fail .TapFrameMismatch
+    }
+
+    let width = frames[0].width
+    let height = frames[0].height
+    let pixel_count = width * height
+    if width == 0 || height == 0 || frames[0].pixels.len() != pixel_count {
+        fail .InvalidDimensions
+    }
+
+    let total_weight: f64 = 0.0
+    for i in 0..count {
+        let w = taps[i].weight
+        if !std.f64.is_finite(w) || w < 0.0 {
+            fail .InvalidWeight
+        }
+        total_weight += w
+        if frames[i].width != width || frames[i].height != height || frames[i].pixels.len() != pixel_count {
+            fail .DimensionMismatch
+        }
+    }
+
+    if !std.f64.is_finite(total_weight) || total_weight <= 0.0 {
+        fail .InvalidWeight
+    }
+
+    let inv_weight = 1.0 / total_weight
+    let out_pixels: Vec<LinearPixel> = Vec.with_capacity(pixel_count)
+
+    for p in 0..pixel_count {
+        let r_acc: f64 = 0.0
+        let g_acc: f64 = 0.0
+        let b_acc: f64 = 0.0
+        let a_acc: f64 = 0.0
+        for t in 0..count {
+            let w = taps[t].weight * inv_weight
+            let px = frames[t].pixels[p]
+            r_acc += px.r * w
+            g_acc += px.g * w
+            b_acc += px.b * w
+            a_acc += px.a * w
+        }
+        out_pixels.push(LinearPixel {
+            r: r_acc,
+            g: g_acc,
+            b: b_acc,
+            a: a_acc,
+        })
+    }
+
+    LinearBuffer {
+        width: width,
+        height: height,
+        pixels: out_pixels,
+    }
+}
