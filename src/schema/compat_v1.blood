@@ -1,0 +1,602 @@
+/// Compatibility normaliser for legacy `demo-builder/v1` JSON storyboards
+/// and unified `load_storyboard` entrypoint.
+///
+/// Pure Blood `0.0.23` using `std.json` only; zero `unsafe` and zero I/O.
+namespace blooddotdemo.schema
+
+priv const SCHEMA_V1: str = "demo-builder/v1"
+priv const MAX_V1_NESTING_DEPTH: u64 = 16
+priv const MAX_V1_ARRAY_LEN: u64 = 256
+
+/// Unified error returned by `load_storyboard`.
+@derive(Eq)
+pub enum LoadError {
+    Parse(ParseError),
+    Validation(Vec<Diagnostic>),
+}
+
+priv struct TerminalDefaults {
+    cadence_beats_per_line: f64,
+    cadence_ms_per_char: f64,
+    cadence_line_pause_ms: f64,
+    has_char_cadence: bool,
+    shell: str,
+    cwd: Option<str>,
+    command: Option<str>,
+    lines: Vec<str>,
+}
+
+priv fn err(kind: ParseErrorKind, msg: str, offset: u64, field: Option<str>) -> ParseError {
+    ParseError { kind: kind, message: msg.clone(), offset: offset, field: field.clone() }
+}
+priv fn bad_json(b: std.json.Bad, src: [u8]) -> ParseError { from_json_bad(.MalformedJson, b, src) }
+priv fn bad_decode(b: std.json.Bad, src: [u8]) -> ParseError { from_json_bad(.DecodeFailed, b, src) }
+
+priv fn check_v1_caps(cur: std.json.Cursor, src: [u8], depth: u64) fails { ParseError } {
+    if depth > MAX_V1_NESTING_DEPTH {
+        fail err(.DecodeFailed, "v1 storyboard exceeds max nesting depth of ${MAX_V1_NESTING_DEPTH}", cur.offset(), .None)
+    }
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Array => {
+            let iter = cur
+            let count: u64 = 0
+            loop {
+                let .Some(elem) = (iter.next_elem() catch { b => fail bad_json(b, src) }) else { break }
+                count += 1
+                if count > MAX_V1_ARRAY_LEN {
+                    fail err(.DecodeFailed, "v1 array exceeds max of ${MAX_V1_ARRAY_LEN} elements", elem.offset(), .None)
+                }
+                check_v1_caps(elem, src, depth + 1)?
+            }
+        },
+        .Object => {
+            let iter = cur
+            loop {
+                let .Some(field) = (iter.next_field() catch { b => fail bad_json(b, src) }) else { break }
+                check_v1_caps(field.value, src, depth + 1)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn opt_cur(obj: std.json.Cursor, key: str, src: [u8]) -> Option<std.json.Cursor> fails { ParseError } {
+    let opt = obj.get_field(key) catch { b => fail bad_json(b, src) }
+    if opt is .Some(c) {
+        if (c.kind() catch { b => fail bad_json(b, src) }) == .Null { return .None }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn opt_str(obj: std.json.Cursor, key: str, src: [u8]) -> Option<str> fails { ParseError } {
+    let .Some(c) = opt_cur(obj, key, src)? else { return .None }
+    .Some(c.as_str() catch { b => fail bad_decode(b, src) })
+}
+
+priv fn opt_f64(obj: std.json.Cursor, key: str, src: [u8]) -> Option<f64> fails { ParseError } {
+    let .Some(c) = opt_cur(obj, key, src)? else { return .None }
+    let v = c.as_f64() catch { b => fail bad_decode(b, src) }
+    if !std.f64.is_finite(v) { fail err(.DecodeFailed, "field \"${key}\" must be finite", c.offset(), .Some(key.clone())) }
+    .Some(v)
+}
+
+priv fn opt_u32(obj: std.json.Cursor, key: str, src: [u8]) -> Option<u32> fails { ParseError } {
+    let .Some(c) = opt_cur(obj, key, src)? else { return .None }
+    let v = c.as_u64() catch { b => fail bad_decode(b, src) }
+    if v > 4_294_967_295 { fail err(.DecodeFailed, "field \"${key}\" exceeds u32 range", c.offset(), .Some(key.clone())) }
+    .Some(v.to_u32())
+}
+
+priv fn opt_str_any(obj: std.json.Cursor, k1: str, k2: str, src: [u8]) -> Option<str> fails { ParseError } {
+    if opt_str(obj, k1, src)? is .Some(v) { return .Some(v) }
+    opt_str(obj, k2, src)?
+}
+priv fn opt_f64_any(obj: std.json.Cursor, k1: str, k2: str, src: [u8]) -> Option<f64> fails { ParseError } {
+    if opt_f64(obj, k1, src)? is .Some(v) { return .Some(v) }
+    opt_f64(obj, k2, src)?
+}
+priv fn opt_cur_any(obj: std.json.Cursor, k1: str, k2: str, src: [u8]) -> Option<std.json.Cursor> fails { ParseError } {
+    if opt_cur(obj, k1, src)? is .Some(v) { return .Some(v) }
+    opt_cur(obj, k2, src)?
+}
+priv fn opt_bool(obj: std.json.Cursor, key: str, src: [u8]) -> Option<bool> fails { ParseError } {
+    let .Some(c) = opt_cur(obj, key, src)? else { return .None }
+    .Some(c.as_bool() catch { b => fail bad_decode(b, src) })
+}
+
+priv fn parse_str_array(cur: std.json.Cursor, key: str, src: [u8]) -> Vec<str> fails { ParseError } {
+    if (cur.kind() catch { b => fail bad_json(b, src) }) != .Array {
+        fail err(.DecodeFailed, "field \"${key}\" must be an array", cur.offset(), .Some(key.clone()))
+    }
+    let out: Vec<str> = []
+    let iter = cur
+    loop {
+        let .Some(elem) = (iter.next_elem() catch { b => fail bad_json(b, src) }) else { break }
+        out.push(elem.as_str() catch { b => fail bad_decode(b, src) })
+    }
+    out
+}
+
+priv fn parse_theme(name: str, off: u64) -> StudioTheme fails { ParseError } {
+    match name {
+        "catppuccin" => .Catppuccin, "midnight" => .Midnight, "sunset" => .Sunset,
+        "aurora" => .Aurora, "blood" => .Blood, "minimal" => .Minimal,
+        _ => fail err(.DecodeFailed, "unknown v1 theme: \"${name}\"", off, .Some("theme")),
+    }
+}
+
+priv fn parse_export(name: str, off: u64) -> ExportPreset fails { ParseError } {
+    match name {
+        "master" => .Master, "web" => .Web, "social-9x16" => .Social9x16, "prores" => .ProRes,
+        _ => fail err(.DecodeFailed, "unknown v1 export preset: \"${name}\"", off, .Some("export")),
+    }
+}
+
+priv fn parse_device(name: str, off: u64) -> DeviceKind fails { ParseError } {
+    match name {
+        "none" => .None, "macbook_pro" | "macbook" => .MacbookPro, "studio_display" => .StudioDisplay,
+        "iphone" => .Iphone, "browser_window" | "browser" => .BrowserWindow,
+        "terminal_window" | "terminal" => .TerminalWindow, "floating_slab" | "slab" => .FloatingSlab,
+        _ => fail err(.DecodeFailed, "unknown v1 frame device: \"${name}\"", off, .Some("frame.device")),
+    }
+}
+
+priv fn default_device_for_mode(mode: Option<str>) -> DeviceKind {
+    match mode { .Some("browser") => .BrowserWindow, .Some("terminal") => .TerminalWindow, _ => .FloatingSlab }
+}
+
+priv fn parse_camera_motion(name: str, off: u64) -> CameraMotion fails { ParseError } {
+    match name {
+        "spring" => .Spring, "ballistic" => .Ballistic, "linear" => .Linear, "ease_in_out" => .EaseInOut,
+        _ => fail err(.DecodeFailed, "unknown camera motion: \"${name}\"", off, .Some("zoom.motion")),
+    }
+}
+
+priv fn parse_highlight_kind(name: str, off: u64) -> HighlightKind fails { ParseError } {
+    match name {
+        "spotlight" => .Spotlight, "callout" => .Callout, "ring" => .Ring,
+        _ => fail err(.DecodeFailed, "unknown highlight kind: \"${name}\"", off, .Some("highlight.kind")),
+    }
+}
+
+priv fn parse_transition_kind(name: str, off: u64) -> TransitionKind fails { ParseError } {
+    match name {
+        "cut" => .Cut, "whip" => .Whip, "dissolve" => .Dissolve, "morph" => .Morph,
+        _ => fail err(.DecodeFailed, "unknown transition kind: \"${name}\"", off, .Some("transition.kind")),
+    }
+}
+
+priv fn parse_v1_frame(root: std.json.Cursor, mode: Option<str>, src: [u8]) -> (Canvas, StageConfig, bool) fails { ParseError } {
+    let canvas = Canvas.default()
+    let stage = StageConfig.default()
+    stage.device = default_device_for_mode(mode)
+    let explicit_device = false
+    if opt_u32(root, "width", src)? is .Some(w) { canvas.width = w }
+    if opt_u32(root, "height", src)? is .Some(h) { canvas.height = h }
+    if opt_u32(root, "fps", src)? is .Some(f) { canvas.fps = f }
+    let .Some(frame) = opt_cur(root, "frame", src)? else { return (canvas, stage, explicit_device) }
+    if (frame.kind() catch { b => fail bad_json(b, src) }) != .Object {
+        fail err(.DecodeFailed, "field \"frame\" must be an object", frame.offset(), .Some("frame"))
+    }
+    if opt_u32(frame, "width", src)? is .Some(w) { canvas.width = w }
+    if opt_u32(frame, "height", src)? is .Some(h) { canvas.height = h }
+    if opt_u32(frame, "fps", src)? is .Some(f) { canvas.fps = f }
+    if opt_bool(frame, "deep", src)? is .Some(d) { canvas.deep = d }
+    if opt_str(frame, "aspect", src)? is .Some(a) { canvas.aspect = a }
+    if opt_str(frame, "device", src)? is .Some(dev) {
+        stage.device = parse_device(dev, frame.offset())?
+        explicit_device = true
+    }
+    if opt_f64_any(frame, "tilt_x_deg", "tilt_x", src)? is .Some(tx) { stage.tilt_x_deg = tx }
+    if opt_f64_any(frame, "tilt_y_deg", "tilt_y", src)? is .Some(ty) { stage.tilt_y_deg = ty }
+    if opt_f64(frame, "elevation", src)? is .Some(el) { stage.elevation = el }
+    if opt_f64_any(frame, "corner_radius", "radius", src)? is .Some(cr) { stage.corner_radius = cr }
+    if opt_bool(frame, "shadow", src)? is .Some(sh) { stage.shadow = sh }
+    (canvas, stage, explicit_device)
+}
+
+priv fn parse_zoom_obj(obj: std.json.Cursor, src: [u8]) -> CameraKeyframe fails { ParseError } {
+    let motion = match opt_str(obj, "motion", src)? {
+        .Some(m) => parse_camera_motion(m, obj.offset())?,
+        .None => CameraMotion.Spring,
+    }
+    CameraKeyframe {
+        at_beat: opt_f64_any(obj, "at_beat", "at", src)? ?? 0.0,
+        zoom: opt_f64_any(obj, "zoom", "scale", src)? ?? opt_f64(obj, "factor", src)? ?? 1.0,
+        pan_x: opt_f64_any(obj, "pan_x", "x", src)? ?? 0.0,
+        pan_y: opt_f64_any(obj, "pan_y", "y", src)? ?? 0.0,
+        dolly: opt_f64(obj, "dolly", src)? ?? 0.0,
+        motion: motion,
+        stiffness: opt_f64(obj, "stiffness", src)? ?? 180.0,
+        damping: opt_f64(obj, "damping", src)? ?? 22.0,
+    }
+}
+
+priv fn parse_v1_zoom(cur: std.json.Cursor, src: [u8]) -> Vec<CameraKeyframe> fails { ParseError } {
+    let out: Vec<CameraKeyframe> = []
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Number => {
+            let z = cur.as_f64() catch { b => fail bad_decode(b, src) }
+            if !std.f64.is_finite(z) { fail err(.DecodeFailed, "zoom must be finite", cur.offset(), .Some("zoom")) }
+            out.push(CameraKeyframe {
+                at_beat: 0.0, zoom: z, pan_x: 0.0, pan_y: 0.0, dolly: 0.0,
+                motion: .Spring, stiffness: 180.0, damping: 22.0,
+            })
+        },
+        .Object => out.push(parse_zoom_obj(cur, src)?),
+        .Array => {
+            let iter = cur
+            loop {
+                let .Some(elem) = (iter.next_elem() catch { b => fail bad_json(b, src) }) else { break }
+                if (elem.kind() catch { b => fail bad_json(b, src) }) != .Object {
+                    fail err(.DecodeFailed, "zoom array element must be an object", elem.offset(), .Some("zoom"))
+                }
+                out.push(parse_zoom_obj(elem, src)?)
+            }
+        },
+        _ => fail err(.DecodeFailed, "zoom must be a number, object, or array", cur.offset(), .Some("zoom")),
+    }
+    out
+}
+
+priv fn parse_hl_obj(obj: std.json.Cursor, src: [u8]) -> Highlight fails { ParseError } {
+    let kind = match opt_str(obj, "kind", src)? {
+        .Some(k) => parse_highlight_kind(k, obj.offset())?,
+        .None => HighlightKind.Spotlight,
+    }
+    Highlight {
+        kind: kind,
+        x: opt_f64(obj, "x", src)? ?? 0.5,
+        y: opt_f64(obj, "y", src)? ?? 0.5,
+        width: opt_f64(obj, "width", src)? ?? 0.25,
+        height: opt_f64(obj, "height", src)? ?? 0.12,
+        label: opt_str(obj, "label", src)?,
+        at_beat: opt_f64(obj, "at_beat", src)? ?? opt_f64(obj, "at", src)? ?? 0.0,
+        duration_beats: opt_f64(obj, "duration_beats", src)? ?? 2.0,
+    }
+}
+
+priv fn parse_v1_highlights(cur: std.json.Cursor, src: [u8]) -> Vec<Highlight> fails { ParseError } {
+    let out: Vec<Highlight> = []
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Object => out.push(parse_hl_obj(cur, src)?),
+        .Array => {
+            let iter = cur
+            loop {
+                let .Some(elem) = (iter.next_elem() catch { b => fail bad_json(b, src) }) else { break }
+                if (elem.kind() catch { b => fail bad_json(b, src) }) != .Object {
+                    fail err(.DecodeFailed, "highlight element must be an object", elem.offset(), .Some("highlight"))
+                }
+                out.push(parse_hl_obj(elem, src)?)
+            }
+        },
+        _ => fail err(.DecodeFailed, "highlight must be an object or array", cur.offset(), .Some("highlight")),
+    }
+    out
+}
+
+priv fn is_audio_path(s: str) -> bool {
+    s.starts_with("/") || s.starts_with("./") || s.starts_with("assets/")
+        || s.ends_with(".wav") || s.ends_with(".mp3") || s.ends_with(".flac")
+        || s.ends_with(".m4a") || s.ends_with(".ogg")
+}
+
+priv fn parse_v1_narration(cur: std.json.Cursor, src: [u8]) -> NarrationConfig fails { ParseError } {
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Str => {
+            let s = cur.as_str() catch { b => fail bad_decode(b, src) }
+            if is_audio_path(s) { NarrationConfig { path: .Some(s), text: .None, voice: .None, gain_db: 0.0 } }
+            else { NarrationConfig { path: .None, text: .Some(s), voice: .None, gain_db: 0.0 } }
+        },
+        .Object => NarrationConfig {
+            path: opt_str(cur, "path", src)?, text: opt_str(cur, "text", src)?,
+            voice: opt_str(cur, "voice", src)?, gain_db: opt_f64(cur, "gain_db", src)? ?? 0.0,
+        },
+        _ => fail err(.DecodeFailed, "narration must be a string or object", cur.offset(), .Some("narration")),
+    }
+}
+
+priv fn parse_v1_music(cur: std.json.Cursor, src: [u8]) -> MusicConfig fails { ParseError } {
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Str => MusicConfig {
+            path: .Some(cur.as_str() catch { b => fail bad_decode(b, src) }),
+            gain_db: -12.0, duck_db: -6.0, fade_in_ms: 500, fade_out_ms: 1000,
+        },
+        .Object => MusicConfig {
+            path: opt_str(cur, "path", src)?, gain_db: opt_f64(cur, "gain_db", src)? ?? -12.0,
+            duck_db: opt_f64(cur, "duck_db", src)? ?? -6.0, fade_in_ms: opt_u32(cur, "fade_in_ms", src)? ?? 500,
+            fade_out_ms: opt_u32(cur, "fade_out_ms", src)? ?? 1000,
+        },
+        _ => fail err(.DecodeFailed, "music must be a string or object", cur.offset(), .Some("music")),
+    }
+}
+
+priv fn parse_v1_captions(cur: std.json.Cursor, src: [u8]) -> CaptionConfig fails { ParseError } {
+    let cfg = CaptionConfig.default()
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Bool => { cfg.enabled = cur.as_bool() catch { b => fail bad_decode(b, src) } },
+        .Object => {
+            if opt_bool(cur, "enabled", src)? is .Some(v) { cfg.enabled = v }
+            if opt_str(cur, "style", src)? is .Some(v) { cfg.style = v }
+            if opt_str(cur, "position", src)? is .Some(v) { cfg.position = v }
+            if opt_bool(cur, "burn_in", src)? is .Some(v) { cfg.burn_in = v }
+            if opt_bool(cur, "export_vtt", src)? is .Some(v) { cfg.export_vtt = v }
+            if opt_bool(cur, "export_srt", src)? is .Some(v) { cfg.export_srt = v }
+        },
+        _ => fail err(.DecodeFailed, "captions must be a boolean or object", cur.offset(), .Some("captions")),
+    }
+    cfg
+}
+
+priv fn apply_cadence(mut td: TerminalDefaults, cur: std.json.Cursor, src: [u8]) fails { ParseError } {
+    match cur.kind() catch { b => fail bad_json(b, src) } {
+        .Str => {
+            let s = cur.as_str() catch { b => fail bad_decode(b, src) }
+            match s {
+                "instant" | "fast" => { td.cadence_beats_per_line = 0.5; td.has_char_cadence = false },
+                "normal" => { td.cadence_beats_per_line = 1.0; td.has_char_cadence = false },
+                "slow" => { td.cadence_beats_per_line = 1.5; td.has_char_cadence = false },
+                _ => fail err(.DecodeFailed, "unknown terminal cadence: \"${s}\"", cur.offset(), .Some("terminal.cadence")),
+            }
+        },
+        .Number => {
+            let ms = cur.as_f64() catch { b => fail bad_decode(b, src) }
+            if !std.f64.is_finite(ms) || ms <= 0.0 {
+                fail err(.DecodeFailed, "terminal.cadence must be > 0", cur.offset(), .Some("terminal.cadence"))
+            }
+            td.cadence_ms_per_char = ms
+            td.has_char_cadence = true
+        },
+        .Object => {
+            let ms = opt_f64(cur, "ms_per_char", src)? ?? td.cadence_ms_per_char
+            if ms <= 0.0 { fail err(.DecodeFailed, "terminal.cadence.ms_per_char must be > 0", cur.offset(), .Some("terminal.cadence")) }
+            let pause = opt_f64(cur, "line_pause_ms", src)? ?? td.cadence_line_pause_ms
+            if pause < 0.0 { fail err(.DecodeFailed, "terminal.cadence.line_pause_ms must be >= 0", cur.offset(), .Some("terminal.cadence")) }
+            td.cadence_ms_per_char = ms
+            td.cadence_line_pause_ms = pause
+            td.has_char_cadence = true
+        },
+        _ => fail err(.DecodeFailed, "terminal.cadence must be a string, number, or object", cur.offset(), .Some("terminal.cadence")),
+    }
+}
+
+priv fn parse_terminal_defaults(root: std.json.Cursor, src: [u8]) -> TerminalDefaults fails { ParseError } {
+    let td = TerminalDefaults {
+        cadence_beats_per_line: 1.0, cadence_ms_per_char: 35.0, cadence_line_pause_ms: 250.0,
+        has_char_cadence: false, shell: "zsh", cwd: .None, command: .None, lines: [],
+    }
+    let .Some(term) = opt_cur(root, "terminal", src)? else { return td }
+    if (term.kind() catch { b => fail bad_json(b, src) }) != .Object {
+        fail err(.DecodeFailed, "field \"terminal\" must be an object", term.offset(), .Some("terminal"))
+    }
+    if opt_cur(term, "cadence", src)? is .Some(cad) { apply_cadence(mut td, cad, src)? }
+    if opt_str(term, "shell", src)? is .Some(sh) { td.shell = sh }
+    if opt_str(term, "cwd", src)? is .Some(cwd) { td.cwd = .Some(cwd) }
+    if opt_str_any(term, "command", "cmd", src)? is .Some(cmd) { td.command = .Some(cmd) }
+    if opt_cur(term, "lines", src)? is .Some(lc) { td.lines = parse_str_array(lc, "terminal.lines", src)? }
+    td
+}
+
+priv fn terminal_duration_beats(command: Option<str>, lines: Vec<str>, td: TerminalDefaults, bpm: f64) -> f64 {
+    let line_count = lines.len() + if command is .Some(_) { 1 } else { 0 }
+    if td.has_char_cadence {
+        let chars: u64 = if command is .Some(cmd) { cmd.len() } else { 0 }
+        for i in 0..lines.len() { chars += lines[i].len() }
+        let total_ms = (chars.to_f64() * td.cadence_ms_per_char) + (line_count.to_f64() * td.cadence_line_pause_ms)
+        let beats = total_ms * (bpm / 60_000.0)
+        return if beats < 2.0 { 2.0 } else { beats }
+    }
+    let beats = line_count.to_f64() * td.cadence_beats_per_line
+    if beats < 4.0 { 4.0 } else { beats }
+}
+
+priv fn parse_v1_scene(
+    obj: std.json.Cursor,
+    default_mode: Option<str>,
+    default_stage: StageConfig,
+    explicit_device: bool,
+    term_defaults: TerminalDefaults,
+    sb_title: Option<str>,
+    bpm: f64,
+    src: [u8],
+) -> Scene fails { ParseError } {
+    let mode_opt = opt_str_any(obj, "mode", "type", src)?
+    let mode = match mode_opt {
+        .Some(m) => m,
+        .None => match default_mode {
+            .Some(m) => m.clone(),
+            .None => fail err(.DecodeFailed, "v1 scene missing \"mode\"", obj.offset(), .Some("mode")),
+        },
+    }
+    let stage = default_stage
+    if !explicit_device { stage.device = default_device_for_mode(.Some(mode.clone())) }
+    let local_td = term_defaults.clone()
+    if opt_cur(obj, "cadence", src)? is .Some(cad) { apply_cadence(mut local_td, cad, src)? }
+
+    let kind = match mode {
+        "browser" => {
+            let .Some(url) = opt_str(obj, "url", src)? else {
+                fail err(.DecodeFailed, "browser scene requires \"url\"", obj.offset(), .Some("url"))
+            }
+            if url.is_empty() {
+                fail err(.DecodeFailed, "browser scene \"url\" must not be empty", obj.offset(), .Some("url"))
+            }
+            SceneKind.Browser {
+                url: url,
+                viewport_width: opt_u32(obj, "viewport_width", src)? ?? 1440,
+                viewport_height: opt_u32(obj, "viewport_height", src)? ?? 900,
+                scroll_y: opt_f64_any(obj, "scroll_y", "scroll", src)? ?? 0.0,
+            }
+        },
+        "terminal" => {
+            let cmd: Option<str> = if opt_str_any(obj, "command", "cmd", src)? is .Some(c) { .Some(c) } else { local_td.command.clone() }
+            let lines = if opt_cur_any(obj, "lines", "output", src)? is .Some(lc) {
+                parse_str_array(lc, "lines", src)?
+            } else {
+                local_td.lines.clone()
+            }
+            SceneKind.Terminal {
+                command: cmd,
+                lines: lines,
+                shell: opt_str(obj, "shell", src)? ?? local_td.shell.clone(),
+                cwd: if opt_str(obj, "cwd", src)? is .Some(c) { .Some(c) } else { local_td.cwd.clone() },
+            }
+        },
+        "card" => {
+            let title = match opt_str(obj, "title", src)? {
+                .Some(t) => t,
+                .None => match sb_title {
+                    .Some(t) => t.clone(),
+                    .None => fail err(.DecodeFailed, "card scene requires \"title\"", obj.offset(), .Some("title")),
+                },
+            }
+            SceneKind.Card {
+                title: title,
+                subtitle: opt_str(obj, "subtitle", src)?,
+                badge: opt_str(obj, "badge", src)?,
+                body: opt_str(obj, "body", src)?,
+            }
+        },
+        _ => fail err(.DecodeFailed, "unsupported v1 mode: \"${mode}\"", obj.offset(), .Some("mode")),
+    }
+
+    let duration_beats = if opt_f64(obj, "duration_beats", src)? is .Some(db) {
+        db
+    } else if opt_f64(obj, "duration_ms", src)? is .Some(ms) {
+        ms * (bpm / 60_000.0)
+    } else if opt_f64(obj, "duration", src)? is .Some(sec) {
+        sec * (bpm / 60.0)
+    } else {
+        match kind {
+            .Terminal { command, lines, shell: _, cwd: _ } => terminal_duration_beats(command, lines, local_td, bpm),
+            _ => 4.0,
+        }
+    }
+
+    let camera = if opt_cur(obj, "zoom", src)? is .Some(zc) { parse_v1_zoom(zc, src)? } else { [] }
+    let highlights = if opt_cur_any(obj, "highlight", "highlights", src)? is .Some(hc) { parse_v1_highlights(hc, src)? } else { [] }
+
+    let transition = Transition.default()
+    if opt_cur(obj, "transition", src)? is .Some(tc) {
+        match tc.kind() catch { b => fail bad_json(b, src) } {
+            .Str => { transition.kind = parse_transition_kind(tc.as_str() catch { b => fail bad_decode(b, src) }, tc.offset())? },
+            .Object => {
+                if opt_str(tc, "kind", src)? is .Some(name) { transition.kind = parse_transition_kind(name, tc.offset())? }
+                if opt_f64(tc, "duration_beats", src)? is .Some(db) { transition.duration_beats = db }
+            },
+            _ => fail err(.DecodeFailed, "transition must be a string or object", tc.offset(), .Some("transition")),
+        }
+    }
+
+    Scene {
+        id: opt_str(obj, "id", src)?, kind: kind, duration_beats: duration_beats, stage: stage,
+        camera: camera, blur: [], highlights: highlights, cursor: [],
+        transition: transition, pip: .None, narration: opt_str(obj, "narration", src)?,
+    }
+}
+
+/// Parses a legacy `demo-builder/v1` JSON storyboard into the canonical `blood.demo/v2` IR.
+///
+/// Enforces payload size (`<= 1 MiB`), nesting depth (`<= 16`), and array length (`<= 256`)
+/// caps before normalisation.
+pub fn parse_v1(input: str) -> Storyboard fails { ParseError } {
+    if input.len() > MAX_PAYLOAD_BYTES {
+        fail err(.PayloadTooLarge, "storyboard payload exceeds 1 MiB limit (${input.len()} bytes)", MAX_PAYLOAD_BYTES, .None)
+    }
+    let bytes = std.bytes.of_str(input)
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+    if (root.kind() catch { b => fail bad_json(b, src) }) != .Object {
+        fail err(.MalformedJson, "storyboard root must be a JSON object", root.offset(), .None)
+    }
+    if opt_cur(root, "schema", src)? is .Some(sc) {
+        let ver = sc.as_str() catch { b => fail bad_decode(b, src) }
+        if ver != SCHEMA_V1 {
+            fail err(.UnsupportedSchema, "unsupported v1 schema version: \"${ver}\"", sc.offset(), .Some("schema"))
+        }
+    }
+    check_v1_caps(root, src, 0)?
+
+    let sb = Storyboard.default()
+    sb.title = opt_str(root, "title", src)?
+    if opt_str(root, "theme", src)? is .Some(t) { sb.theme = parse_theme(t, root.offset())? }
+    if opt_f64(root, "bpm", src)? is .Some(bpm) { sb.beat_grid.bpm = bpm }
+    if opt_str(root, "export", src)? is .Some(ex) { sb.export = parse_export(ex, root.offset())? }
+
+    let mode = opt_str(root, "mode", src)?
+    let (canvas, stage, explicit_device) = parse_v1_frame(root, mode, src)?
+    sb.canvas = canvas
+    if opt_cur(root, "narration", src)? is .Some(nc) { sb.audio.narration = .Some(parse_v1_narration(nc, src)?) }
+    if opt_cur(root, "music", src)? is .Some(mc) { sb.audio.music = .Some(parse_v1_music(mc, src)?) }
+    if opt_cur(root, "captions", src)? is .Some(cc) { sb.captions = parse_v1_captions(cc, src)? }
+
+    let term_defaults = parse_terminal_defaults(root, src)?
+    if opt_cur_any(root, "scenes", "steps", src)? is .Some(arr) {
+        if (arr.kind() catch { b => fail bad_json(b, src) }) != .Array {
+            fail err(.DecodeFailed, "scenes/steps must be an array", arr.offset(), .Some("scenes"))
+        }
+        let iter = arr
+        loop {
+            let .Some(elem) = (iter.next_elem() catch { b => fail bad_json(b, src) }) else { break }
+            if (elem.kind() catch { b => fail bad_json(b, src) }) != .Object {
+                fail err(.DecodeFailed, "scene entry must be an object", elem.offset(), .Some("scenes"))
+            }
+            sb.scenes.push(parse_v1_scene(elem, mode, stage, explicit_device, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
+        }
+    } else if mode is .Some(_) {
+        sb.scenes.push(parse_v1_scene(root, mode, stage, explicit_device, term_defaults, sb.title, sb.beat_grid.bpm, src)?)
+    } else {
+        fail err(.DecodeFailed, "v1 storyboard requires \"mode\", \"scenes\", or \"steps\"", root.offset(), .None)
+    }
+    if sb.scenes.is_empty() {
+        fail err(.DecodeFailed, "v1 storyboard must contain at least one scene", root.offset(), .Some("scenes"))
+    }
+    if opt_cur(root, "zoom", src)? is .Some(zc) {
+        if sb.scenes[0].camera.is_empty() { sb.scenes[0].camera = parse_v1_zoom(zc, src)? }
+    }
+    if opt_cur_any(root, "highlight", "highlights", src)? is .Some(hc) {
+        if sb.scenes[0].highlights.is_empty() { sb.scenes[0].highlights = parse_v1_highlights(hc, src)? }
+    }
+    sb
+}
+
+priv fn has_v1_shape(root: std.json.Cursor, src: [u8]) -> bool fails { ParseError } {
+    opt_cur(root, "mode", src)?.is_some()
+        || opt_cur(root, "scenes", src)?.is_some()
+        || opt_cur(root, "steps", src)?.is_some()
+        || opt_cur(root, "frame", src)?.is_some()
+        || opt_cur(root, "terminal", src)?.is_some()
+}
+
+/// Unified storyboard loader that auto-detects `blood.demo/v2` vs legacy `demo-builder/v1`,
+/// parses into canonical `Storyboard` IR, and runs `validate_storyboard` fail-closed.
+pub fn load_storyboard(input: str) -> Storyboard fails { LoadError } {
+    if input.len() > MAX_PAYLOAD_BYTES {
+        fail LoadError.Parse(err(.PayloadTooLarge, "storyboard payload exceeds 1 MiB limit (${input.len()} bytes)", MAX_PAYLOAD_BYTES, .None))
+    }
+    let bytes = std.bytes.of_str(input)
+    let src = bytes.view_of()
+    let root = std.json.Cursor.new(src)
+    if (root.kind() catch { b => fail LoadError.Parse(bad_json(b, src)) }) != .Object {
+        fail LoadError.Parse(err(.MalformedJson, "storyboard root must be a JSON object", root.offset(), .None))
+    }
+    let sb = match opt_cur(root, "schema", src) catch { e => fail LoadError.Parse(e) } {
+        .Some(sc) => {
+            let ver = sc.as_str() catch { b => fail LoadError.Parse(bad_decode(b, src)) }
+            if ver == SCHEMA_V2 { parse_v2(input) catch { e => fail LoadError.Parse(e) } }
+            else if ver == SCHEMA_V1 { parse_v1(input) catch { e => fail LoadError.Parse(e) } }
+            else { fail LoadError.Parse(err(.UnsupportedSchema, "unsupported schema version: \"${ver}\"", sc.offset(), .Some("schema"))) }
+        },
+        .None => {
+            if has_v1_shape(root, src) catch { e => fail LoadError.Parse(e) } {
+                parse_v1(input) catch { e => fail LoadError.Parse(e) }
+            } else {
+                fail LoadError.Parse(err(.MissingSchema, "missing required \"schema\" field", 0, .Some("schema")))
+            }
+        },
+    }
+    let diags = validate_storyboard(sb)
+    if !diags.is_empty() { fail LoadError.Validation(diags) }
+    sb
+}
