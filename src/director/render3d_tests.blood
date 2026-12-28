@@ -1,0 +1,83 @@
+/// Unit tests for Director 3D scene planning.
+namespace blooddotdemo.director
+
+fn s3(kind: ShotKind) -> Shot {
+    Shot { id: "m", kind: kind, duration_ms: 2000, seed: 1, prompt: "" }
+}
+
+fn spec(asset: str) -> Scene3dSpec {
+    Scene3dSpec { asset: asset.clone(), shader: .Toon, scale_milli: 1500 }
+}
+
+test "plan appends shader and asset args after base argv" {
+    let inv = plan_scene3d(s3(.Scene3d), "shots/ab/x.shot", spec("assets/ship.glb"))?
+    assert(inv.runner == .Retina)
+    assert(inv.argv.len() == 8)
+    assert(inv.argv[4] == "--shader=toon")
+    assert(inv.argv[5] == "--asset=assets/ship.glb")
+    assert(inv.argv[6] == "--asset-format=glb")
+    assert(inv.argv[7] == "--scale-milli=1500")
+}
+
+test "non scene3d shots are rejected" {
+    let res = try plan_scene3d(s3(.Card), "shots/x", spec("a.obj"))
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == .NotScene3d)
+        },
+    }
+}
+
+test "unconfined asset paths are rejected" {
+    for p in ["", "/a.glb", "../a.glb", "a/../b.glb", "a\\b.glb", "c:a.glb", "a=b.glb"] {
+        let res = try validate_scene3d(spec(p))
+        match res {
+            .Ok(_) => assert(false),
+            .Err(e) => {
+                assert(e.kind == .InvalidAsset)
+            },
+        }
+    }
+}
+
+test "unsupported format and bad scale are rejected" {
+    let r1 = try validate_scene3d(spec("a.fbx"))
+    match r1 {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == .UnsupportedFormat)
+        },
+    }
+    let bad = Scene3dSpec { asset: "a.obj", shader: .Flat, scale_milli: 0 }
+    let r2 = try validate_scene3d(bad)
+    match r2 {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == .InvalidScale)
+        },
+    }
+}
+
+test "shader names round trip and unknown names fail" {
+    for s in [Shader.Flat, Shader.Pbr, Shader.Toon, Shader.Hologram] {
+        assert(parse_shader(shader_name(s))? == s)
+    }
+    let res = try parse_shader("Toon")
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == .InvalidShader)
+        },
+    }
+}
+
+test "invalid output path surfaces as plan error" {
+    let res = try plan_scene3d(s3(.Scene3d), "../x", spec("a.obj"))
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == .InvalidPlan)
+        },
+    }
+}
