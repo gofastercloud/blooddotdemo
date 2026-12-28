@@ -1,0 +1,178 @@
+/// Deterministic tests for the WebApp readiness probe, the `.mov` cache verdict and the PNG dimension
+/// checks (SPEC.md §7.1). Readiness runs on `http.Client.Stub` and `std.sys.Clock.Fixed`, so nothing
+/// touches the network or sleeps. The cache verdict is judged on canned ffprobe replies, so no
+/// ffmpeg or ffprobe process is spawned.
+namespace bdd.media
+
+/// The name of a cache verdict, so tests can compare it without a derived equality.
+priv fn action_name(a: CacheAction) -> str {
+    match a {
+        .Build => "build",
+        .Reuse => "reuse",
+        .Rebuild => "rebuild",
+    }
+}
+
+/// Appends the 32-bit big-endian form of `v` to `out`.
+priv fn put_be32(mut out: Vec<u8>, v: u64) {
+    out.push(((v / 16777216) % 256).to_u8())
+    out.push(((v / 65536) % 256).to_u8())
+    out.push(((v / 256) % 256).to_u8())
+    out.push((v % 256).to_u8())
+}
+
+/// A PNG header: signature, IHDR length and tag, then `width` and `height`. Enough for `png_size`.
+priv fn png_head(width: u64, height: u64, tag: str) -> Vec<u8> {
+    let out = Vec.new()
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+    put_be32(mut out, 13)
+    let t = std.bytes.of_str(tag)
+    for i in 0..t.len() {
+        out.push(t[i])
+    }
+    put_be32(mut out, width)
+    put_be32(mut out, height)
+    out
+}
+
+test "a ready status is 200 through 399 and nothing else" {
+    assert !is_ready_status(199)
+    assert is_ready_status(200)
+    assert is_ready_status(302)
+    assert is_ready_status(399)
+    assert !is_ready_status(400)
+    assert !is_ready_status(503)
+}
+
+test "ready_once follows the status of the WebApp and refuses a 5xx or an absent server" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1:3000/" }, 302, "")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1:4000/" }, 503, "")
+        assert ready_once("http://127.0.0.1:3000/")
+        assert !ready_once("http://127.0.0.1:4000/")
+        assert !ready_once("http://127.0.0.1:5000/")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "poll_ready returns at the first ready answer and does not ask again" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1:3000/" }, 200, "ok")
+        assert poll_ready("http://127.0.0.1:3000/", 5, 0).is_ok()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "poll_ready gives up after its attempts when the WebApp never answers ready" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1:4000/" }, 503, "down")
+        assert poll_ready("http://127.0.0.1:4000/", 3, 0).is_err()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "poll_ready with zero attempts asks nothing and fails" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        assert poll_ready("http://127.0.0.1:3000/", 0, 0).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "the start command runs through sh in the background with its output discarded" {
+    let argv = boot_argv("npm run dev")
+    assert argv.len() == 3
+    assert argv[0] == "sh"
+    assert argv[1] == "-c"
+    assert argv[2].contains("npm run dev")
+    assert argv[2].contains(">/dev/null 2>&1 &")
+}
+
+test "a cached .mov with a valid ProRes 1920x1080 60 fps probe is reused" {
+    assert action_name(cache_action(true, .Ok("prores,1920,1080,60/1"))) == "reuse"
+    assert action_name(cache_action(true, .Ok("prores,1920,1080,60/1\n"))) == "reuse"
+}
+
+test "a missing cache file is built, whatever a probe would say" {
+    assert action_name(cache_action(false, .Err("no cache file"))) == "build"
+    assert action_name(cache_action(false, .Ok("prores,1920,1080,60/1"))) == "build"
+}
+
+test "the cache path names the .mov by the digest of its WebM" {
+    assert mov_cache_path(".bdd/cas", "abc123") == ".bdd/cas/abc123.mov"
+}
+
+test "garbage cached bytes are rebuilt and never blindly accepted" {
+    assert action_name(cache_action(true, .Ok("not a movie"))) == "rebuild"
+    assert action_name(cache_action(true, .Ok(""))) == "rebuild"
+    assert action_name(cache_action(true, .Err("ffprobe could not read x.mov"))) == "rebuild"
+    assert action_name(cache_action(true, .Ok("h264,1920,1080,60/1"))) == "rebuild"
+    assert action_name(cache_action(true, .Ok("prores,1280,720,60/1"))) == "rebuild"
+    assert action_name(cache_action(true, .Ok("prores,1920,1080,30/1"))) == "rebuild"
+    assert action_name(cache_action(true, .Ok("prores,1920,1080,60000/1001"))) == "rebuild"
+}
+
+test "parse_probe reads the four fields of an ffprobe reply" {
+    match parse_probe("prores,1920,1080,60/1\n") {
+        .Ok(info) => {
+            assert info.codec == "prores"
+            assert info.width == 1920
+            assert info.height == 1080
+            assert info.fps_num == 60
+            assert info.fps_den == 1
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+test "parse_probe rejects replies with a missing, short or non-numeric field" {
+    assert parse_probe("garbage").is_err()
+    assert parse_probe("").is_err()
+    assert parse_probe("prores,x,1080,60/1").is_err()
+    assert parse_probe("prores,1920,1080,60").is_err()
+    assert parse_probe("prores,1920,1080").is_err()
+}
+
+test "verify_mov_info accepts only ProRes at 1920x1080 and exactly 60 fps" {
+    assert verify_mov_info(MovInfo { codec: "prores", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_ok()
+    assert verify_mov_info(MovInfo { codec: "hevc", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_err()
+    assert verify_mov_info(MovInfo { codec: "prores", width: 1280, height: 720, fps_num: 60, fps_den: 1 }).is_err()
+    assert verify_mov_info(MovInfo { codec: "prores", width: 1920, height: 1080, fps_num: 60, fps_den: 0 }).is_err()
+    assert verify_mov_info(MovInfo { codec: "prores", width: 1920, height: 1080, fps_num: 120, fps_den: 2 }).is_ok()
+}
+
+test "a 1920x1080 PNG passes the dimension check" {
+    assert verify_png_1080p(png_head(1920, 1080, "IHDR")).is_ok()
+}
+
+test "a PNG of any other size fails the dimension check" {
+    assert verify_png_1080p(png_head(1280, 720, "IHDR")).is_err()
+    assert verify_png_1080p(png_head(1080, 1920, "IHDR")).is_err()
+}
+
+test "png_size reads width and height from IHDR" {
+    match png_size(png_head(1920, 1080, "IHDR")) {
+        .Ok(s) => {
+            assert s.width == 1920
+            assert s.height == 1080
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+test "png_size rejects a short file, a wrong signature and a missing IHDR" {
+    let short = Vec.new()
+    short.push(137u8)
+    short.push(80u8)
+    assert png_size(short).is_err()
+    let bad_sig = png_head(1920, 1080, "IHDR")
+    bad_sig[0] = 0u8
+    assert png_size(bad_sig).is_err()
+    assert png_size(png_head(1920, 1080, "IDAT")).is_err()
+}

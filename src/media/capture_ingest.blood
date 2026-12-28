@@ -1,0 +1,345 @@
+/// WebApp capture ingest for `collective-sw/bloodwright` v0.1.1 (SPEC.md §7.1).
+///
+/// Three jobs. `ready_once` and `poll_ready` wait for the target `--url` to answer HTTP 200..399,
+/// optionally booting a `--start-cmd` first. `ingest_mov` turns the raw WebM recording into a
+/// 1920x1080, 60 fps, all-intra ProRes `.mov` at `<cas_dir>/<sha>.mov`. `png_size` and
+/// `verify_png_1080p` check the hero PNG dimensions.
+///
+/// A cached `.mov` is never trusted on sight: `cache_action` judges its ffprobe report with the same
+/// rules as a fresh encode, and a bad file is deleted and rebuilt. The encode lands at a partial
+/// path first and is renamed into place only after it verifies, so a failed encode never leaves a
+/// file that looks like a cache hit. Pure judgements take their probe output as a value, so the
+/// tests never spawn ffprobe or touch the disk.
+namespace bdd.media
+
+/// Width and height every capture must have, in pixels (SPEC §7.1: the 1920x1080 viewport).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const MOV_WIDTH: u64 = 1920
+
+/// Height every capture must have, in pixels.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const MOV_HEIGHT: u64 = 1080
+
+/// Frame rate of the normalised `.mov`, in whole frames per second.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const MOV_FPS: u64 = 60
+
+/// Lowest HTTP status that counts as a ready WebApp.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const READY_MIN_STATUS: u64 = 200
+
+/// Highest HTTP status that counts as a ready WebApp.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const READY_MAX_STATUS: u64 = 399
+
+/// Time limit for one readiness request, in milliseconds.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const READY_TIMEOUT_MS: u64 = 2000
+
+/// The fields of a `.mov` that the normaliser must get right, read back with ffprobe.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub struct MovInfo { codec: str, width: u64, height: u64, fps_num: u64, fps_den: u64 }
+
+/// The pixel size of a PNG, read from its IHDR chunk.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub struct PngSize { width: u64, height: u64 }
+
+/// What to do with a `.mov` cache path: use the file as it is, or build it (again).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub enum CacheAction { Build, Reuse, Rebuild }
+
+/// Parses one ffprobe reply made with `-show_entries stream=codec_name,width,height,r_frame_rate -of csv=p=0`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn parse_probe(csv: str) -> Result<MovInfo, str> {
+    let parts = csv.trim().split(",")
+    if parts.len() != 4 {
+        return .Err("ffprobe reply is not codec,width,height,fps")
+    }
+    let rate = parts[3].split("/")
+    if rate.len() != 2 {
+        return .Err("ffprobe frame rate is not a fraction")
+    }
+    try {
+        .Ok(MovInfo {
+            codec: parts[0].clone(),
+            width: std.num.parse_u64(parts[1])?,
+            height: std.num.parse_u64(parts[2])?,
+            fps_num: std.num.parse_u64(rate[0])?,
+            fps_den: std.num.parse_u64(rate[1])?,
+        })
+    } catch {
+        _ => .Err("ffprobe reply has a malformed field"),
+    }
+}
+
+/// Requires an all-intra ProRes stream, 1920x1080, at exactly `MOV_FPS` frames per second.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn verify_mov_info(info: MovInfo) -> Result<(), str> {
+    if info.codec != "prores" {
+        return .Err("mov codec is ${info.codec}, not all-intra ProRes")
+    }
+    if info.width != MOV_WIDTH || info.height != MOV_HEIGHT {
+        return .Err("mov is ${info.width}x${info.height}, not 1920x1080")
+    }
+    if info.fps_den == 0 || info.fps_num != MOV_FPS * info.fps_den {
+        return .Err("mov frame rate is ${info.fps_num}/${info.fps_den}, not 60 fps")
+    }
+    .Ok(())
+}
+
+/// Reads the width and height from a PNG's IHDR chunk. Only the first 24 bytes are needed.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn png_size(data: [u8]) -> Result<PngSize, str> {
+    if data.len() < 24 {
+        return .Err("PNG is shorter than its IHDR chunk")
+    }
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8 {
+        if data[i] != sig[i] {
+            return .Err("file is not a PNG")
+        }
+    }
+    if !bytes_are(data, 12, "IHDR") {
+        return .Err("PNG does not start with an IHDR chunk")
+    }
+    .Ok(PngSize { width: be32(data, 16), height: be32(data, 20) })
+}
+
+/// Requires a PNG of exactly 1920x1080 (SPEC §7.1 hero and macro stills).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn verify_png_1080p(data: [u8]) -> Result<(), str> {
+    let size = png_size(data)?
+    if size.width != MOV_WIDTH || size.height != MOV_HEIGHT {
+        return .Err("PNG is ${size.width}x${size.height}, not 1920x1080")
+    }
+    .Ok(())
+}
+
+/// True when `code` is an HTTP status that counts as a ready WebApp: 200 through 399.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn is_ready_status(code: u64) -> bool {
+    code >= READY_MIN_STATUS && code <= READY_MAX_STATUS
+}
+
+/// One GET of `url`. True when it answers with a ready status; a transport error counts as not ready.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn ready_once(url: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: READY_TIMEOUT_MS })
+    try {
+        let resp = http.Client.execute(req)?
+        is_ready_status(resp.status.to_u64())
+    } catch {
+        _ => false,
+    }
+}
+
+/// Asks `url` up to `attempts` times, pausing `interval_ms` between asks. Fails once every ask is refused.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn poll_ready(url: str, attempts: u64, interval_ms: u64) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    for attempt in 0..attempts {
+        if ready_once(url) {
+            return .Ok(())
+        }
+        if interval_ms > 0 && attempt + 1 < attempts {
+            std.sys.Clock.sleep(std.time.Duration { ns: (interval_ms * 1000000).to_i64() })
+        }
+    }
+    .Err("WebApp ${url} did not answer HTTP 200..399 after ${attempts} attempts")
+}
+
+/// The argv that runs `start_cmd` in the background through `sh`, with its output sent to /dev/null.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn boot_argv(start_cmd: str) -> Vec<str> {
+    let argv = Vec.new()
+    argv.push("sh")
+    argv.push("-c")
+    argv.push("(${start_cmd}) >/dev/null 2>&1 &")
+    argv
+}
+
+/// Makes the WebApp ready: when `url` is not already answering and `start_cmd` is set, boots the
+/// dev server, then polls with `poll_ready`. An empty `start_cmd` only polls.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -> Result<(), str> needs { http.Client, std.sys.Clock, std.sys.Process } {
+    if start_cmd.len() > 0 && !ready_once(url) {
+        if !run_ok(boot_argv(start_cmd)) {
+            return .Err("start command could not be launched: ${start_cmd}")
+        }
+    }
+    poll_ready(url, attempts, interval_ms)
+}
+
+/// The cache path of the `.mov` made from the WebM whose SHA-256 is `webm_sha`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn mov_cache_path(cas_dir: str, webm_sha: str) -> str {
+    "${cas_dir}/${webm_sha}.mov"
+}
+
+/// Decides what to do with a cache path. `present` says the file exists; `probe` is its ffprobe reply,
+/// read only when it exists. A file is reused only when its reply passes `verify_mov_info`. An absent
+/// file is built. Anything else, unreadable or corrupt, is rebuilt.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn cache_action(present: bool, probe: Result<str, str>) -> CacheAction {
+    if !present {
+        return CacheAction.Build
+    }
+    let good = match probe {
+        .Ok(csv) => mov_csv_ok(csv),
+        .Err(_) => false,
+    }
+    if good { CacheAction.Reuse } else { CacheAction.Rebuild }
+}
+
+/// Returns the `.mov` for the WebM with digest `webm_sha`, under `cas_dir`. A cache hit is probed and
+/// verified first; a corrupt hit is deleted and rebuilt. Fails when the encode cannot be verified.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+pub fn ingest_mov(webm: str, cas_dir: str, webm_sha: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let final_path = mov_cache_path(cas_dir, webm_sha)
+    let partial = "${cas_dir}/${webm_sha}.partial.mov"
+    let present = exists_at(final_path)
+    let action = if present { cache_action(true, probe_csv(final_path)) } else { CacheAction.Build }
+    match action {
+        .Reuse => .Ok(final_path),
+        .Build => build_mov(webm, partial, final_path),
+        .Rebuild => {
+            remove_quiet(final_path)
+            build_mov(webm, partial, final_path)
+        }
+    }
+}
+
+/// Runs ffprobe on `path` and returns its reply, or `Err` when ffprobe cannot read the file.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+pub fn probe_csv(path: str) -> Result<str, str> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.argv_command(ffprobe_argv(path))
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Null
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout.clone())
+    } catch {
+        _ => .Err("ffprobe could not read ${path}"),
+    }
+}
+
+/// The ffprobe argv that reads the first video stream's codec, size and frame rate as one CSV line.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn ffprobe_argv(path: str) -> Vec<str> {
+    let argv = Vec.new()
+    argv.push("ffprobe")
+    argv.push("-v")
+    argv.push("error")
+    argv.push("-select_streams")
+    argv.push("v:0")
+    argv.push("-show_entries")
+    argv.push("stream=codec_name,width,height,r_frame_rate")
+    argv.push("-of")
+    argv.push("csv=p=0")
+    argv.push(path.clone())
+    argv
+}
+
+/// True when ffprobe reads `path` and its reply passes `verify_mov_info`.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn mov_file_ok(path: str) -> bool needs { std.sys.Process } {
+    match probe_csv(path) {
+        .Ok(csv) => mov_csv_ok(csv),
+        .Err(_) => false,
+    }
+}
+
+/// True when the ffprobe reply `csv` parses and passes `verify_mov_info`.
+priv fn mov_csv_ok(csv: str) -> bool {
+    match parse_probe(csv) {
+        .Ok(info) => verify_mov_info(info).is_ok(),
+        .Err(_) => false,
+    }
+}
+
+/// Encodes `webm` to `partial`, verifies it, then renames it to `final_path`. The partial file is
+/// always removed on failure, so no unverified `.mov` is left behind.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn build_mov(webm: str, partial: str, final_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    remove_quiet(partial)
+    if !encode_mov(webm, partial) || !mov_file_ok(partial) {
+        remove_quiet(partial)
+        return .Err("could not build a verified 1920x1080 60 fps ProRes .mov from ${webm}")
+    }
+    try {
+        std.sys.Fs.rename(partial, final_path)?
+        .Ok(final_path.clone())
+    } catch {
+        _ => .Err("could not publish ${final_path}"),
+    }
+}
+
+/// Runs ffmpeg to write `webm` as 60 fps all-intra ProRes 422 HQ at `partial`. True on success.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn encode_mov(webm: str, partial: str) -> bool needs { std.sys.Process } {
+    let argv = Vec.new()
+    argv.push("ffmpeg")
+    argv.push("-v")
+    argv.push("error")
+    argv.push("-y")
+    argv.push("-i")
+    argv.push(webm.clone())
+    argv.push("-an")
+    argv.push("-c:v")
+    argv.push("prores_ks")
+    argv.push("-profile:v")
+    argv.push("3")
+    argv.push("-pix_fmt")
+    argv.push("yuv422p10le")
+    argv.push("-r")
+    argv.push("60")
+    argv.push(partial.clone())
+    run_ok(argv)
+}
+
+/// Runs `argv` with its output discarded. True when it exits 0.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn run_ok(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// True when `path` exists. An unreadable path counts as absent.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn exists_at(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        _ => false,
+    }
+}
+
+/// Deletes `path` when it exists. Failures are ignored: the caller re-checks through ffprobe anyway.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if exists_at(path) {
+        std.sys.Fs.remove(path) catch {
+            _ => (),
+        }
+    }
+}
+
+/// True when the bytes of `data` at `off` spell out `tag`.
+priv fn bytes_are(data: [u8], off: u64, tag: str) -> bool {
+    let want = std.bytes.of_str(tag)
+    for i in 0..want.len() {
+        if data[off + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The big-endian 32-bit integer at `off` in `data`.
+priv fn be32(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 16777216 + data[off + 1].to_u64() * 65536 + data[off + 2].to_u64() * 256 + data[off + 3].to_u64()
+}
