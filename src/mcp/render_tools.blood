@@ -314,7 +314,7 @@ pub fn handle_render_demo_with_services(
     if (try check_not_cancelled()) is .Err(e) { blooddotdemo.encode.remove_files_if_present(staged_paths); return .Err(e) }
     emit_phase_progress(ctx.progress_token, "publish", tot, tot, 0)
     let pub_req = blooddotdemo.encode.PublishRequest {
-        output_dir: root.canonical, overwrite: args.overwrite, recovery_tag: "clot-recovery",
+        output_dir: root.canonical.clone(), overwrite: args.overwrite, recovery_tag: "clot-recovery",
         video: blooddotdemo.encode.PublishArtefact { kind: "video", staged_path: video_stage, target_rel_path: video_rel },
         webm: match (webm_stage, webm_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "webm", staged_path: s, target_rel_path: r }), _ => .None },
         poster: match (poster_stage, poster_rel) { (.Some(s), .Some(r)) => .Some(blooddotdemo.encode.PublishArtefact { kind: "poster", staged_path: s, target_rel_path: r }), _ => .None },

@@ -122,7 +122,7 @@ priv fn session_bytes(sb: blooddotdemo.schema.Storyboard, plates: Vec<blooddotde
 
 priv fn format_load_error(err: blooddotdemo.schema.LoadError) -> SessionError {
     match err {
-        .Parse(p) => .LoadFailed { message: p.message },
+        .Parse(p) => .LoadFailed { message: p.message.clone() },
         .Validation(diags) => {
             let msg = if diags.is_empty() { "storyboard validation failed" } else { diags[0].message.clone() }
             .LoadFailed { message: msg }
