@@ -1,0 +1,91 @@
+/// Unit tests for Director audio planning.
+namespace blooddotdemo.director
+
+fn track(id: str, kind: AudioKind, prompt: str) -> AudioTrack {
+    AudioTrack { id: id.clone(), kind: kind, prompt: prompt.clone(), duration_ms: 2000, seed: 3 }
+}
+
+fn has_amix(argv: Vec<str>) -> bool {
+    for a in argv {
+        if a.contains("amix") {
+            return true
+        }
+    }
+    false
+}
+
+test "each audio kind maps to a fal model" {
+    assert(fal_model(.Music) == "fal-ai/stable-audio")
+    assert(fal_model(.Sfx) == "fal-ai/elevenlabs/sound-effects")
+    assert(fal_model(.Tts) == "fal-ai/kokoro/american-english")
+}
+
+test "audio generation argv keeps prompt in one argument" {
+    let argv = build_generation(track("m", .Music, "--evil"), "audio/m.wav")?
+    assert(argv.len() == 7)
+    assert(argv[2] == "fal-ai/stable-audio")
+    assert(argv[3] == "--duration-ms=2000")
+    assert(argv[4] == "--seed=3")
+    assert(argv[5] == "--out=audio/m.wav")
+    assert(argv[6] == "--prompt=--evil")
+}
+
+test "audio generation omits empty prompt flag" {
+    let argv = build_generation(track("s", .Sfx, ""), "audio/s.wav")?
+    assert(argv.len() == 6)
+}
+
+test "audio generation rejects unconfined paths" {
+    for p in ["", "/etc/x", "../x", "a/../x", "a\\b", "file:/tmp/x.wav", "http://h/x.wav", "-evil.wav", "a:b", "a\nb"] {
+        let res = try build_generation(track("m", .Music, ""), p)
+        match res {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.kind == .InvalidPath),
+        }
+    }
+}
+
+test "single-track master bypasses amix and applies loudnorm" {
+    let argv = build_master(["audio/a.wav"], "out/m.wav", true)?
+    assert(!has_amix(argv))
+    assert(argv[argv.len() - 2] == "loudnorm=I=-14:TP=-1.5:LRA=11")
+    assert(argv[argv.len() - 1] == "out/m.wav")
+}
+
+test "two or more tracks emit amix with the exact input count" {
+    let two = build_master(["a.wav", "b.wav"], "m.wav", true)?
+    assert(two[7] == "amix=inputs=2:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11")
+    let three = build_master(["a.wav", "b.wav", "c.wav"], "m.wav", true)?
+    assert(three[9] == "amix=inputs=3:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11")
+}
+
+test "overwrite flag selects -y or -n" {
+    assert(build_master(["a.wav"], "m.wav", true)?[1] == "-y")
+    assert(build_master(["a.wav"], "m.wav", false)?[1] == "-n")
+}
+
+test "empty inputs and unconfined paths fail master" {
+    let none: Vec<str> = []
+    match try build_master(none, "m.wav", true) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .NoTracks),
+    }
+    match try build_master(["../a.wav"], "m.wav", true) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .InvalidPath),
+    }
+    for p in ["file:/tmp/x.wav", "http://h/a.wav", "-i"] {
+        match try build_master([p.clone()], "m.wav", true) {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.kind == .InvalidPath),
+        }
+        match try build_master(["a.wav"], p, true) {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.kind == .InvalidPath),
+        }
+    }
+    match try build_master(["a.wav"], "/abs.wav", true) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .InvalidPath),
+    }
+}
