@@ -1,0 +1,175 @@
+/// Sharded parallel frame-range planning and hardware `h264_videotoolbox` argv
+/// builder for fast 1080p60 rendering.
+///
+/// Splits a frame timeline into contiguous, gap-free shards (default 4 workers)
+/// and builds explicit shell-free `ffmpeg` argv vectors per shard. Pure and
+/// deterministic: no clocks, no I/O.
+namespace blooddotdemo.encode
+
+/// Default number of parallel render workers.
+pub const DEFAULT_RENDER_WORKERS: u32 = 4
+
+/// Maximum accepted worker count.
+pub const MAX_RENDER_WORKERS: u32 = 16
+
+/// Errors produced by parallel render planning.
+@derive(Copy, Eq, std.Json)
+pub enum ParallelRenderError {
+    ZeroFrames,
+    InvalidWorkerCount,
+    InvalidDimensions,
+    InvalidPath,
+}
+
+/// Half-open frame range `[start_frame, end_frame)` assigned to one worker.
+@derive(Copy, Eq, std.Json)
+pub struct ShardRange {
+    pub worker: u32,
+    pub start_frame: u64,
+    pub end_frame: u64,
+}
+
+/// Number of frames in `range`.
+pub fn ShardRange.frame_count(range: ShardRange) -> u64 {
+    range.end_frame - range.start_frame
+}
+
+/// Split `total_frames` into `workers` contiguous shards. Remainder frames go
+/// one each to the earliest shards; workers beyond the frame count are dropped
+/// so no shard is empty.
+pub fn plan_shards(total_frames: u64, workers: u32) -> Vec<ShardRange> fails { ParallelRenderError } {
+    if total_frames == 0 {
+        fail .ZeroFrames
+    }
+    if workers == 0 || workers > MAX_RENDER_WORKERS {
+        fail .InvalidWorkerCount
+    }
+    let w = workers.to_u64()
+    let used = if w > total_frames { total_frames } else { w }
+    let base = total_frames / used
+    let extra = total_frames % used
+    let shards: Vec<ShardRange> = []
+    let cursor: u64 = 0
+    for i in 0..used {
+        let len = if i < extra { base + 1 } else { base }
+        shards.push(ShardRange {
+            worker: i.to_u32(),
+            start_frame: cursor,
+            end_frame: cursor + len,
+        })
+        cursor = cursor + len
+    }
+    shards
+}
+
+/// Plan shards with the default 4 workers.
+pub fn plan_default_shards(total_frames: u64) -> Vec<ShardRange> fails { ParallelRenderError } {
+    plan_shards(total_frames, DEFAULT_RENDER_WORKERS)?
+}
+
+/// Return the start timestamp of `range` in nanoseconds at `fps`.
+pub fn shard_start_ns(range: ShardRange, fps: u32) -> u64 {
+    range.start_frame * 1_000_000_000 / fps.to_u64()
+}
+
+/// Hardware encode preset for 1080p60-class output.
+@derive(Copy, Eq, std.Json)
+pub struct HwRenderPreset {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+/// 1080p60 preset at 16 Mbps.
+pub fn HwRenderPreset.hd1080p60() -> HwRenderPreset {
+    HwRenderPreset { width: 1920, height: 1080, fps: 60, bitrate_kbps: 16000 }
+}
+
+priv fn segment_is_safe(seg: str) -> bool {
+    seg != "" && !seg.starts_with("-") && !seg.starts_with(".")
+}
+
+/// Fail-closed path policy: relative, plain-segment paths only. Rejects
+/// absolute paths, `..`/`.`/hidden/empty segments, URL/protocol forms (`:`),
+/// backslashes, globs, shell metacharacters, control characters, and any path
+/// without an allowed extension. Symlink resolution is I/O and so is the
+/// caller's job: stage into a fresh directory the caller owns. Overwrites are
+/// refused by ffmpeg itself via `-n`.
+priv fn path_is_safe(path: str, exts: Vec<str>) -> bool {
+    if path == "" || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    for banned in [
+        "..", ":", "\\", "~", "%", "*", "?", "[", "]", "{", "}", "<", ">", "\"", "'",
+        "#", "!", "(", ")", "=", ",", ";", "|", "&", "$", "`", "\n", "\r", "\t", " ",
+    ] {
+        if path.contains(banned) {
+            return false
+        }
+    }
+    for seg in path.split("/") {
+        if !segment_is_safe(seg) {
+            return false
+        }
+    }
+    for ext in exts {
+        if path.ends_with(ext) {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the shell-free `ffmpeg` argv for one shard: raw RGBA frames on stdin,
+/// encoded with `h264_videotoolbox` (hardware only, no software fallback).
+pub fn build_vt_shard_argv(
+    preset: HwRenderPreset,
+    range: ShardRange,
+    out_path: str,
+) -> Vec<str> fails { ParallelRenderError } {
+    if preset.width == 0 || preset.height == 0 || preset.fps == 0 || preset.bitrate_kbps == 0 {
+        fail .InvalidDimensions
+    }
+    if !path_is_safe(out_path, [".mp4", ".mov"]) || range.end_frame <= range.start_frame {
+        fail .InvalidPath
+    }
+    let maxrate = preset.bitrate_kbps + preset.bitrate_kbps / 2
+    let args: Vec<str> = [
+        "-hide_banner", "-n",
+        "-f", "rawvideo",
+        "-pixel_format", "rgba",
+        "-video_size", "${preset.width}x${preset.height}",
+        "-framerate", "${preset.fps}",
+        "-i", "pipe:0",
+        "-frames:v", "${range.frame_count()}",
+        "-c:v", "h264_videotoolbox",
+        "-allow_sw", "0",
+        "-realtime", "0",
+        "-profile:v", "high",
+        "-b:v", "${preset.bitrate_kbps}k",
+        "-maxrate", "${maxrate}k",
+        "-bufsize", "${maxrate * 2}k",
+        "-g", "${preset.fps * 2}",
+        "-pix_fmt", "yuv420p",
+        "-an",
+        out_path.clone(),
+    ]
+    args
+}
+
+/// Build the concat-demuxer argv that stitches shard outputs listed in
+/// `list_path` into `out_path` without re-encoding.
+pub fn build_concat_argv(list_path: str, out_path: str) -> Vec<str> fails { ParallelRenderError } {
+    if !path_is_safe(list_path, [".txt"]) || !path_is_safe(out_path, [".mp4", ".mov"]) {
+        fail .InvalidPath
+    }
+    [
+        "-hide_banner", "-n",
+        "-f", "concat", "-safe", "1", "-protocol_whitelist", "file",
+        "-i", list_path.clone(),
+        "-c", "copy",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ]
+}

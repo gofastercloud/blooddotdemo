@@ -1,0 +1,100 @@
+/// Deterministic tests for `src/encode/parallel_render.blood`.
+namespace blooddotdemo.encode
+
+priv fn pr_has_pair(args: Vec<str>, flag: str, value: str) -> bool {
+    let n = args.len()
+    for i in 0..(n - 1) {
+        if args[i] == flag && args[i + 1] == value {
+            return true
+        }
+    }
+    false
+}
+
+test "plan_shards splits 1800 frames into four contiguous gap-free shards" {
+    let .Ok(shards) = try plan_default_shards(1800) else { assert(false); return }
+    assert(shards.len() == 4)
+    let cursor: u64 = 0
+    for s in shards {
+        assert(s.start_frame == cursor)
+        assert(s.frame_count() == 450)
+        cursor = s.end_frame
+    }
+    assert(cursor == 1800)
+}
+
+test "plan_shards distributes remainders and drops empty shards" {
+    let .Ok(shards) = try plan_shards(10, 4) else { assert(false); return }
+    assert(shards[0].frame_count() == 3)
+    assert(shards[1].frame_count() == 3)
+    assert(shards[2].frame_count() == 2)
+    assert(shards[3].frame_count() == 2)
+    assert(shards[3].end_frame == 10)
+    let .Ok(tiny) = try plan_shards(2, 4) else { assert(false); return }
+    assert(tiny.len() == 2)
+    assert(shard_start_ns(tiny[1], 60) == 16_666_666)
+}
+
+test "plan_shards rejects zero frames and bad worker counts" {
+    assert((try plan_shards(0, 4)) == .Err(.ZeroFrames))
+    assert((try plan_shards(100, 0)) == .Err(.InvalidWorkerCount))
+    assert((try plan_shards(100, 17)) == .Err(.InvalidWorkerCount))
+}
+
+test "build_vt_shard_argv emits hardware-only h264_videotoolbox argv" {
+    let preset = HwRenderPreset.hd1080p60()
+    let range = ShardRange { worker: 1, start_frame: 450, end_frame: 900 }
+    let .Ok(argv) = try build_vt_shard_argv(preset, range, "staging/shard1.mp4") else { assert(false); return }
+    assert(pr_has_pair(argv, "-c:v", "h264_videotoolbox"))
+    assert(pr_has_pair(argv, "-allow_sw", "0"))
+    assert(pr_has_pair(argv, "-video_size", "1920x1080"))
+    assert(pr_has_pair(argv, "-framerate", "60"))
+    assert(pr_has_pair(argv, "-frames:v", "450"))
+    assert(pr_has_pair(argv, "-b:v", "16000k"))
+    assert(pr_has_pair(argv, "-maxrate", "24000k"))
+    assert(argv[argv.len() - 1] == "staging/shard1.mp4")
+}
+
+test "argv builders reject unsafe paths and invalid presets" {
+    let preset = HwRenderPreset.hd1080p60()
+    let range = ShardRange { worker: 0, start_frame: 0, end_frame: 10 }
+    assert((try build_vt_shard_argv(preset, range, "../evil.mp4")) == .Err(.InvalidPath))
+    assert((try build_vt_shard_argv(preset, range, "a; rm")) == .Err(.InvalidPath))
+    let empty = ShardRange { worker: 0, start_frame: 5, end_frame: 5 }
+    assert((try build_vt_shard_argv(preset, empty, "o.mp4")) == .Err(.InvalidPath))
+    let bad = HwRenderPreset { width: 0, height: 1080, fps: 60, bitrate_kbps: 1 }
+    assert((try build_vt_shard_argv(bad, range, "o.mp4")) == .Err(.InvalidDimensions))
+    assert((try build_concat_argv("-x", "o.mp4")) == .Err(.InvalidPath))
+}
+
+test "argv builders fail closed on absolute, protocol, hidden and extensionless paths" {
+    let preset = HwRenderPreset.hd1080p60()
+    let range = ShardRange { worker: 0, start_frame: 0, end_frame: 10 }
+    for bad in ["/etc/o.mp4", "file:o.mp4", "rtmp://h/o.mp4", "pipe:1", "a\\b.mp4", "~/o.mp4",
+                ".hid/o.mp4", "a//o.mp4", "./o.mp4", "dir/", "o.exe", "o", "o*.mp4", "o\n.mp4"] {
+        assert((try build_vt_shard_argv(preset, range, bad)) == .Err(.InvalidPath))
+        assert((try build_concat_argv("list.txt", bad)) == .Err(.InvalidPath))
+    }
+    assert((try build_concat_argv("/tmp/list.txt", "o.mp4")) == .Err(.InvalidPath))
+    assert((try build_concat_argv("list.sh", "o.mp4")) == .Err(.InvalidPath))
+}
+
+test "argv builders never force overwrite" {
+    let preset = HwRenderPreset.hd1080p60()
+    let range = ShardRange { worker: 0, start_frame: 0, end_frame: 10 }
+    let .Ok(a) = try build_vt_shard_argv(preset, range, "s/o.mp4") else { assert(false); return }
+    let .Ok(c) = try build_concat_argv("s/l.txt", "o.mp4") else { assert(false); return }
+    for argv in [a.clone(), c.clone()] {
+        assert(!argv.contains("-y"))
+        assert(argv.contains("-n"))
+    }
+    assert(pr_has_pair(c, "-safe", "1"))
+}
+
+test "build_concat_argv stream-copies shards with faststart" {
+    let .Ok(argv) = try build_concat_argv("staging/list.txt", "out.mp4") else { assert(false); return }
+    assert(pr_has_pair(argv, "-f", "concat"))
+    assert(pr_has_pair(argv, "-c", "copy"))
+    assert(pr_has_pair(argv, "-movflags", "+faststart"))
+    assert(argv[argv.len() - 1] == "out.mp4")
+}
