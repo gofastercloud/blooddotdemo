@@ -9,6 +9,12 @@ Package {
         // bandage-ignore-next-line new-access -- bsqlite is the SQLite driver for the SPEC §4.2 whiteboard: it needs Fs (WAL db file), Clock (busy_timeout) and Stdio (diagnostics); its declared caps are required by blood pkg lock.
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "toml", source: .Blood },
+        // bandage-ignore-next-line new-access -- 1P pkg/mcp is the stdio MCP server core for `bdd mcp-board` (SPEC §4.3); it declares no capabilities.
+        Dep { name: "mcp", source: .Blood },
+        // bandage-ignore-next-line new-access -- 1P pkg/mcp/stdio is the newline-delimited stdio transport for mcp.Session (SPEC §4.3); it needs Stdio only.
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        // bandage-ignore-next-line new-access -- 1P pkg/jsonrpc is the JSON-RPC 2.0 codec under pkg/mcp (SPEC §4.3); it declares no capabilities.
+        Dep { name: "jsonrpc", source: .Blood },
         // bandage-ignore-next-line new-access -- 1P pkg/http is the Fal.ai queue HTTPS/SSE client (SPEC §7.2): it needs Net (queue.fal.run), Clock (request timeouts), Scheduler (task pool); Process and Random are the caps pkg/http declares.
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]

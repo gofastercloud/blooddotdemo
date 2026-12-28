@@ -1,0 +1,103 @@
+/// Stdio transport for `bdd mcp-board` (SPEC.md §4.3). `pkg/mcp` is sans-I/O: `mcp.stdio.Runner`
+/// owns the stdin/stdout framing (newline-delimited JSON-RPC) and this module routes each event
+/// from `mcp.Session` to `mcp_tools.dispatch` and the JSON-RPC error replies.
+namespace bdd.board
+
+/// Server name and version advertised in `initialize`.
+priv const SERVER_NAME: str = "bdd"
+
+/// Serves MCP over stdio for `project` until stdin closes. Returns the process status.
+pub fn serve(project: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match build_catalog() {
+        .Ok(catalog) => start(project, move catalog),
+        .Err(why) => {
+            report(why)
+            2
+        }
+    }
+}
+
+/// Opens the MCP session over `catalog` and pumps stdio until the transport stops.
+priv fn start(project: str, move catalog: mcp.Catalog) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), bdd.version()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        pump(project, mut runner, mut session)
+        0
+    } catch {
+        _ => {
+            report("mcp session could not start")
+            2
+        }
+    }
+}
+
+/// Reads one application event at a time, answers it, and stops at end of input or broken pipe.
+priv fn pump(project: str, mut runner: mcp.stdio.Runner, mut session: mcp.Session) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    while running(runner) {
+        match next_event(mut runner, mut session) {
+            .Ok(.Some(event)) => handle(project, mut session, event),
+            .Ok(.None) => (),
+            .Err(why) => {
+                report(why)
+                break
+            }
+        }
+    }
+    let _ = flush_pending(mut runner, mut session)
+}
+
+/// True while the stdio transport has neither reached end of input nor a broken pipe.
+priv fn running(runner: mcp.stdio.Runner) -> bool {
+    match mcp.stdio.Runner.stop_reason(runner) {
+        .Running => true,
+        _ => false,
+    }
+}
+
+/// The next application event (`.Ok(.None)` at end of input or broken pipe), or `.Err` when the
+/// transport fails, so the pump stops instead of spinning on a persistent read error.
+priv fn next_event(mut runner: mcp.stdio.Runner, mut session: mcp.Session) -> Result<Option<mcp.Event>, str> needs { std.sys.Stdio } {
+    try {
+        .Ok(mcp.stdio.Runner.next(mut runner, mut session)?)
+    } catch {
+        _ => .Err("stdio transport failed"),
+    }
+}
+
+/// Writes any replies still queued after the last event.
+priv fn flush_pending(mut runner: mcp.stdio.Runner, mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    try {
+        mcp.stdio.Runner.flush(mut runner, mut session)?
+    } catch {
+        _ => false,
+    }
+}
+
+/// Answers one event: tool calls run their handler, unsupported requests get `method not found`,
+/// and notifications need no reply.
+priv fn handle(project: str, mut session: mcp.Session, event: mcp.Event) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match event {
+        .CallTool { call } => {
+            let result = dispatch(project, call.name.clone(), call.arguments_raw.clone())
+            let _ = mcp.Session.reply_tool(mut session, call.id, move result)
+        }
+        .ListResources { request } => unsupported(mut session, request.id),
+        .ReadResource { request } => unsupported(mut session, request.id),
+        .ListPrompts { request } => unsupported(mut session, request.id),
+        .GetPrompt { request } => unsupported(mut session, request.id),
+        _ => (),
+    }
+}
+
+/// Replies to a request this server does not implement with JSON-RPC `method not found`.
+priv fn unsupported(mut session: mcp.Session, id: mcp.CallId) -> () {
+    let _ = mcp.Session.reply_error(mut session, id, jsonrpc.RpcError.method_not_found())
+}
+
+/// Writes one diagnostic line to stderr; stdout is reserved for JSON-RPC frames.
+priv fn report(message: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("bdd mcp-board: ${message}\n")) catch {
+        _ => (),
+    }
+}

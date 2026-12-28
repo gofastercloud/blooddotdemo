@@ -1,0 +1,381 @@
+/// `bdd mcp-board` tool catalogue, argument decoding and handlers (SPEC.md §4.3).
+///
+/// Five tools: `board_get_lease`, `board_register_asset`, `board_bloodshot_catalog`,
+/// `board_check_module` and `board_commit_receipt`. Every handler takes the project root and
+/// returns `Result<str, str>`; `dispatch` turns the text into a successful tool result and the
+/// message into an error result. Writes go through the single-writer `store.submit` / `store.drain`
+/// pair (SPEC.md §4.1).
+namespace bdd.board
+
+/// The MCP catalogue of the five whiteboard tools, or an error if a schema is malformed.
+pub fn build_catalog() -> Result<mcp.Catalog, str> {
+    try {
+        let tools: Vec<mcp.Tool> = Vec.new()
+        tools.push(tool("board_get_lease", "Lease a slot: owned_file, expected_rev, project_meta.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
+        tools.push(tool("board_register_asset", "Hash a project-local file into .bdd/cas and return its immutable path and sha256.", "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"meta_json\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"kind\"]}")?)
+        tools.push(tool("board_bloodshot_catalog", "Search the pinned Bloodshot 0.0.23 catalogue for exact signatures.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\",\"limit\"]}")?)
+        tools.push(tool("board_check_module", "Run the Blood type and effect checker for a slot and return its diagnostics.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
+        tools.push(tool("board_commit_receipt", "Commit a receipt iff expected_rev matches the slot's current rev.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"},\"expected_rev\":{\"type\":\"integer\"},\"artifact_sha256\":{\"type\":\"string\"},\"metrics_json\":{\"type\":\"string\"},\"verdict\":{\"type\":\"string\"}},\"required\":[\"slot_id\",\"expected_rev\",\"artifact_sha256\",\"metrics_json\",\"verdict\"]}")?)
+        .Ok(mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?)
+    } catch {
+        _ => .Err("mcp tool catalogue is invalid"),
+    }
+}
+
+/// Runs one tool call against the project at `project` and wraps the outcome as an MCP result.
+pub fn dispatch(project: str, name: str, args: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match run_tool(project, name, args) {
+        .Ok(text) => mcp.Tool.Result.text(text),
+        .Err(why) => mcp.Tool.Result.error(why),
+    }
+}
+
+/// Builds one tool definition from its name, description and JSON Schema text.
+priv fn tool(name: str, desc: str, schema: str) -> Result<mcp.Tool, str> {
+    try {
+        .Ok(mcp.Tool.new(name.clone(), desc.clone(), mcp.Schema.parse(schema)?))
+    } catch {
+        _ => .Err("bad schema for ${name}"),
+    }
+}
+
+/// Decodes the arguments and routes the call to its handler.
+priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let obj = parse_args(args)?
+    if name == "board_get_lease" {
+        return get_lease(project, obj)
+    }
+    if name == "board_register_asset" {
+        return register_asset(project, obj)
+    }
+    if name == "board_bloodshot_catalog" {
+        return bloodshot_catalog(project, obj)
+    }
+    if name == "board_check_module" {
+        return check_module(project, obj)
+    }
+    if name == "board_commit_receipt" {
+        return tool_commit_receipt(project, obj)
+    }
+    .Err("unknown tool: ${name}")
+}
+
+/// Parses the JSON object of tool arguments.
+priv fn parse_args(args: str) -> Result<std.json.Value, str> {
+    try {
+        .Ok(std.json.Value.parse(args)?)
+    } catch {
+        _ => .Err("arguments must be a JSON object"),
+    }
+}
+
+/// A required string argument.
+priv fn arg_str(obj: std.json.Value, key: str) -> Result<str, str> {
+    try {
+        let v = obj.get(key)?
+        match v.as_str() {
+            .Some(s) => .Ok(s.clone()),
+            .None => .Err("${key} must be a string"),
+        }
+    } catch {
+        _ => .Err("missing argument: ${key}"),
+    }
+}
+
+/// A required integer argument.
+priv fn arg_i64(obj: std.json.Value, key: str) -> Result<i64, str> {
+    try {
+        let v = obj.get(key)?
+        match v.as_i64() {
+            .Some(n) => .Ok(n),
+            .None => .Err("${key} must be an integer"),
+        }
+    } catch {
+        _ => .Err("missing argument: ${key}"),
+    }
+}
+
+/// Encodes `s` as a JSON string literal with full escaping.
+priv fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+/// Directory holding the immutable CAS blobs.
+priv fn cas_dir(project: str) -> str {
+    "${project}/.bdd/cas"
+}
+
+/// Opens the project's whiteboard, creating `.bdd/` and applying the idempotent v1 schema first.
+priv fn open_board(project: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("${project}/.bdd")?
+        .Ok(migrate(bsqlite.Database.open_rw("${project}/.bdd/whiteboard.db")?)?)
+    } catch {
+        _ => .Err("cannot open the whiteboard in ${project}"),
+    }
+}
+
+/// Runs one parameterised statement against the project's whiteboard database.
+priv fn query(project: str, sql: str, params: [bsqlite.OwnedVal]) -> Result<bsqlite.RowSet, str> needs { std.sys.Fs } {
+    let db = open_board(project)?
+    defer bsqlite.Database.close(move db)
+    try {
+        .Ok(db.query_params(sql, params)?)
+    } catch {
+        e => .Err(bsqlite.error_text(e)),
+    }
+}
+
+/// Text of the first row's column `col`, or `""` when absent or not text.
+priv fn cell_text(rows: bsqlite.RowSet, col: u64) -> str {
+    match rows.cell(0, col) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Integer in the first row's column `col`, or `-1` when absent.
+priv fn cell_int(rows: bsqlite.RowSet, col: u64) -> i64 {
+    match rows.cell(0, col) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => -1,
+        },
+        .None => -1,
+    }
+}
+
+/// The `owned_file` of `slot_id`, or an error naming the unknown slot.
+priv fn owned_file_of(project: str, slot_id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let rows = query(project, "SELECT owned_file FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+    if rows.len() == 0 {
+        return .Err("unknown slot: ${slot_id}")
+    }
+    .Ok(cell_text(rows, 0))
+}
+
+/// `board_get_lease`: the slot's lease fields plus the project metadata row, if one exists.
+priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let slot_id = arg_str(obj, "slot_id")?
+    if !valid_slot_id(slot_id) {
+        return .Err("invalid slot_id")
+    }
+    let rows = query(project, "SELECT owned_file, domain, status, rev, COALESCE(artifact_sha256, ''), COALESCE(shot_id, '') FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+    if rows.len() == 0 {
+        return .Err("unknown slot: ${slot_id}")
+    }
+    let meta = query(project, "SELECT demo_slug, webapp_url, fps, duration_frames FROM project_meta LIMIT 1", [])?
+    let meta_json = if meta.len() == 0 { "null" } else { "{\"demo_slug\":${json_str(cell_text(meta, 0))},\"webapp_url\":${json_str(cell_text(meta, 1))},\"fps\":${cell_int(meta, 2)},\"duration_frames\":${cell_int(meta, 3)}}" }
+    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(cell_text(rows, 0))},\"domain\":${json_str(cell_text(rows, 1))},\"status\":${json_str(cell_text(rows, 2))},\"expected_rev\":${cell_int(rows, 3)},\"artifact_sha256\":${json_str(cell_text(rows, 4))},\"shot_id\":${json_str(cell_text(rows, 5))},\"project_meta\":${meta_json}}")
+}
+
+/// `board_bloodshot_catalog`: runs `./scripts/bloodshot catalog <query> --limit N --json`.
+priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Process } {
+    let text = arg_str(obj.clone(), "query")?
+    let limit = arg_i64(obj, "limit")?
+    if !valid_limit(limit) || text.len() == 0 || text.len() > 200 {
+        return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
+    }
+    let out = run_in(project, "./scripts/bloodshot", ["catalog", text, "--limit", "${limit}", "--json"])?
+    finish_run(out)
+}
+
+/// `board_check_module`: runs `blood check` in the project and returns its diagnostics.
+priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let slot_id = arg_str(obj, "slot_id")?
+    if !valid_slot_id(slot_id) {
+        return .Err("invalid slot_id")
+    }
+    let owned = owned_file_of(project, slot_id)?
+    let out = run_in(project, "blood", ["check"])?
+    let code = exit_code(out.status)
+    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(owned)},\"exit_code\":${code},\"stdout\":${json_str(out.stdout)},\"stderr\":${json_str(out.stderr)}}")
+}
+
+/// Exit status code; `999` marks a signal or unknown exit so it stays a non-zero integer.
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        _ => 999,
+    }
+}
+
+/// Runs `program` with `args` in `cwd`, capturing stdout and stderr.
+priv fn run_in(cwd: str, program: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let argv: Vec<str> = Vec.new()
+    argv.push(program.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        _ => .Err("cannot run ${program}"),
+    }
+}
+
+/// Maps a finished command to its stdout, or to its stderr when it failed.
+priv fn finish_run(out: std.sys.Output) -> Result<str, str> {
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 { .Ok(out.stdout.clone()) } else { .Err(out.stderr.clone()) },
+        _ => .Err("command terminated by signal"),
+    }
+}
+
+/// `board_register_asset`: copies a project-local regular file into CAS. Symlinks, directories and
+/// other non-regular entries anywhere on the path are refused before any bytes are read.
+priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let local = arg_str(obj.clone(), "local_path")?
+    let kind = arg_str(obj, "kind")?
+    if !valid_asset_kind(kind) {
+        return .Err("invalid kind")
+    }
+    let abs = resolve_in_project(project, local)?
+    let ext = plain_ext_of(abs)
+    if ext.len() == 0 {
+        return .Err("asset needs a plain file extension")
+    }
+    refuse_unsafe_path(project, abs)?
+    let asset = register(cas_dir(project), abs, ext)?
+    .Ok("{\"sha256\":${json_str(asset.sha256)},\"path\":${json_str(asset.path)},\"kind\":${json_str(kind)}}")
+}
+
+/// Absolute path of `local`, which must end up inside `project` and contain no `..` segment.
+priv fn resolve_in_project(project: str, local: str) -> Result<str, str> {
+    let abs = if local.starts_with("/") { local.clone() } else { "${project}/${local}" }
+    if !abs.starts_with("${project}/") || has_dot_dot(abs) {
+        return .Err("local_path must stay inside the project")
+    }
+    .Ok(abs.clone())
+}
+
+/// True when some segment of `path` is `..`.
+priv fn has_dot_dot(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// `lstat`s every component of `abs` below `project`: each directory must be a real directory and
+/// the leaf a regular file. The project root itself is trusted and not inspected.
+priv fn refuse_unsafe_path(project: str, abs: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root_depth = project.split("/").len()
+    let parts = abs.split("/")
+    let prefix = project
+    for i in root_depth..parts.len() {
+        prefix = "${prefix}/${parts[i]}"
+        let st = lstat_of(prefix)?
+        let is_leaf = i == parts.len() - 1
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err("symlinks are refused: ${parts[i]}")
+        }
+        if is_leaf && !is_regular_kind(st.kind) {
+            return .Err("local_path is not a regular file")
+        }
+        if !is_leaf && !is_dir_kind(st.kind) {
+            return .Err("local_path component is not a directory")
+        }
+    }
+    .Ok(())
+}
+
+/// `lstat` of `path` as a result, so a missing or unreadable component is an error value.
+priv fn lstat_of(path: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .Err("unreadable local_path component"),
+    }
+}
+
+/// True when `kind` is a directory.
+priv fn is_dir_kind(kind: std.sys.FileKind) -> bool {
+    match kind {
+        .Dir => true,
+        _ => false,
+    }
+}
+
+/// True when a blob named `<sha>.<ext>` can be inspected in CAS for one of the registered extensions.
+priv fn artifact_in_cas(cas: str, sha: str) -> bool needs { std.sys.Fs } {
+    let prefix = "${sha}."
+    try {
+        let found = false
+        for e in std.sys.Fs.list(cas)? {
+            if e.name.starts_with(prefix) {
+                found = true
+            }
+        }
+        found
+    } catch {
+        _ => false,
+    }
+}
+
+/// `board_commit_receipt`: validates every field, checks the artifact is in CAS and the slot's
+/// `owned_file` is inside `film/`, then commits through the single writer with `expected_rev` CAS.
+priv fn tool_commit_receipt(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+    let slot_id = arg_str(obj.clone(), "slot_id")?
+    let rev = arg_i64(obj.clone(), "expected_rev")?
+    let sha = arg_str(obj.clone(), "artifact_sha256")?
+    let metrics = arg_str(obj.clone(), "metrics_json")?
+    let verdict = arg_str(obj, "verdict")?
+    if !valid_slot_id(slot_id) || !valid_rev(rev) || !valid_sha256(sha) || !valid_verdict(verdict) {
+        return .Err("invalid receipt field")
+    }
+    if !metrics_fits(metrics) {
+        return .Err("metrics_json exceeds ${METRICS_MAX_BYTES} bytes")
+    }
+    let owned = owned_file_of(project, slot_id)?
+    if !owned.starts_with("film/") || !valid_rel_path(owned) {
+        return .Err("owned_file must be inside film/")
+    }
+    if !artifact_in_cas(cas_dir(project), sha) {
+        return .Err("artifact is not registered in CAS")
+    }
+    let cmd = WriteCmd.CommitReceipt { slot_id: slot_id, expected_rev: rev, artifact_sha256: sha, metrics_json: metrics, verdict: verdict, created_at_ms: std.sys.Clock.wall().ns / 1000000 }
+    describe_outcome(write_once(project, move cmd)?)
+}
+
+/// Submits one command to a fresh bounded queue and drains it through the single writer.
+priv fn write_once(project: str, move cmd: WriteCmd) -> Result<WriteOutcome, str> needs { std.sys.Clock, std.sys.Fs } {
+    let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+    defer std.sync.Channel.release(move ch)
+    match submit(ch, move cmd) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("board writer rejected the command"),
+    }
+    let db = open_board(project)?
+    defer bsqlite.Database.close(move db)
+    let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+    first_outcome(mut outs)
+}
+
+/// The single outcome of a drain, or an error if the writer produced none.
+priv fn first_outcome(mut outs: Vec<WriteOutcome>) -> Result<WriteOutcome, str> {
+    try {
+        .Ok(outs.pop()?)
+    } catch {
+        _ => .Err("board writer returned no outcome"),
+    }
+}
+
+/// Renders a writer outcome as the tool's JSON reply, or as an error.
+priv fn describe_outcome(move outcome: WriteOutcome) -> Result<str, str> {
+    match outcome {
+        .Committed { slot_id, new_rev } => .Ok("{\"status\":\"committed\",\"slot_id\":${json_str(slot_id)},\"new_rev\":${new_rev}}"),
+        .StaleRevision { slot_id, expected_rev, actual_rev } => .Err("stale expected_rev for ${slot_id}: expected ${expected_rev}, actual ${actual_rev}"),
+        .Rejected { slot_id, reason } => .Err("receipt rejected for ${slot_id}: ${reason}"),
+        .Seeded { slot_id } => .Err("unexpected seed outcome for ${slot_id}"),
+    }
+}

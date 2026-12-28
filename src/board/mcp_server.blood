@@ -1,0 +1,20 @@
+/// Entry wiring for `bdd mcp-board` (SPEC.md §4.3): argument handling and the stdio server.
+///
+/// The call graph is `run_mcp_board` -> `mcp_stdio.serve` -> `mcp_tools.dispatch` ->
+/// `mcp_validate` and the CAS / whiteboard writers. `main` reaches it through `run_mcp_board`.
+namespace bdd.board
+
+/// Runs the whiteboard MCP server over stdio for the project given by `--project` (default `.`).
+pub fn run_mcp_board(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    serve(project_arg(argv))
+}
+
+/// The value following `--project` in `argv`, or `"."` when the flag is absent or valueless.
+pub fn project_arg(argv: [str]) -> str {
+    for i in 0..argv.len() {
+        if argv[i] == "--project" && i + 1 < argv.len() {
+            return argv[i + 1].clone()
+        }
+    }
+    "."
+}

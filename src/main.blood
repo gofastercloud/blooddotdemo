@@ -1,4 +1,4 @@
-/// Blood.Demo (`bdd`) CLI entry point (MVP v0.1 scaffold).
+/// Blood.Demo (`bdd`) CLI entry point (SPEC.md §9.1).
 namespace bdd
 
 /// Returns the semantic version of the `bdd` CLI.
@@ -6,9 +6,40 @@ pub fn version() -> str {
     "0.1.0"
 }
 
+/// Parses argv and routes each subcommand. Unimplemented subcommands fail closed with status 2.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        std.sys.Stdio.eprintln("bdd ${version()} — Blood.Demo studio CLI (see SPEC.md)")
+        route(std.os.args())
     }
-    0u8
+}
+
+/// Routes one parsed argv to its subcommand. Public so the MCP and routing tests can drive it.
+pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // `mcp-board` owns its own `--project` option, so it is routed before the strict CLI parser.
+    if argv.len() > 0 && argv[0] == "mcp-board" {
+        return bdd.board.run_mcp_board(argv)
+    }
+    match bdd.cli.parse_result(argv.clone()) {
+        .Err(e) => {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str("bdd: ${bdd.cli.message(e)}\n")) catch {
+                _ => (),
+            }
+            2
+        }
+        .Ok(inv) => match inv.command {
+            .Doctor => bdd.cli.run(),
+            .McpBoard => bdd.board.run_mcp_board(argv),
+            .Build => not_yet("build"),
+            .Preview => not_yet("preview"),
+            .Render => not_yet("render"),
+        },
+    }
+}
+
+/// Reports a subcommand whose pipeline is not wired yet (SPEC §9.1, task #311).
+priv fn not_yet(name: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("bdd ${name}: not yet implemented (tracked in #311)\n")) catch {
+        _ => (),
+    }
+    2
 }

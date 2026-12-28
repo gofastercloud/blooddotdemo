@@ -1,0 +1,112 @@
+/// Pure validators for `bdd mcp-board` tool arguments (SPEC.md §4.3).
+///
+/// Every function takes plain values and returns a verdict, so the MCP boundary can reject bad
+/// input before any filesystem, SQLite or process call is made.
+namespace bdd.board
+
+/// Longest slot identifier accepted from a tool call, in bytes.
+priv const SLOT_ID_MAX_BYTES: u64 = 255
+
+/// Largest `board_bloodshot_catalog` result count.
+pub const CATALOG_LIMIT_MAX: i64 = 100
+
+/// True when `s` is a non-empty slot identifier of at most 255 bytes of `[A-Za-z0-9_.-]`.
+pub fn valid_slot_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > SLOT_ID_MAX_BYTES {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_slot_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` is exactly 64 lowercase hexadecimal characters (a SHA-256 digest).
+pub fn valid_sha256(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `rev` is a positive revision number (`rev` starts at 1 in the schema).
+pub fn valid_rev(rev: i64) -> bool {
+    rev >= 1
+}
+
+/// True when `n` lies in `1..=CATALOG_LIMIT_MAX`.
+pub fn valid_limit(n: i64) -> bool {
+    n >= 1 && n <= CATALOG_LIMIT_MAX
+}
+
+/// True when `verdict` is one of the receipt verdicts allowed by the schema.
+pub fn valid_verdict(verdict: str) -> bool {
+    verdict == "Ready" || verdict == "Clean" || verdict == "ParamTuned" || verdict == "BounceSlot"
+}
+
+/// True when `kind` is one of the `cas_assets` kinds allowed by the schema.
+pub fn valid_asset_kind(kind: str) -> bool {
+    kind == "ScreenshotPng" || kind == "CaptureMov" || kind == "CaptureWebm"
+        || kind == "AudioWav" || kind == "TimestampsJson" || kind == "StillPng"
+}
+
+/// True when `rel` is a relative, `/`-separated path with no empty, `.` or `..` segments.
+/// Used for `owned_file` values, which must stay inside `film/`.
+pub fn valid_rel_path(rel: str) -> bool {
+    if rel.len() == 0 || rel.len() > 1024 || rel.starts_with("/") || rel.contains("\\") {
+        return false
+    }
+    for part in rel.split("/") {
+        if part.len() == 0 || part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `metrics` fits the receipt budget of `METRICS_MAX_BYTES` (SPEC.md §4.2).
+pub fn metrics_fits(metrics: str) -> bool {
+    metrics.len() <= METRICS_MAX_BYTES
+}
+
+/// True when the file kind is a plain regular file (not a symlink, directory or device).
+pub fn is_regular_kind(kind: std.sys.FileKind) -> bool {
+    match kind {
+        .File => true,
+        _ => false,
+    }
+}
+
+/// The lowercase extension of a leaf file name, or `""` if it has none or is not a plain CAS extension.
+pub fn plain_ext_of(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let pieces = name.split(".")
+    if pieces.len() < 2 {
+        return ""
+    }
+    let ext = pieces[pieces.len() - 1].clone()
+    if ext.len() == 0 || ext.len() > 8 {
+        return ""
+    }
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57)) {
+            return ""
+        }
+    }
+    ext
+}
+
+/// Slot identifiers allow ASCII letters, digits, `_`, `.` and `-`.
+priv fn is_slot_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45
+}
