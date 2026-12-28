@@ -1,0 +1,225 @@
+/// Deterministic tests for the `bdd` argument and `demo.toml` parser. Pure: no `std.sys.Env`,
+/// no filesystem and no process spawn.
+namespace bdd.cli
+
+/// Parses `argv` and returns the rendered error text, or "" when it parsed.
+priv fn args_error(argv: [str]) -> str {
+    match parse_result(argv) {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+}
+
+test "build parses separate and inline value forms" {
+    let inv = parse(["build", "--prompt", "Launch demo", "--url=http://127.0.0.1:4173", "--name", "wasmshark_demo", "--duration", "30s", "--concurrency=2", "--draft-audio"])?
+    assert inv.command is .Build
+    assert inv.prompt == "Launch demo"
+    assert inv.url == "http://127.0.0.1:4173"
+    assert inv.name == "wasmshark_demo"
+    assert inv.duration_s == 30
+    assert inv.concurrency == 2
+    assert inv.draft_audio
+}
+
+test "switch inline values turn the option off as well as on" {
+    let off = parse(["build", "--prompt", "p", "--url", "u", "--draft-audio=false"])?
+    assert !off.draft_audio
+    let zero = parse(["build", "--prompt", "p", "--url", "u", "--draft-audio=0", "--draft-audio"])?
+    assert zero.draft_audio
+    let saved = parse(["preview", "--save-params=no"])?
+    assert !saved.save_params
+    let on = parse(["preview", "--save-params=true"])?
+    assert on.save_params
+}
+
+test "switch inline values that are not a boolean are rejected" {
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--draft-audio=maybe"]) == "--draft-audio must be one of true|false, got 'maybe'"
+    assert args_error(["preview", "--save-params="]) == "--save-params must be one of true|false, got ''"
+}
+
+test "build applies SPEC defaults when options are omitted" {
+    let inv = parse(["build", "--prompt", "p", "--url", "u"])?
+    assert inv.harness == "agy"
+    assert inv.concurrency == 4
+    assert inv.duration_s == 30
+    assert !inv.draft_audio
+    assert inv.cdp_url == ""
+}
+
+test "build accepts the claude harness and rejects others" {
+    let inv = parse(["build", "--prompt", "p", "--url", "u", "--harness", "claude"])?
+    assert inv.harness == "claude"
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--harness", "gpt"]) == "--harness must be one of agy|claude, got 'gpt'"
+}
+
+test "build requires prompt and url" {
+    assert args_error(["build", "--url", "u"]) == "'bdd build' requires --prompt"
+    assert args_error(["build", "--prompt", "p"]) == "'bdd build' requires --url"
+}
+
+test "build rejects zero concurrency and non-numeric duration" {
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--concurrency", "0"]) == "--concurrency needs a whole number, got '0'"
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--duration", "soon"]) == "--duration needs a whole number, got 'soon'"
+}
+
+test "missing and unknown subcommands are reported" {
+    assert args_error([]) == "no subcommand given; expected doctor, build, preview, render or mcp-board"
+    assert args_error(["ship"]) == "unknown subcommand 'ship'"
+}
+
+test "doctor and mcp-board take no options" {
+    let doc = parse(["doctor"])?
+    assert doc.command is .Doctor
+    let mcp = parse(["mcp-board"])?
+    assert mcp.command is .McpBoard
+    assert args_error(["doctor", "--prompt", "p"]) == "option '--prompt' does not apply to 'bdd doctor'"
+}
+
+test "unknown flags are distinguished from misplaced ones" {
+    assert args_error(["build", "--bogus", "x"]) == "unknown option '--bogus'"
+    assert args_error(["preview", "--prompt", "x"]) == "option '--prompt' does not apply to 'bdd preview'"
+}
+
+test "a trailing flag without its value is reported" {
+    assert args_error(["build", "--prompt", "p", "--url"]) == "option '--url' needs a value"
+}
+
+test "a bare word is only accepted as the render output path" {
+    assert args_error(["build", "stray", "--prompt", "p", "--url", "u"]) == "unexpected argument 'stray'"
+    let r = parse(["render", "dist/wasmshark.mp4"])?
+    assert r.output == "dist/wasmshark.mp4"
+    assert r.command is .Render
+}
+
+test "render defaults match SPEC and frame bounds accept f-prefixed frames" {
+    let r = parse(["render", "--from", "f0", "--to", "f1800", "--spp=128"])?
+    assert r.preset == "print"
+    assert r.denoise == "oidn"
+    assert r.bounces == 8
+    assert r.spp == 128
+    assert r.from_frame == 0
+    assert r.to_frame == 1800
+}
+
+test "render rejects unknown presets and denoisers" {
+    assert args_error(["render", "--preset", "vhs"]) == "--preset must be one of print|master|social-x|prores, got 'vhs'"
+    assert args_error(["render", "--denoise", "none"]) == "--denoise must be one of oidn|builtin, got 'none'"
+    assert args_error(["render", "--spp", "x1"]) == "--spp needs a whole number, got 'x1'"
+}
+
+test "preview collects repeated --set pairs and the save switch" {
+    let p = parse(["preview", "--mode", "sheet", "--shot", "S01", "--set", "exposure=1.2", "--set=gain=0.5", "--save-params"])?
+    assert p.mode == "sheet"
+    assert p.shot == "S01"
+    assert p.sets.len() == 2
+    assert p.sets[0] == "exposure=1.2"
+    assert p.sets[1] == "gain=0.5"
+    assert p.save_params
+}
+
+test "preview rejects a --set without key=value and an unknown mode" {
+    assert args_error(["preview", "--set", "exposure"]) == "--set needs key=value, got 'exposure'"
+    assert args_error(["preview", "--set", "=1"]) == "--set needs key=value, got '=1'"
+    assert args_error(["preview", "--mode", "video"]) == "--mode must be one of interactive|draft|sheet, got 'video'"
+}
+
+test "demo.toml values populate a build invocation" {
+    let text = "[project]\nname = \"wasmshark_demo\"\nprompt = \"Launch\"\nwebapp_url = \"http://127.0.0.1:4173\"\nduration_s = 24\n\n[harness]\ndriver = \"claude\"\nconcurrency = 3\n\n[render]\npreset = \"master\"\nspp = 32\nbounces = 4\ndenoise = \"builtin\"\n"
+    let inv = parse_demo_toml(text)?
+    assert inv.command is .Build
+    assert inv.name == "wasmshark_demo"
+    assert inv.prompt == "Launch"
+    assert inv.url == "http://127.0.0.1:4173"
+    assert inv.duration_s == 24
+    assert inv.harness == "claude"
+    assert inv.concurrency == 3
+    assert inv.preset == "master"
+    assert inv.spp == 32
+    assert inv.bounces == 4
+    assert inv.denoise == "builtin"
+}
+
+test "demo.toml missing sections fall back to SPEC defaults" {
+    let inv = parse_demo_toml("[project]\nname = \"x\"\n")?
+    assert inv.harness == "agy"
+    assert inv.concurrency == 4
+    assert inv.duration_s == 30
+    assert inv.preset == "print"
+    assert inv.spp == 64
+    assert inv.bounces == 8
+    assert inv.denoise == "oidn"
+}
+
+test "demo.toml syntax errors carry their position" {
+    let msg = match parse_demo_toml_result("[project\nname = 1\n") {
+        .Ok(_) => "",
+        .Err(_) => "bad",
+    }
+    assert msg == "bad"
+    let text = "[project]\nname = \"x\"\nname = \"y\"\n"
+    let err = match parse_demo_toml_result(text) {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert err.starts_with("demo.toml line ")
+}
+
+test "demo.toml rejects an unknown driver, preset and non-positive counts" {
+    let driver = match parse_demo_toml_result("[harness]\ndriver = \"gpt\"\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert driver == "demo.toml key 'harness.driver': must be agy or claude"
+    let preset = match parse_demo_toml_result("[render]\npreset = \"vhs\"\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert preset == "demo.toml key 'render.preset': must be print, master, social-x or prores"
+    let count = match parse_demo_toml_result("[harness]\nconcurrency = 0\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert count == "demo.toml key 'harness.concurrency': must be a positive integer"
+}
+
+test "duration strips exactly one trailing s and reports the typed token" {
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--duration", "1s0s"]) == "--duration needs a whole number, got '1s0s'"
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--duration", "3ss"]) == "--duration needs a whole number, got '3ss'"
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--duration", "s"]) == "--duration needs a whole number, got 's'"
+    let inv = parse(["build", "--prompt", "p", "--url", "u", "--duration", "12s"])?
+    assert inv.duration_s == 12
+}
+
+test "frame numbers strip exactly one leading f and reject a second one" {
+    assert args_error(["render", "--from", "f1f2"]) == "--from needs a whole number, got 'f1f2'"
+    assert args_error(["render", "--to", "ff3"]) == "--to needs a whole number, got 'ff3'"
+    assert args_error(["render", "--from", "f"]) == "--from needs a whole number, got 'f'"
+    let r = parse(["render", "--from", "f42", "--to", "90"])?
+    assert r.from_frame == 42
+    assert r.to_frame == 90
+}
+
+test "render names the flag that is actually zero" {
+    assert args_error(["render", "--bounces", "0"]) == "--bounces needs a whole number, got '0'"
+    assert args_error(["render", "--spp", "0"]) == "--spp needs a whole number, got '0'"
+    assert args_error(["render", "--spp", "0", "--bounces", "0"]) == "--spp needs a whole number, got '0'"
+}
+
+test "render rejects --from after --to and accepts equal bounds" {
+    assert args_error(["render", "--from", "f120", "--to", "60"]) == "--from 120 comes after --to 60"
+    assert args_error(["render", "--from", "f61", "--to", "f60"]) == "--from 61 comes after --to 60"
+    let same = parse(["render", "--from", "f60", "--to", "f60"])?
+    assert same.from_frame == 60
+    assert same.to_frame == 60
+    let open = parse(["render", "--from", "f60"])?
+    assert open.to_frame == 0
+    assert !open.to_given
+}
+
+test "an explicit --to 0 is checked for order, not read as omitted" {
+    assert args_error(["render", "--from", "f30", "--to", "f0"]) == "--from 30 comes after --to 0"
+    assert args_error(["render", "--from", "f1", "--to", "0"]) == "--from 1 comes after --to 0"
+    let zero = parse(["render", "--from", "f0", "--to", "f0"])?
+    assert zero.to_given
+    assert zero.to_frame == 0
+}

@@ -1,0 +1,237 @@
+/// `bdd doctor` preflight (SPEC.md §9.1): macOS 15+ arm64, MetalRT, clang `-std=c23`, the cached
+/// Bloodshot 0.0.23 workspace, OIDN 2.5.1, Chrome, `ffmpeg`/`afconvert`, `$FAL_KEY` and a harness.
+///
+/// Two layers keep the checks testable. `probe` is the only code that touches the host (env, files,
+/// child processes). `evaluate` is pure: it judges a `HostFacts` record, so `blood test` never spawns.
+namespace bdd.cli
+
+/// What the host looks like. Empty strings and `false` mean "not found".
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub struct HostFacts {
+    pub macos_version: str
+    pub arch: str
+    pub metal_ray_tracing: bool
+    pub clang_version: str
+    pub bloodshot_ws: bool
+    pub oidn_present: bool
+    pub chrome_path: str
+    pub ffmpeg: bool
+    pub afconvert: bool
+    pub fal_key: bool
+    pub agy: bool
+    pub claude: bool
+}
+
+/// One preflight line: what was checked, whether it passed, and the evidence.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub struct DoctorCheck {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+/// The Bloodshot toolchain directory name that SPEC.md §3.1 pins (`blood-0.0.23-<sha9>`).
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub const BLOODSHOT_TOOLCHAIN_DIR: str = "blood-0.0.23-f3fc22cb0"
+
+/// Gathers the host facts. The only function in this module that reads the environment,
+/// the filesystem or runs child processes.
+// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let chrome = if exists_at("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome") {
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    } else if exists_at("/Applications/Chromium.app/Contents/MacOS/Chromium") {
+        "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    } else {
+        ""
+    }
+    HostFacts {
+        macos_version: (run_stdout("sw_vers", "-productVersion") ?? "").trim(),
+        arch: (run_stdout("uname", "-m") ?? "").trim(),
+        metal_ray_tracing: metal_ray_tracing(run_stdout("system_profiler", "SPDisplaysDataType") ?? ""),
+        clang_version: clang_version_from(run_stdout("clang", "--version") ?? ""),
+        bloodshot_ws: exists_at("${home}/.local/share/bdd/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}"),
+        oidn_present: exists_at("${home}/.local/opt/oidn"),
+        chrome_path: chrome,
+        ffmpeg: on_path(path_var, "ffmpeg"),
+        afconvert: exists_at("/usr/bin/afconvert"),
+        fal_key: std.sys.Env.var_non_empty("FAL_KEY").is_some(),
+        agy: on_path(path_var, "agy"),
+        claude: on_path(path_var, "claude"),
+    }
+}
+
+/// Judges `facts` against every SPEC §9.1 requirement, in the order the report prints them.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
+    let out = Vec.new()
+    out.push(DoctorCheck { name: "macOS 15+ arm64", ok: macos_ok(f.macos_version, f.arch), detail: "macOS ${f.macos_version} on ${f.arch}" })
+    out.push(DoctorCheck { name: "MetalRT device", ok: f.metal_ray_tracing, detail: found(f.metal_ray_tracing, "Metal 3+ device", "no Metal 3+ device reported") })
+    out.push(DoctorCheck { name: "clang -std=c23", ok: clang_ok(f.clang_version), detail: found_text(f.clang_version, "clang ${f.clang_version} (need 16+)", "clang not found on PATH") })
+    out.push(DoctorCheck { name: "Bloodshot 0.0.23 workspace", ok: f.bloodshot_ws, detail: found(f.bloodshot_ws, BLOODSHOT_TOOLCHAIN_DIR, "missing ~/.local/share/bdd/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}") })
+    out.push(DoctorCheck { name: "OIDN 2.5.1", ok: f.oidn_present, detail: found(f.oidn_present, "~/.local/opt/oidn", "missing ~/.local/opt/oidn") })
+    out.push(DoctorCheck { name: "Chrome", ok: f.chrome_path != "", detail: found_text(f.chrome_path, f.chrome_path, "no Chrome or Chromium app found") })
+    out.push(DoctorCheck { name: "ffmpeg", ok: f.ffmpeg, detail: found(f.ffmpeg, "on PATH", "not on PATH") })
+    out.push(DoctorCheck { name: "afconvert", ok: f.afconvert, detail: found(f.afconvert, "/usr/bin/afconvert", "/usr/bin/afconvert missing") })
+    out.push(DoctorCheck { name: "FAL_KEY", ok: f.fal_key, detail: found(f.fal_key, "set (value hidden)", "not set") })
+    out.push(DoctorCheck { name: "agent harness", ok: f.agy || f.claude, detail: harness_detail(f.agy, f.claude) })
+    out
+}
+
+/// True when every check passed.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn all_passed(checks: Vec<DoctorCheck>) -> bool {
+    for c in checks {
+        if !c.ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Renders the report: one line per check, then a summary line.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn render(checks: Vec<DoctorCheck>) -> str {
+    let total = checks.len()
+    let passed: u64 = 0
+    let lines = Vec.new()
+    for c in checks {
+        let mark = if c.ok { "ok  " } else { "FAIL" }
+        if c.ok {
+            passed += 1
+        }
+        lines.push("[${mark}] ${c.name}: ${c.detail}")
+    }
+    lines.push("${passed} of ${total} checks passed")
+    std.text.join(lines, "\n")
+}
+
+/// Runs the preflight, prints the report to stdout and returns the process exit status.
+// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let checks = evaluate(probe())
+    let ok = all_passed(checks.clone())
+    let report = "${render(checks)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(report)) catch {
+        _ => (),
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// macOS major version is 15 or later and the CPU is Apple silicon.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn macos_ok(version: str, arch: str) -> bool {
+    major_of(version) >= 15 && arch == "arm64"
+}
+
+/// The leading integer of a dotted version, such as `15` for `15.2.1`; 0 when unreadable.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn major_of(version: str) -> u64 {
+    let head = version.split(".")[0]
+    std.num.parse_u64(head.trim()) catch {
+        _ => 0,
+    }
+}
+
+/// Clang 16 is the oldest compiler that accepts `-std=c23`.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn clang_ok(version: str) -> bool {
+    version != "" && major_of(version) >= 16
+}
+
+/// Pulls the `X.Y.Z` token that follows `version` in `clang --version` output; "" when absent.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn clang_version_from(output: str) -> str {
+    let words = output.split_whitespace()
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        if words[i] == "version" {
+            return words[i + 1].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+/// True when a Metal 3 or Metal 4 device appears in `system_profiler SPDisplaysDataType` output.
+/// MetalRT needs Metal 3+ ray tracing.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn metal_ray_tracing(output: str) -> bool {
+    output.contains("Metal Support: Metal 3") || output.contains("Metal Support: Metal 4")
+}
+
+/// The non-empty entries of a `PATH`-style variable, in order.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+pub fn dirs_on_path(path_var: str) -> Vec<str> {
+    let dirs = Vec.new()
+    for d in path_var.split(":") {
+        if d != "" {
+            dirs.push(d.clone())
+        }
+    }
+    dirs
+}
+
+/// `detail` for a boolean check: `yes` when found, `no` otherwise.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+fn found(ok: bool, yes: str, no: str) -> str {
+    if ok { yes.clone() } else { no.clone() }
+}
+
+/// `detail` for a text check: `yes` when `value` is non-empty, `no` otherwise.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+fn found_text(value: str, yes: str, no: str) -> str {
+    if value != "" { yes.clone() } else { no.clone() }
+}
+
+/// Names which harness is available, or that neither is.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
+fn harness_detail(agy: bool, claude: bool) -> str {
+    if agy && claude {
+        "agy and claude on PATH"
+    } else if agy {
+        "agy on PATH"
+    } else if claude {
+        "claude on PATH"
+    } else {
+        "neither agy nor claude on PATH"
+    }
+}
+
+/// True when `path` exists. A filesystem error counts as absent.
+// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+fn exists_at(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        _ => false,
+    }
+}
+
+/// True when `name` exists in any `PATH` directory.
+// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+fn on_path(path_var: str, name: str) -> bool needs { std.sys.Fs } {
+    for d in dirs_on_path(path_var) {
+        if exists_at("${d}/${name}") {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `argv` and returns its standard output, or `.None` if it could not be run or failed.
+// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+fn run_stdout(program: str, arg: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        let argv = Vec.new()
+        argv.push(program.clone())
+        argv.push(arg.clone())
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Null
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.clone())
+    } catch {
+        _ => .None,
+    }
+}

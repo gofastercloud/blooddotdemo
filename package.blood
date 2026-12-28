@@ -5,5 +5,5 @@ Package {
     entry: "bdd.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
     // bandage-ignore-next-line new-access -- bsqlite is the SQLite driver for the SPEC §4.2 whiteboard: it needs Fs (WAL db file), Clock (busy_timeout) and Stdio (diagnostics); its declared caps are required by blood pkg lock.
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "toml", source: .Blood }]
 }

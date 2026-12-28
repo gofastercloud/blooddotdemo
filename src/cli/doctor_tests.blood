@@ -1,0 +1,145 @@
+/// Deterministic tests for `bdd doctor`. They judge synthetic `HostFacts` only: no `probe`, no
+/// child process, no filesystem access and no wall-clock time.
+namespace bdd.cli
+
+/// A host that satisfies every SPEC §9.1 requirement. Tests break one field at a time.
+priv fn healthy_facts() -> HostFacts {
+    HostFacts {
+        macos_version: "15.2",
+        arch: "arm64",
+        metal_ray_tracing: true,
+        clang_version: "17.0.0",
+        bloodshot_ws: true,
+        oidn_present: true,
+        chrome_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ffmpeg: true,
+        afconvert: true,
+        fal_key: true,
+        agy: true,
+        claude: false,
+    }
+}
+
+/// Returns the failing check names of `facts`, in report order, joined by commas.
+priv fn failing_names(facts: HostFacts) -> str {
+    let names = Vec.new()
+    for c in evaluate(facts) {
+        if !c.ok {
+            names.push(c.name.clone())
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+test "a healthy host passes every check" {
+    let checks = evaluate(healthy_facts())
+    assert checks.len() == 10
+    assert all_passed(checks)
+    assert failing_names(healthy_facts()) == ""
+}
+
+test "macOS must be 15 or later on arm64" {
+    assert macos_ok("15.0", "arm64")
+    assert macos_ok("26.1", "arm64")
+    assert !macos_ok("14.7", "arm64")
+    assert !macos_ok("15.2", "x86_64")
+    assert !macos_ok("", "arm64")
+    let f = healthy_facts()
+    f.macos_version = "14.6"
+    assert failing_names(f) == "macOS 15+ arm64"
+}
+
+test "major_of reads the leading integer of a dotted version" {
+    assert major_of("15.2.1") == 15
+    assert major_of("16") == 16
+    assert major_of("") == 0
+    assert major_of("beta") == 0
+}
+
+test "clang_version_from extracts the version token for Apple and upstream clang" {
+    let apple = "Apple clang version 17.0.0 (clang-1700.6.3.2)\nTarget: arm64-apple-darwin25.0.0\n"
+    assert clang_version_from(apple) == "17.0.0"
+    assert clang_version_from("clang version 16.0.6") == "16.0.6"
+    assert clang_version_from("command not found") == ""
+    assert clang_version_from("") == ""
+}
+
+test "clang must be 16 or later for -std=c23" {
+    assert clang_ok("16.0.0")
+    assert clang_ok("17.0.0")
+    assert !clang_ok("15.0.0")
+    assert !clang_ok("")
+    let f = healthy_facts()
+    f.clang_version = ""
+    assert failing_names(f) == "clang -std=c23"
+}
+
+test "metal_ray_tracing needs a Metal 3 or Metal 4 device line" {
+    let apple = "Graphics/Displays:\n\n    Apple M4 Pro:\n\n      Chipset Model: Apple M4 Pro\n      Metal Support: Metal 4\n"
+    assert metal_ray_tracing(apple)
+    assert metal_ray_tracing("      Metal Support: Metal 3\n")
+    assert !metal_ray_tracing("      Metal Support: Metal 2\n")
+    assert !metal_ray_tracing("")
+    let f = healthy_facts()
+    f.metal_ray_tracing = false
+    assert failing_names(f) == "MetalRT device"
+}
+
+test "each missing artefact fails only its own check" {
+    let f = healthy_facts()
+    f.bloodshot_ws = false
+    f.oidn_present = false
+    assert failing_names(f) == "Bloodshot 0.0.23 workspace, OIDN 2.5.1"
+    let g = healthy_facts()
+    g.chrome_path = ""
+    g.ffmpeg = false
+    g.afconvert = false
+    assert failing_names(g) == "Chrome, ffmpeg, afconvert"
+    let h = healthy_facts()
+    h.fal_key = false
+    assert failing_names(h) == "FAL_KEY"
+}
+
+test "the agent harness passes when agy or claude is present" {
+    let f = healthy_facts()
+    f.agy = false
+    f.claude = true
+    assert evaluate(f)[9].ok
+    f.claude = false
+    assert !evaluate(f)[9].ok
+    assert evaluate(f)[9].detail == "neither agy nor claude on PATH"
+}
+
+test "Bloodshot workspace check names the pinned 0.0.23 toolchain" {
+    let f = healthy_facts()
+    f.bloodshot_ws = false
+    let check = evaluate(f)[3]
+    assert !check.ok
+    assert check.detail.contains("blood-0.0.23-f3fc22cb0")
+}
+
+test "render prints one line per check and a summary" {
+    let f = healthy_facts()
+    f.fal_key = false
+    let text = render(evaluate(f))
+    let lines = text.split("\n")
+    assert lines.len() == 11
+    assert lines[0] == "[ok  ] macOS 15+ arm64: macOS 15.2 on arm64"
+    assert lines[8] == "[FAIL] FAL_KEY: not set"
+    assert lines[10] == "9 of 10 checks passed"
+}
+
+test "all_passed is false as soon as one check fails" {
+    let f = healthy_facts()
+    f.afconvert = false
+    assert !all_passed(evaluate(f))
+}
+
+test "dirs_on_path keeps non-empty entries in order" {
+    let dirs = dirs_on_path("/usr/bin::/opt/homebrew/bin:/Users/dave/.local/bin:")
+    assert dirs.len() == 3
+    assert dirs[0] == "/usr/bin"
+    assert dirs[1] == "/opt/homebrew/bin"
+    assert dirs[2] == "/Users/dave/.local/bin"
+    assert dirs_on_path("").len() == 0
+}
