@@ -1,0 +1,71 @@
+/// Tests for the production pipeline using a scripted in-memory backend.
+namespace blooddotdemo.studio
+
+struct FakeBackend {
+    rendered: Vec<str>,
+    fail_until: u64,
+    qa_calls: u64,
+}
+
+impl StageBackend for FakeBackend {
+    fn render(mut b: FakeBackend, job: Job) -> str fails { PipelineError } {
+        let name = "${stage_name(job.stage)}:${job.shot}"
+        b.rendered.push(name.clone())
+        name
+    }
+
+    fn qa(mut b: FakeBackend, job: Job) -> Verdict fails { PipelineError } {
+        b.qa_calls += 1
+        let ok = b.qa_calls > b.fail_until
+        Verdict { shot: job.shot.clone(), passed: ok, note: "qa ${b.qa_calls}" }
+    }
+}
+
+test "plan covers every stage per shot plus final cast" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro")?
+    run_until_idle(crew, mut wb)?
+    let jobs = plan_render_jobs(wb)
+    assert(jobs.len() == 5)
+    assert(jobs[0].stage == .Bloodshot)
+    assert(jobs[4].stage == .Bloodcast)
+    assert(plan_qa_jobs(wb).len() == 1)
+}
+
+test "empty board plans nothing" {
+    let wb = Whiteboard.new()
+    assert(plan_render_jobs(wb).len() == 0)
+}
+
+test "produce approves on first pass" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro")?
+    let be = FakeBackend { rendered: [], fail_until: 0, qa_calls: 0 }
+    let p = produce(crew, mut wb, mut be)?
+    assert(p.approved)
+    assert(p.iterations == 1)
+    assert(p.artifacts.len() == 5)
+}
+
+test "failing QA triggers director revision then approval" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro")?
+    let be = FakeBackend { rendered: [], fail_until: 1, qa_calls: 0 }
+    let p = produce(crew, mut wb, mut be)?
+    assert(p.approved)
+    assert(p.iterations == 2)
+    assert(wb.get(.Shots, "s1") == .Some("revise: s1"))
+}
+
+test "persistent failure stops at max iterations" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro")?
+    let be = FakeBackend { rendered: [], fail_until: 100, qa_calls: 0 }
+    let p = produce(crew, mut wb, mut be)?
+    assert(!p.approved)
+    assert(p.iterations == MAX_ITERATIONS)
+}
