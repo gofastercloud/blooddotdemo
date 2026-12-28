@@ -1,0 +1,55 @@
+/// Unit tests for the studio agents.
+namespace blooddotdemo.studio
+
+test "crew has nine distinct subscribed roles" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    assert(crew.len() == 9)
+    assert(wb.subscribers.len() == 9)
+    assert(role_name(.Qa) == "qa")
+}
+
+test "brief flows through every role to QA notes" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro card")?
+    let rounds = run_until_idle(crew, mut wb)?
+    assert(rounds < MAX_ROUNDS)
+    assert(wb.get(.Script, "s1") == .Some("script for intro card"))
+    assert(wb.get(.ShaderCues, "s1") == .Some("shader for intro card"))
+    assert(wb.get(.CameraRigs, "s1") == .Some("rig for intro card"))
+    assert(wb.get(.Lighting, "s1") == .Some("light for rig for intro card"))
+    assert(wb.get(.AudioBeats, "s1") == .Some("beat for script for intro card"))
+    assert(wb.get(.Shots, "s1#visual") == .Some("visual for script for intro card"))
+    assert(wb.get(.Shots, "s1#cut") != .None)
+    assert(wb.get(.QaNotes, "s1") != .None)
+}
+
+test "idle crew changes nothing" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    assert(run_round(crew, mut wb)? == 0)
+    assert(wb.rev == 0)
+}
+
+test "quiescence is stable after settling" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "a", "x")?
+    Director.brief(mut wb, "b", "y")?
+    run_until_idle(crew, mut wb)?
+    let rev = wb.rev
+    assert(run_round(crew, mut wb)? == 0)
+    assert(wb.rev == rev)
+}
+
+test "director revises a shot on failing QA note" {
+    let wb = Whiteboard.new()
+    let crew = crew_new(mut wb)?
+    Director.brief(mut wb, "s1", "intro")?
+    run_until_idle(crew, mut wb)?
+    wb.post(.QaNotes, "s1", "fail: flash")?
+    run_until_idle(crew, mut wb)?
+    assert(wb.get(.Shots, "s1") == .Some("revise: s1"))
+    assert(wb.get(.Script, "s1") == .Some("script for revise: s1"))
+}
