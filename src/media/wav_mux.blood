@@ -1,0 +1,119 @@
+/// Pure-Blood 48 kHz RIFF/WAVE writer and word-cue generator for the Fal.ai audio bus (SPEC.md §7.2).
+///
+/// Voiceover and Score audio is 16-bit little-endian PCM at `WAV_RATE`. `wrap_pcm16` prepends the
+/// canonical 44-byte RIFF header so Bloodshot's `load_wav` ingests the bytes with zero resampling.
+/// `proportional_cues` spreads draft captions over a known duration by character length, for
+/// engines such as Kokoro that return no timestamps. Nothing here reads the clock, the filesystem
+/// or the network, so every function is deterministic.
+namespace bdd.media
+
+/// Sample rate of every WAV the pipeline writes, in hertz.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub const WAV_RATE: u64 = 48000
+
+/// Bytes in the canonical PCM header written by `wav_header`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub const WAV_HEADER_BYTES: u64 = 44
+
+/// Largest PCM payload whose RIFF size field (`36 + data_len`) still fits in 32 bits.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub const WAV_MAX_DATA_BYTES: u64 = 4294967259
+
+/// One word of narration on the film timeline, with its span in whole milliseconds.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub struct WordCue { pub text: str, pub start_ms: u64, pub end_ms: u64 }
+
+/// The canonical 44-byte header for `data_len` bytes of 16-bit PCM at `WAV_RATE` with `channels` channels.
+/// Fails unless `channels` is 1 or 2, the payload holds whole 16-bit frames and its RIFF size fits 32 bits.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn wav_header(data_len: u64, channels: u64) -> Result<Vec<u8>, str> {
+    if channels != 1 && channels != 2 {
+        return .Err("WAV channels must be 1 or 2")
+    }
+    if data_len > WAV_MAX_DATA_BYTES {
+        return .Err("WAV payload exceeds the 32-bit RIFF size")
+    }
+    let block: u64 = channels * 2
+    if data_len % block != 0 {
+        return .Err("WAV payload is not whole 16-bit frames")
+    }
+    let out = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + data_len).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(WAV_RATE.to_u32())
+    out.push_u32_le((WAV_RATE * block).to_u32())
+    out.push_u16_le(block.to_u16())
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_len.to_u32())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Returns `pcm` (16-bit little-endian, `channels` channels, `WAV_RATE`) as a complete WAV file.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn wrap_pcm16(pcm: [u8], channels: u64) -> Result<Vec<u8>, str> {
+    let header = wav_header(pcm.len(), channels)?
+    let out = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + pcm.len())
+    out.push_bytes(header.view_of())
+    out.push_bytes(pcm)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Number of characters in `s`: UTF-8 lead bytes only, so a multi-byte character counts once.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i).to_u64() & 0xC0) != 0x80 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Splits `text` on single spaces, dropping the empty runs that repeated spaces leave behind.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn words_of(text: str) -> Vec<str> {
+    let out = Vec.new()
+    for w in text.split(" ") {
+        if w.len() > 0 {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+/// Spreads `total_ms` across the words of `sentences` in proportion to character length.
+///
+/// Each word weighs its character count plus one for the space that follows it, so a sentence's
+/// share of the duration is the sum of its words' shares. Cues are contiguous, start at 0 and end
+/// exactly at `total_ms`. Returns no cues when there are no words or `total_ms` is 0.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn proportional_cues(sentences: Vec<str>, total_ms: u64) -> Vec<WordCue> {
+    let words = Vec.new()
+    for s in sentences {
+        for w in words_of(s) {
+            words.push(w.clone())
+        }
+    }
+    let total_w: u64 = 0
+    for w in words.view_of() {
+        total_w = total_w + char_len(w) + 1
+    }
+    let out = Vec.new()
+    if total_w == 0 || total_ms == 0 {
+        return out
+    }
+    let acc: u64 = 0
+    for w in words {
+        let start = total_ms * acc / total_w
+        acc = acc + char_len(w) + 1
+        let end = total_ms * acc / total_w
+        out.push(WordCue { text: w.clone(), start_ms: start, end_ms: end })
+    }
+    out
+}

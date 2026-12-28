@@ -1,0 +1,286 @@
+/// Deterministic tests for the WAV writer, word cues and Fal.ai queue client (SPEC.md §7.2).
+/// The client runs on `http.Client.Stub`, so nothing touches the network, the clock or the filesystem.
+namespace bdd.media
+
+priv fn wt_u16(v: Vec<u8>, off: u64) -> u64 {
+    v[off].to_u64() + v[off + 1].to_u64() * 256
+}
+
+priv fn wt_u32(v: Vec<u8>, off: u64) -> u64 {
+    wt_u16(v, off) + wt_u16(v, off + 2) * 65536
+}
+
+/// True when the bytes of `v` starting at `off` spell out `tag`.
+priv fn wt_tag(v: Vec<u8>, off: u64, tag: str) -> bool {
+    let want = std.bytes.of_str(tag)
+    if off + want.len() > v.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if v[off + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Unwraps a WAV result, failing the test with the reason when it is an error.
+priv fn wt_wav(move r: Result<Vec<u8>, str>) -> Vec<u8> needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            Vec.new()
+        }
+    }
+}
+
+/// Unwraps a generation result, failing the test with the reason when it is an error.
+priv fn wt_audio(move r: Result<FalAudio, str>) -> FalAudio needs { std.test.Asserts } {
+    match r {
+        .Ok(a) => a,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            FalAudio { bytes: Vec.new(), stamps: Vec.new() }
+        }
+    }
+}
+
+/// The Fal request URL for `m` and `suffix`, e.g. `wt_url(.Kokoro, "")` for the queue submit path.
+priv fn wt_url(m: FalModel, suffix: str) -> str {
+    "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}${suffix}"
+}
+
+test "wav header is the 44-byte RIFF PCM header for 48 kHz mono" {
+    let h = wt_wav(wav_header(4800, 1))
+    assert h.len() == 44
+    assert wt_tag(h, 0, "RIFF")
+    assert wt_u32(h, 4) == 4836
+    assert wt_tag(h, 8, "WAVE")
+    assert wt_tag(h, 12, "fmt ")
+    assert wt_u32(h, 16) == 16
+    assert wt_u16(h, 20) == 1
+    assert wt_u16(h, 22) == 1
+    assert wt_u32(h, 24) == 48000
+    assert wt_u32(h, 28) == 96000
+    assert wt_u16(h, 32) == 2
+    assert wt_u16(h, 34) == 16
+    assert wt_tag(h, 36, "data")
+    assert wt_u32(h, 40) == 4800
+}
+
+test "stereo header doubles the block align and byte rate" {
+    let h = wt_wav(wav_header(8, 2))
+    assert wt_u16(h, 22) == 2
+    assert wt_u32(h, 28) == 192000
+    assert wt_u16(h, 32) == 4
+    assert wt_u32(h, 40) == 8
+}
+
+test "wav header rejects bad channel counts, partial frames and oversize payloads" {
+    assert wav_header(4, 3).is_err()
+    assert wav_header(3, 1).is_err()
+    assert wav_header(2, 2).is_err()
+    assert wav_header(4294967260, 1).is_err()
+    assert wav_header(4294967258, 1).is_ok()
+}
+
+test "wrap_pcm16 keeps the payload untouched after the header" {
+    let w = wt_wav(wrap_pcm16(std.bytes.of_str("abcd"), 1))
+    assert w.len() == 48
+    assert wt_tag(w, 0, "RIFF")
+    assert wt_u32(w, 40) == 4
+    assert wt_tag(w, 44, "abcd")
+}
+
+test "wrap_pcm16 refuses a payload that is not whole frames" {
+    assert wrap_pcm16(std.bytes.of_str("abc"), 1).is_err()
+}
+
+test "char_len counts UTF-8 characters rather than bytes" {
+    assert char_len("café") == 4
+    assert "café".len() == 5
+    assert char_len("naïve") == 5
+    assert char_len("") == 0
+}
+
+test "words_of drops the empty runs left by repeated spaces" {
+    let words = words_of("  a  bb ")
+    assert words.len() == 2
+    assert words[0] == "a"
+    assert words[1] == "bb"
+}
+
+test "proportional_cues spreads a duration by character length" {
+    let cues = proportional_cues(["Hello big world"], 1000)
+    assert cues.len() == 3
+    assert cues[0].text == "Hello"
+    assert cues[0].start_ms == 0
+    assert cues[0].end_ms == 375
+    assert cues[1].text == "big"
+    assert cues[1].start_ms == 375
+    assert cues[1].end_ms == 625
+    assert cues[2].end_ms == 1000
+}
+
+test "proportional_cues is contiguous and ends exactly at the total" {
+    let cues = proportional_cues(["The quick brown fox.", "Jumps over!"], 1234)
+    assert cues.len() == 6
+    assert cues[0].start_ms == 0
+    assert cues[1].start_ms == cues[0].end_ms
+    assert cues[2].start_ms == cues[1].end_ms
+    assert cues[3].start_ms == cues[2].end_ms
+    assert cues[4].start_ms == cues[3].end_ms
+    assert cues[5].start_ms == cues[4].end_ms
+    assert cues[5].end_ms == 1234
+}
+
+test "proportional_cues returns nothing for empty text or zero duration" {
+    assert proportional_cues([], 1000).len() == 0
+    assert proportional_cues(["x"], 0).len() == 0
+    assert proportional_cues(["  "], 500).len() == 0
+}
+
+test "stamps_to_cues rounds seconds to whole milliseconds" {
+    let stamps = Vec.new()
+    stamps.push(WordStamp { text: "hi", start: 0.25, end: 0.5004 })
+    let cues = stamps_to_cues(stamps)
+    assert cues.len() == 1
+    assert cues[0].text == "hi"
+    assert cues[0].start_ms == 250
+    assert cues[0].end_ms == 500
+}
+
+test "stamps_to_cues clamps negative times and never runs backwards" {
+    let stamps = Vec.new()
+    stamps.push(WordStamp { text: "a", start: -0.2, end: 0.1 })
+    stamps.push(WordStamp { text: "b", start: 0.5, end: 0.3 })
+    let cues = stamps_to_cues(stamps)
+    assert cues[0].start_ms == 0
+    assert cues[0].end_ms == 100
+    assert cues[1].start_ms == 500
+    assert cues[1].end_ms == 500
+}
+
+test "request_body builds the ElevenLabs TTS input for 48 kHz PCM with timestamps" {
+    let body = request_body(.ElevenTts, "Hi \"there\"", 0)
+    assert body.contains("\"output_format\":\"pcm_48000\"")
+    assert body.contains("\"timestamps\":true")
+    assert body.contains("Hi \\\"there\\\"")
+}
+
+test "request_body sends music length and forces an instrumental score" {
+    let body = request_body(.MusicV25, "dark strings", 62000)
+    assert body.contains("\"music_length_ms\":62000")
+    assert body.contains("\"force_instrumental\":true")
+}
+
+test "request_body sends the sound-effect duration in seconds" {
+    let body = request_body(.SfxV3, "thock", 1500)
+    assert body.contains("\"duration_seconds\":1.5")
+    assert body.contains("\"text\":\"thock\"")
+}
+
+test "request_body sends only the prompt to Kokoro" {
+    let body = request_body(.Kokoro, "Hello.", 0)
+    assert body.contains("\"prompt\":\"Hello.\"")
+    assert !body.contains("timestamps")
+}
+
+test "endpoints follow the SPEC section 7.2 table" {
+    assert FalModel.endpoint(.ElevenTts) == "elevenlabs/tts/eleven-v4"
+    assert FalModel.endpoint(.Kokoro) == "fal-ai/kokoro/american-english"
+    assert FalModel.endpoint(.MusicV25) == "elevenlabs/music/v2.5"
+    assert FalModel.endpoint(.SfxV3) == "elevenlabs/sound-effects/v3"
+}
+
+test "parse_submit reads the request id and rejects replies without one" {
+    assert parse_submit("{\"request_id\":\"abc-123\",\"status_url\":\"x\"}") is .Ok("abc-123")
+    assert parse_submit("{}").is_err()
+    assert parse_submit("{\"request_id\":\"\"}").is_err()
+    assert parse_submit("not json").is_err()
+}
+
+test "status_frames decodes data lines and skips everything else" {
+    let stream = "event: message\ndata: {\"status\":\"IN_QUEUE\",\"queue_position\":0}\n\ndata: {\"status\":\"IN_PROGRESS\",\"logs\":[]}\n\ndata: not json\n\n"
+    let statuses = status_frames(stream)
+    assert statuses.len() == 2
+    assert statuses[0] == "IN_QUEUE"
+    assert statuses[1] == "IN_PROGRESS"
+}
+
+test "stream_completed is true only when a COMPLETED frame is present" {
+    assert !stream_completed("data: {\"status\":\"IN_PROGRESS\"}\n\n")
+    assert stream_completed("data: {\"status\":\"IN_PROGRESS\"}\n\ndata: {\"status\":\"COMPLETED\"}\n\n")
+    assert !stream_completed("")
+}
+
+test "parse_result reads the audio url and TTS word timestamps" {
+    let json = "{\"audio\":{\"url\":\"https://v3.fal.media/a.pcm\",\"content_type\":\"audio/pcm\"},\"timestamps\":[{\"text\":\"Hi\",\"start\":0.0,\"end\":0.3}]}"
+    match parse_result(.ElevenTts, json) {
+        .Ok(found) => {
+            assert found.url == "https://v3.fal.media/a.pcm"
+            assert found.stamps.len() == 1
+            assert found.stamps[0].text == "Hi"
+            assert found.stamps[0].end == 0.3
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+test "parse_result reads a timestamp-free result for Kokoro" {
+    match parse_result(.Kokoro, "{\"audio\":{\"url\":\"https://v3.fal.media/k.wav\"}}") {
+        .Ok(found) => {
+            assert found.url == "https://v3.fal.media/k.wav"
+            assert found.stamps.len() == 0
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert parse_result(.MusicV25, "{}").is_err()
+}
+
+test "generate runs submit, status, result and download with the key only in the header" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: wt_url(.Kokoro, "") }, 200, "{\"request_id\":\"req-1\"}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: wt_url(.Kokoro, "/requests/req-1/status/stream") }, 200, "data: {\"status\":\"COMPLETED\"}\n\n")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: wt_url(.Kokoro, "/requests/req-1") }, 200, "{\"audio\":{\"url\":\"https://v3.fal.media/out.wav\"}}")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Url { url: "https://v3.fal.media/out.wav" }, 200, std.bytes.of_str("RIFFdata"))
+        let audio = wt_audio(generate("test-key", .Kokoro, "Hello there.", 0))
+        assert audio.bytes.len() == 8
+        assert audio.stamps.len() == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        assert sent[0].url == wt_url(.Kokoro, "")
+        assert sent[0].headers.get("Authorization") is .Some("Key test-key")
+        assert wt_tag(audio.bytes, 0, "RIFF")
+        assert sent[3].url == "https://v3.fal.media/out.wav"
+    }
+}
+
+test "generate refuses an empty key before sending any request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert generate("", .Kokoro, "Hi.", 0).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a failed submit is reported with its status and never leaks the key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: wt_url(.ElevenTts, "") }, 422, "{\"detail\":\"bad\"}")
+        match generate("secret-key", .ElevenTts, "Hi.", 0) {
+            .Ok(_) => std.test.fail_msg("submit must not succeed on 422"),
+            .Err(why) => {
+                assert why.contains("HTTP 422")
+                assert !why.contains("secret-key")
+            }
+        }
+    }
+}
+
+test "await_completed gives up after the bounded number of streams without COMPLETED" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: wt_url(.MusicV25, "/requests/req-9/status/stream") }, 200, "data: {\"status\":\"IN_PROGRESS\"}\n\n")
+        assert await_completed("test-key", .MusicV25, "req-9").is_err()
+        assert http.ClientStubCtrl.request_count() == FAL_MAX_STREAM_READS
+    }
+}
