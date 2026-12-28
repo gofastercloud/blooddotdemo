@@ -1,0 +1,204 @@
+/// Wave 1–4 specialist role prompts and compact 5-field receipt formatters (SPEC.md §4.1, §5, §6).
+///
+/// Each role owns exactly one `film/` file (SPEC §6), except the read-only Critic. Downstream agents
+/// receive only the 5-field receipts (`shot_id`, `domain`, `artifact_sha256`, `metrics_json`,
+/// `verdict`) of their upstream slots, never upstream chat logs. A whole prompt must fit in
+/// `PROMPT_MAX_BYTES` (8 KiB) or it is refused.
+namespace bdd.harness
+
+/// Largest prompt handed to a worker, in bytes (SPEC §4.1 item 3).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub const PROMPT_MAX_BYTES: u64 = 8192
+
+/// The specialist roles, grouped by wave in SPEC §3.2.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub enum Role { Producer, Capture, Geo, Materials, Audio, Lighting, Compositor, Critic }
+
+/// One 5-field compact receipt from an upstream slot (SPEC §4.1 item 3).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub struct Receipt { shot_id: str, domain: str, artifact_sha256: str, metrics_json: str, verdict: str }
+
+/// Stable lowercase name of a role, used in prompts and logs.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn role_name(role: Role) -> str {
+    match role {
+        .Producer => "producer",
+        .Capture => "capture",
+        .Geo => "geo",
+        .Materials => "materials",
+        .Audio => "audio",
+        .Lighting => "lighting",
+        .Compositor => "compositor",
+        .Critic => "critic",
+    }
+}
+
+/// The wave a role runs in: 1 Producer, 2 fan-out (Capture, Geo, Materials, Audio), 3 scene wiring, 4 verification.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn wave_of(role: Role) -> u64 {
+    match role {
+        .Producer => 1,
+        .Capture => 2,
+        .Geo => 2,
+        .Materials => 2,
+        .Audio => 2,
+        .Lighting => 3,
+        .Compositor => 3,
+        .Critic => 4,
+    }
+}
+
+/// The single `film/` file a role may change (SPEC §6). The Critic returns `""`: it is read-only.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn owned_file_of(role: Role) -> str {
+    match role {
+        .Producer => "spec.blood",
+        .Capture => "captures.blood",
+        .Geo => "geo.blood",
+        .Materials => "materials.blood",
+        .Audio => "audio.blood",
+        .Lighting => "lighting.blood",
+        .Compositor => "main.blood",
+        .Critic => "",
+    }
+}
+
+/// The `ParamDomain` a role's receipts are filed under (SPEC §6).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn domain_of(role: Role) -> str {
+    match role {
+        .Producer => "Edit",
+        .Capture => "Edit",
+        .Geo => "Geo",
+        .Materials => "Look",
+        .Audio => "Audio",
+        .Lighting => "Camera",
+        .Compositor => "All",
+        .Critic => "All",
+    }
+}
+
+/// Renders one receipt as compact single-line JSON with exactly the five SPEC §4.1 fields.
+/// Fails closed: every field is validated, and `metrics_json` must be a JSON object within
+/// `bdd.board.METRICS_MAX_BYTES`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn format_receipt(r: Receipt) -> Result<str, str> {
+    if !bdd.board.valid_slot_id(r.shot_id) {
+        return .Err("receipt shot_id is invalid")
+    }
+    if !is_domain(r.domain) {
+        return .Err("receipt domain is invalid: ${r.domain}")
+    }
+    if !bdd.board.valid_sha256(r.artifact_sha256) {
+        return .Err("receipt artifact_sha256 is not 64 lowercase hex digits")
+    }
+    if !metrics_ok(r.metrics_json) {
+        return .Err("receipt metrics_json must be a JSON object of at most 1024 bytes")
+    }
+    if !bdd.board.valid_verdict(r.verdict) {
+        return .Err("receipt verdict is invalid: ${r.verdict}")
+    }
+    let metrics = json_escape(r.metrics_json)?
+    .Ok("{\"shot_id\":\"${r.shot_id}\",\"domain\":\"${r.domain}\",\"artifact_sha256\":\"${r.artifact_sha256}\",\"metrics_json\":\"${metrics}\",\"verdict\":\"${r.verdict}\"}")
+}
+
+/// Builds the full prompt for `role` on `slot_id` (shot `shot_id`), appending the upstream receipts.
+/// Fails if an identifier or receipt is invalid, or if the result exceeds `PROMPT_MAX_BYTES`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn build_prompt(role: Role, slot_id: str, shot_id: str, receipts: Vec<Receipt>) -> Result<str, str> {
+    if !bdd.board.valid_slot_id(slot_id) || !bdd.board.valid_slot_id(shot_id) {
+        return .Err("prompt slot or shot id is invalid")
+    }
+    let text = render_template(role, slot_id, shot_id)
+    text.push("\nUpstream receipts (5-field, compact):\n")
+    for r in receipts {
+        text.push(format_receipt(r)?)
+        text.push("\n")
+    }
+    if text.len() > PROMPT_MAX_BYTES {
+        return .Err("prompt exceeds 8 KiB: ${text.len()} bytes")
+    }
+    .Ok(text)
+}
+
+/// Fills the role brief and the shared rules with the slot, shot and owned file.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
+    let owned = owned_file_of(role)
+    let scope = if owned.len() == 0 {
+        "You are READ-ONLY: do not modify any file under film/."
+    } else {
+        "Edit ONLY film/${owned}. Any other change under film/ is rolled back and your lease is bounced."
+    }
+    let text = role_brief(role)
+    text.push("\n\nSlot: ${slot_id}   Shot: ${shot_id}   Wave: ${wave_of(role)}   Domain: ${domain_of(role)}\n")
+    text.push("Scope: ${scope}\n")
+    text.push(RULES)
+    text
+}
+
+/// The role-specific brief (SPEC §3.2, §6, §8).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn role_brief(role: Role) -> str {
+    match role {
+        .Producer => "You are the Producer (Wave 1). Write film/spec.blood: DemoParams, bind_controls, beat_grid, cuts, the ShotId enum and the 3D screen quad sizes in SI metres.",
+        .Capture => "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding the VideoSource handles and PNG references, plus click timestamps (t_ns, u, v). Use the bloodwright-capture skill.",
+        .Geo => "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry with beveled SI-metre Mesh3D meshes and the PNG screen textures.",
+        .Materials => "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55.",
+        .Audio => "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues and build_mix over the 48 kHz Fal.ai stems, mastered to -16.5 LUFS and -1.6 dBTP.",
+        .Lighting => "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene and project_screen_quad with a 3-point rig and physical Camera3D DOF.",
+        .Compositor => "You are the Compositor agent (Wave 3). Write film/main.blood: the Rig Painter, Stage.video_clipped on the projected quad, TextReveal captions from word_cues, AgX CinemaGrade and the run_parametric_cli entry.",
+        .Critic => "You are the Visual Critic (Wave 4), read-only. Inspect the contact sheet and --pick JSON. Prefer a ParamTuned verdict via .bdd/params.override.json; use BounceSlot only for a structural defect.",
+    }
+}
+
+/// Rules shared by every role. They match the lease, whiteboard and receipt contracts.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv const RULES: str = "Rules:\n- Use only Bloodshot 0.0.23 signatures from board_bloodshot_catalog; never invent an API.\n- Read upstream context only from the receipts above, not from other agents' chat.\n- Run board_check_module on your slot before you commit.\n- Commit with board_commit_receipt using the expected_rev from your board_get_lease lease. On a StaleRevisionError, stop and report.\n- Finish with one 5-field receipt: shot_id, domain, artifact_sha256, metrics_json, verdict (Ready, Clean, ParamTuned or BounceSlot).\n"
+
+/// True when `d` is one of the ParamDomain names a receipt may carry (SPEC §6).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn is_domain(d: str) -> bool {
+    d == "Edit" || d == "Geo" || d == "Look" || d == "Audio" || d == "Camera" || d == "All"
+}
+
+/// True when `m` is a JSON object of at most `METRICS_MAX_BYTES` bytes.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn metrics_ok(m: str) -> bool {
+    if m.len() == 0 || m.len() > bdd.board.METRICS_MAX_BYTES || !m.starts_with("{") || !m.ends_with("}") {
+        return false
+    }
+    try {
+        let _ = std.json.format_pretty(m)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Escapes `s` for use inside a JSON string: quotes, backslashes and control bytes.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn json_escape(s: str) -> Result<str, str> {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b < 32 {
+            let code = b.to_u64()
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(code / 16))
+            out.push_byte(hex.byte(code % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        _ => .Err("receipt metrics escape failed"),
+    }
+}

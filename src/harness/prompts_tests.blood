@@ -1,0 +1,249 @@
+/// Deterministic tests for the role prompts, receipt formatters and the driver lease & confinement guard
+/// (SPEC.md §4.1, §5, §6). Real temporary directories and planted symlinks; no Process spawn, no sleeps.
+namespace bdd.harness
+
+/// A 64-digit lowercase hex digest for receipts.
+priv const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// A receipt for shot `S01` in the `Edit` domain, with `{"note":"ok"}` metrics and a `Ready` verdict.
+priv fn sample_receipt() -> Receipt {
+    Receipt { shot_id: "S01", domain: "Edit", artifact_sha256: TEST_SHA, metrics_json: "{\"note\":\"ok\"}", verdict: "Ready" }
+}
+
+/// A string of `n` `a` bytes, for size-limit tests.
+priv fn repeat_a(n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+/// A receipt whose `metrics_json` is a JSON object of roughly `n` bytes.
+priv fn big_receipt(n: u64) -> Receipt {
+    let metrics = "{\"p\":\"${repeat_a(n)}\"}"
+    Receipt { shot_id: "S02", domain: "Edit", artifact_sha256: TEST_SHA, metrics_json: metrics, verdict: "Clean" }
+}
+
+/// Renders a receipt, failing the test with the reason if it was refused.
+priv fn render_or_fail(r: Receipt) -> str needs { std.test.Asserts } {
+    match format_receipt(r) {
+        .Ok(s) => s,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+}
+
+/// Opens a lease, failing the test with the reason if it was refused.
+priv fn dr_lease(owned: str, film: str, cas: str) -> AgentDriver needs { std.test.Asserts } {
+    match open_driver(DriverKind.Claude, "Capture", owned.clone(), film.clone(), cas.clone()) {
+        .Ok(d) => d,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            AgentDriver { kind: DriverKind.Claude, slot_id: "Capture", owned_file: "", film_dir: film.clone(), cas_dir: cas.clone() }
+        }
+    }
+}
+
+/// Takes the pre-worker snapshot, failing the test with the reason if `film/` was refused.
+priv fn dr_snap(move d: AgentDriver) -> bdd.board.Snapshot needs { std.sys.Fs, std.test.Asserts } {
+    match guard_begin(d) {
+        .Ok(s) => s,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            bdd.board.Snapshot { entries: Vec.new() }
+        }
+    }
+}
+
+/// True when nothing (not even a symlink) exists at `path`.
+priv fn dr_absent(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+/// Writes `text` to `path`, creating no directories.
+priv fn dr_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+/// Creates `film/` with `owned.blood` (the lease) and `other.blood` (out of scope).
+priv fn dr_seed(film: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(film)?
+    dr_put("${film}/owned.blood", "owned original")?
+    dr_put("${film}/other.blood", "other original")?
+}
+
+test "wave and owned-file mapping follow SPEC sections 3.2 and 6" {
+    assert wave_of(.Producer) == 1
+    assert wave_of(.Audio) == 2
+    assert wave_of(.Lighting) == 3
+    assert wave_of(.Critic) == 4
+    assert owned_file_of(.Geo) == "geo.blood"
+    assert owned_file_of(.Compositor) == "main.blood"
+    assert owned_file_of(.Critic) == ""
+    assert domain_of(.Materials) == "Look"
+    assert role_name(.Capture) == "capture"
+}
+
+test "format_receipt emits exactly the five fields with escaped metrics" {
+    let got = render_or_fail(sample_receipt())
+    let want = "{\"shot_id\":\"S01\",\"domain\":\"Edit\",\"artifact_sha256\":\"${TEST_SHA}\",\"metrics_json\":\"{\\\"note\\\":\\\"ok\\\"}\",\"verdict\":\"Ready\"}"
+    assert got == want
+}
+
+test "format_receipt refuses invalid digest, verdict, domain and metrics" {
+    let bad_sha = Receipt { shot_id: "S01", domain: "Edit", artifact_sha256: "ABC", metrics_json: "{}", verdict: "Ready" }
+    let bad_verdict = Receipt { shot_id: "S01", domain: "Edit", artifact_sha256: TEST_SHA, metrics_json: "{}", verdict: "Done" }
+    let bad_domain = Receipt { shot_id: "S01", domain: "Foo", artifact_sha256: TEST_SHA, metrics_json: "{}", verdict: "Ready" }
+    let array_metrics = Receipt { shot_id: "S01", domain: "Edit", artifact_sha256: TEST_SHA, metrics_json: "[1]", verdict: "Ready" }
+    let broken_metrics = Receipt { shot_id: "S01", domain: "Edit", artifact_sha256: TEST_SHA, metrics_json: "{\"a\":}", verdict: "Ready" }
+    assert format_receipt(bad_sha) is .Err(_)
+    assert format_receipt(bad_verdict) is .Err(_)
+    assert format_receipt(bad_domain) is .Err(_)
+    assert format_receipt(array_metrics) is .Err(_)
+    assert format_receipt(broken_metrics) is .Err(_)
+}
+
+test "format_receipt refuses metrics over the 1024-byte limit and accepts just under" {
+    assert format_receipt(big_receipt(1100)) is .Err(_)
+    assert format_receipt(big_receipt(900)) is .Ok(_)
+}
+
+test "build_prompt names the slot, owned file and upstream receipts" {
+    let rs = Vec.new()
+    rs.push(sample_receipt())
+    let text = match build_prompt(.Capture, "Capture", "S01", rs) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+    assert text.contains("Slot: Capture   Shot: S01")
+    assert text.contains("Edit ONLY film/captures.blood")
+    assert text.contains("Upstream receipts (5-field, compact)")
+    assert text.contains("\"verdict\":\"Ready\"")
+    assert text.contains("board_commit_receipt")
+}
+
+test "critic prompt is read-only and names no owned film file" {
+    let text = match build_prompt(.Critic, "Critic", "S03", Vec.new()) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+    assert text.contains("READ-ONLY")
+    assert !text.contains("Edit ONLY film/")
+}
+
+test "build_prompt refuses an invalid slot id" {
+    assert build_prompt(.Geo, "bad slot!", "S01", Vec.new()) is .Err(_)
+    assert build_prompt(.Geo, "Geo", "", Vec.new()) is .Err(_)
+}
+
+test "build_prompt refuses a prompt over 8 KiB" {
+    let rs = Vec.new()
+    for _ in 0..8 {
+        rs.push(big_receipt(1000))
+    }
+    assert build_prompt(.Compositor, "Compositor", "S02", rs) is .Err(_)
+    let few = Vec.new()
+    few.push(big_receipt(1000))
+    assert build_prompt(.Compositor, "Compositor", "S02", few) is .Ok(_)
+}
+
+test "open_driver accepts a valid lease and a read-only lease" {
+    assert open_driver(DriverKind.Agy, "Audio", "audio.blood", "/p/film", "/p/.bdd/cas") is .Ok(_)
+    assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.bdd/cas") is .Ok(_)
+}
+
+test "open_driver refuses traversal, absolute, unsafe-extension and empty paths" {
+    assert open_driver(DriverKind.Claude, "Geo", "../x.blood", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "/abs/x.blood", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "a/../b.blood", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "payload.sh", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "geo.blood", "", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "bad slot", "geo.blood", "/p/film", "/p/cas") is .Err(_)
+}
+
+test "driver argv keeps --setting-sources user and the whiteboard allowlist" {
+    let argv = driver_argv(DriverKind.Claude, "brief", ".bdd/mcp.json")
+    assert argv.len() == 12
+    assert argv[0] == "claude"
+    assert argv[7] == "user"
+    assert argv[9] == ".bdd/mcp.json"
+    assert argv[11] == "Read,Edit,Write,Bash,mcp__bdd_whiteboard__*"
+    let agy = driver_argv(DriverKind.Agy, "brief", ".bdd/mcp.json")
+    assert agy.len() == 2
+    assert agy[1] == "acp"
+    assert kind_name(DriverKind.Agy) == "agy"
+}
+
+test "guard accepts a clean run that edits only the owned file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("harness-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        dr_seed(film)?
+        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        dr_put("${film}/owned.blood", "worker edit")?
+        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Accepted
+        assert std.sys.Fs.read_text("${film}/owned.blood")? == "worker edit"
+    }
+}
+
+test "guard bounces a tampered out-of-scope file and restores it from CAS" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("harness-tamper")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        dr_seed(film)?
+        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        dr_put("${film}/other.blood", "tampered")?
+        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
+        assert std.sys.Fs.read_text("${film}/other.blood")? == "other original"
+    }
+}
+
+test "guard bounces and restores when a symlink and an unsafe extension are planted" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("harness-planted")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        dr_seed(film)?
+        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        dr_put("${film}/other.blood", "tampered")?
+        std.sys.Fs.symlink("${dir.path()}/outside.txt", "${film}/evil.blood")?
+        dr_put("${film}/payload.sh", "rm -rf ~")?
+        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
+        assert std.sys.Fs.read_text("${film}/other.blood")? == "other original"
+        assert dr_absent("${film}/evil.blood")
+        assert dr_absent("${film}/payload.sh")
+    }
+}
+
+test "read-only lease bounces an edit to any film file and restores it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("harness-readonly")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        dr_seed(film)?
+        let snap = dr_snap(dr_lease("", film, cas))
+        dr_put("${film}/owned.blood", "critic edit")?
+        assert guard_end(dr_lease("", film, cas), snap) is .Bounced { slot_id: _ }
+        assert std.sys.Fs.read_text("${film}/owned.blood")? == "owned original"
+    }
+}

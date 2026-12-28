@@ -1,0 +1,115 @@
+/// Unified agent driver interface and `owned_files` confinement guard (SPEC.md §4.1, §5).
+///
+/// Both harnesses share one contract. `open_driver` validates the worker's `owned_file` (a single
+/// relative path under `film/`, or `""` for a read-only worker). `guard_begin` hashes `film/` into
+/// CAS before the worker starts. `guard_end` confines the worker afterwards: `bdd.board.confine`
+/// rolls every out-of-scope file back from CAS, and the lease is reported as `Bounced` so it can
+/// be re-queued. The process itself is launched by `acp_driver` or `claude_driver`; this module
+/// only builds argv and owns the guard. Pure except for the `film/` and CAS filesystem calls.
+namespace bdd.harness
+
+/// The harness a worker runs under (SPEC.md §5): `agy` over ACP stdio, or headless `claude -p`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub enum DriverKind { Agy, Claude }
+
+/// One worker's lease: the slot it serves, the single `film/` file it may change (`""` means
+/// read-only), and the paths of `film/` and `.bdd/cas/`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub struct AgentDriver { kind: DriverKind, slot_id: str, owned_file: str, film_dir: str, cas_dir: str }
+
+/// Outcome of confining a worker. `Accepted`: only the owned file, or nothing, changed.
+/// `Bounced`: out-of-scope or unsafe mutation was rolled back from CAS and the lease must be re-queued.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub enum GuardVerdict { Accepted, Bounced { slot_id: str } }
+
+/// Stable lowercase name of a harness, for logs and receipts.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn kind_name(kind: DriverKind) -> str {
+    match kind {
+        .Agy => "agy",
+        .Claude => "claude",
+    }
+}
+
+/// The argv that launches a worker for `kind`. `agy` runs its Agent Client Protocol stdio server
+/// (`agy acp`, SPEC §5.1); the prompt and MCP servers travel over ACP, so `prompt` and `mcp_config`
+/// are only used by `claude -p`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn driver_argv(kind: DriverKind, move prompt: str, move mcp_config: str) -> Vec<str> {
+    match kind {
+        .Agy => agy_argv(),
+        .Claude => claude_argv(prompt, mcp_config),
+    }
+}
+
+/// Validates a lease and returns it. Rejects an invalid slot id, a non-empty `owned_file` that is
+/// not a safe relative path with a `.blood`, `.json`, `.toml` or `.md` extension, and empty paths.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn open_driver(move kind: DriverKind, move slot_id: str, move owned_file: str, move film_dir: str, move cas_dir: str) -> Result<AgentDriver, str> {
+    if !bdd.board.valid_slot_id(slot_id) {
+        return .Err("invalid slot id for driver lease")
+    }
+    if owned_file.len() > 0 && !owned_file_ok(owned_file) {
+        return .Err("owned_file must be a relative .blood, .json, .toml or .md path")
+    }
+    if film_dir.len() == 0 || cas_dir.len() == 0 {
+        return .Err("film and CAS directories are required")
+    }
+    .Ok(AgentDriver { kind: kind, slot_id: slot_id, owned_file: owned_file, film_dir: film_dir, cas_dir: cas_dir })
+}
+
+/// Hashes every file under `film/` into CAS before the worker starts. Fails, and the worker must not
+/// start, if `film/` already holds an unsafe entry.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn guard_begin(move d: AgentDriver) -> Result<bdd.board.Snapshot, str> needs { std.sys.Fs } {
+    bdd.board.snapshot(d.film_dir, d.cas_dir)
+}
+
+/// Confines the worker after it exits. Never aborts early: planted or unsafe entries are removed and
+/// every out-of-scope file is restored from CAS. Returns `Accepted` only for a clean run.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn guard_end(move d: AgentDriver, snap: bdd.board.Snapshot) -> GuardVerdict needs { std.sys.Fs } {
+    let report = bdd.board.confine(d.film_dir, snap, d.owned_file)
+    if bdd.board.is_clean(report) {
+        return .Accepted
+    }
+    .Bounced { slot_id: d.slot_id }
+}
+
+/// argv for `agy acp`: the ACP v1 stdio server (SPEC §5.1).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn agy_argv() -> Vec<str> {
+    let argv = Vec.new()
+    argv.push("agy")
+    argv.push("acp")
+    argv
+}
+
+/// argv for headless `claude -p` (SPEC §5.2). `--setting-sources user` is mandatory so project
+/// `.claude/settings.json` hooks and `.mcp.json` files in the WebApp tree never auto-execute.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn claude_argv(move prompt: str, move mcp_config: str) -> Vec<str> {
+    let argv = Vec.new()
+    argv.push("claude")
+    argv.push("-p")
+    argv.push(prompt)
+    argv.push("--output-format")
+    argv.push("stream-json")
+    argv.push("--verbose")
+    argv.push("--setting-sources")
+    argv.push("user")
+    argv.push("--mcp-config")
+    argv.push(mcp_config)
+    argv.push("--allowedTools")
+    argv.push("Read,Edit,Write,Bash,mcp__bdd_whiteboard__*")
+    argv
+}
+
+/// True when `rel` is a valid relative path (no `..`, no absolute prefix) with a permitted extension.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn owned_file_ok(rel: str) -> bool {
+    if !bdd.board.valid_rel_path(rel) {
+        return false
+    }
+    rel.ends_with(".blood") || rel.ends_with(".json") || rel.ends_with(".toml") || rel.ends_with(".md")
+}
