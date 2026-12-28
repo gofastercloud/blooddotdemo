@@ -1,0 +1,174 @@
+/// Single-writer whiteboard store: bounded MPSC command queue + optimistic `expected_rev` CAS.
+///
+/// All SQLite mutations are serialised through `drain`, the only code that touches the
+/// `bsqlite.Database` handle. Producers hold only a `Channel<WriteCmd>` and submit through
+/// `submit`, which fails with `BoardError.Backpressure` when the bounded queue is full.
+namespace bdd.board
+
+/// Maximum size of a receipt's `metrics_json` payload (SPEC.md §4.2).
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub const METRICS_MAX_BYTES: u64 = 1024
+
+/// Default capacity of the bounded writer queue.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub const QUEUE_CAPACITY: u64 = 64
+
+/// A mutation request sent to the single writer.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub enum WriteCmd {
+    /// Inserts a film-wide slot (no shot) or updates nothing if it already exists.
+    SeedSlot { slot_id: str, domain: str, owned_file: str }
+    /// Commits a receipt for `slot_id` iff its current `rev` equals `expected_rev`.
+    CommitReceipt { slot_id: str, expected_rev: i64, artifact_sha256: str, metrics_json: str, verdict: str, created_at_ms: i64 }
+}
+
+/// Result of applying one `WriteCmd`.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub enum WriteOutcome {
+    Seeded { slot_id: str }
+    Committed { slot_id: str, new_rev: i64 }
+    /// The slot's `rev` no longer matches the caller's lease: nothing was written.
+    StaleRevision { slot_id: str, expected_rev: i64, actual_rev: i64 }
+    Rejected { slot_id: str, reason: str }
+}
+
+/// Errors raised by the producer-side API.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub enum BoardError {
+    /// The bounded queue is full; the command was not enqueued.
+    Backpressure
+    /// The queue has been closed.
+    QueueClosed
+}
+
+/// Enqueues `cmd` without blocking. Returns `BoardError.Backpressure` when the queue is full.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub fn submit(ch: std.sync.Channel<WriteCmd>, move cmd: WriteCmd) -> Result<(), BoardError> {
+    match ch.try_send(cmd) {
+        .Ok(_) => .Ok(()),
+        .Err(std.sync.SendError.Full { item }) => .Err(BoardError.Backpressure),
+        .Err(std.sync.SendError.Closed { item }) => .Err(BoardError.QueueClosed),
+    }
+}
+
+/// Drains every queued command in FIFO order, applying each through the single writer.
+/// Returns one outcome per command, in submission order.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub fn drain(mut db: bsqlite.Database, ch: std.sync.Channel<WriteCmd>, move out: Vec<WriteOutcome>) -> Vec<WriteOutcome> needs { std.sys.Fs } {
+    while ch.try_recv() is .Ok(cmd) {
+        out.push(apply(mut db, cmd))
+    }
+    out
+}
+
+/// Applies one command. Database failures become `Rejected` so the writer never aborts a drain.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn apply(mut db: bsqlite.Database, cmd: WriteCmd) -> WriteOutcome needs { std.sys.Fs } {
+    match cmd {
+        .SeedSlot { slot_id, domain, owned_file } => {
+            let params = [bsqlite.OwnedVal.text(slot_id), bsqlite.OwnedVal.text(domain), bsqlite.OwnedVal.text(owned_file)]
+            match try_exec(mut db, "INSERT OR IGNORE INTO slots (slot_id, domain, owned_file, status) VALUES (?, ?, ?, 'Pending')", params) {
+                .Ok(_) => WriteOutcome.Seeded { slot_id: slot_id.clone() },
+                .Err(reason) => WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() },
+            }
+        }
+        .CommitReceipt { slot_id, expected_rev, artifact_sha256, metrics_json, verdict, created_at_ms } => {
+            commit_receipt(mut db, slot_id, expected_rev, artifact_sha256, metrics_json, verdict, created_at_ms)
+        }
+    }
+}
+
+/// Runs one statement, mapping any database error to its text.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn try_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Result<i64, str> needs { std.sys.Fs } {
+    try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Optimistic CAS inside one `BEGIN IMMEDIATE` transaction: the receipt and the
+/// `rev` bump commit together or not at all.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn commit_receipt(mut db: bsqlite.Database, slot_id: str, expected_rev: i64, artifact_sha256: str, metrics_json: str, verdict: str, created_at_ms: i64) -> WriteOutcome needs { std.sys.Fs } {
+    if metrics_json.len() > METRICS_MAX_BYTES {
+        return WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: "metrics_json exceeds 1024 bytes" }
+    }
+    match try_exec(mut db, "BEGIN IMMEDIATE", []) {
+        .Err(reason) => return WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() },
+        .Ok(_) => {}
+    }
+    let outcome = cas_write(mut db, slot_id, expected_rev, artifact_sha256, metrics_json, verdict, created_at_ms)
+    match outcome {
+        .Committed { slot_id: _, new_rev: _ } => match try_exec(mut db, "COMMIT", []) {
+            .Ok(_) => outcome,
+            .Err(reason) => {
+                rollback(mut db)
+                WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() }
+            }
+        },
+        _ => {
+            rollback(mut db)
+            outcome
+        }
+    }
+}
+
+/// Compares the stored `rev` with `expected_rev` and writes the receipt on a match.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn cas_write(mut db: bsqlite.Database, slot_id: str, expected_rev: i64, artifact_sha256: str, metrics_json: str, verdict: str, created_at_ms: i64) -> WriteOutcome needs { std.sys.Fs } {
+    match read_rev(mut db, slot_id) {
+        .Err(reason) => WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() },
+        .Ok(.None) => WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: "unknown slot" },
+        .Ok(.Some(actual)) => {
+            if actual != expected_rev {
+                return WriteOutcome.StaleRevision { slot_id: slot_id.clone(), expected_rev: expected_rev, actual_rev: actual }
+            }
+            let bump = bsqlite.OwnedVal.text(artifact_sha256)
+            let upd = [bump, bsqlite.OwnedVal.text(slot_id), bsqlite.OwnedVal.Int(expected_rev)]
+            match try_exec(mut db, "UPDATE slots SET rev = rev + 1, status = 'Ready', artifact_sha256 = ? WHERE slot_id = ? AND rev = ?", upd) {
+                .Err(reason) => WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() },
+                .Ok(0) => WriteOutcome.StaleRevision { slot_id: slot_id.clone(), expected_rev: expected_rev, actual_rev: actual },
+                .Ok(_) => insert_receipt(mut db, slot_id, actual + 1, artifact_sha256, metrics_json, verdict, created_at_ms),
+            }
+        }
+    }
+}
+
+/// Inserts the 5-field compact receipt, copying `shot_id` and `domain` from the slot.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn insert_receipt(mut db: bsqlite.Database, slot_id: str, new_rev: i64, artifact_sha256: str, metrics_json: str, verdict: str, created_at_ms: i64) -> WriteOutcome needs { std.sys.Fs } {
+    let params = [
+        bsqlite.OwnedVal.text(artifact_sha256),
+        bsqlite.OwnedVal.text(metrics_json),
+        bsqlite.OwnedVal.text(verdict),
+        bsqlite.OwnedVal.Int(created_at_ms),
+        bsqlite.OwnedVal.text(slot_id),
+    ]
+    let sql = "INSERT INTO receipts (slot_id, shot_id, domain, artifact_sha256, metrics_json, verdict, created_at_ms) SELECT slot_id, shot_id, domain, ?, ?, ?, ? FROM slots WHERE slot_id = ?"
+    match try_exec(mut db, sql, params) {
+        .Err(reason) => WriteOutcome.Rejected { slot_id: slot_id.clone(), reason: reason.clone() },
+        .Ok(_) => WriteOutcome.Committed { slot_id: slot_id.clone(), new_rev: new_rev },
+    }
+}
+
+/// Reads the current `rev` of a slot; `.None` when the slot does not exist.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn read_rev(mut db: bsqlite.Database, slot_id: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    try {
+        let rows = db.query_params("SELECT rev FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+        match rows.cell(0, 0) {
+            .Some(bsqlite.OwnedVal.Int(rev)) => .Ok(.Some(rev)),
+            _ => .Ok(.None),
+        }
+    } catch {
+        e => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Best-effort rollback after a failed step; the original outcome is what the caller sees.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ = try_exec(mut db, "ROLLBACK", [])
+}

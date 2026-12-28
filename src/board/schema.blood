@@ -1,0 +1,50 @@
+/// SQLite WAL whiteboard DDL and migrations (SPEC.md §4.2).
+namespace bdd.board
+
+/// Schema version recorded in `PRAGMA user_version`.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Returns the DDL statements that define the whiteboard schema v1.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub fn ddl_statements() -> Vec<str> {
+    let stmts: Vec<str> = Vec.new()
+    stmts.push("CREATE TABLE IF NOT EXISTS project_meta (demo_slug TEXT PRIMARY KEY, prompt TEXT NOT NULL, webapp_url TEXT NOT NULL, fps INTEGER NOT NULL DEFAULT 60, width_pt INTEGER NOT NULL DEFAULT 960, height_pt INTEGER NOT NULL DEFAULT 540, dpi_scale INTEGER NOT NULL DEFAULT 2, bpm REAL NOT NULL DEFAULT 120.0, duration_frames INTEGER NOT NULL, lufs_target REAL NOT NULL DEFAULT -16.5, created_at_ms INTEGER NOT NULL)")
+    stmts.push("CREATE TABLE IF NOT EXISTS shots (shot_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE, start_frame INTEGER NOT NULL, end_frame INTEGER NOT NULL, shot_kind TEXT NOT NULL CHECK (shot_kind IN ('Hero3DStaticScreen', 'Hero3DLiveVideo', 'FullBleedCapture', 'KineticTitle3D')), ui_route TEXT NOT NULL, narration_script TEXT NOT NULL, visual_brief TEXT NOT NULL, camera_brief TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1)")
+    stmts.push("CREATE TABLE IF NOT EXISTS slots (slot_id TEXT PRIMARY KEY, shot_id TEXT, domain TEXT NOT NULL CHECK (domain IN ('Spec', 'Capture', 'Geo', 'Materials', 'Audio', 'Lighting', 'Composite', 'Verify')), owned_file TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('Pending', 'Leased', 'Ready', 'Verified', 'Bounced', 'Failed')), lease_owner TEXT, artifact_sha256 TEXT, bounce_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, rev INTEGER NOT NULL DEFAULT 1)")
+    stmts.push("CREATE TABLE IF NOT EXISTS receipts (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, slot_id TEXT NOT NULL REFERENCES slots(slot_id), shot_id TEXT, domain TEXT NOT NULL, artifact_sha256 TEXT NOT NULL, metrics_json TEXT NOT NULL, verdict TEXT NOT NULL CHECK (verdict IN ('Ready', 'Clean', 'ParamTuned', 'BounceSlot')), created_at_ms INTEGER NOT NULL)")
+    stmts.push("CREATE TABLE IF NOT EXISTS cas_assets (sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ScreenshotPng', 'CaptureMov', 'CaptureWebm', 'AudioWav', 'TimestampsJson', 'StillPng')), rel_path TEXT NOT NULL, byte_size INTEGER NOT NULL, meta_json TEXT NOT NULL)")
+    stmts
+}
+
+/// Applies WAL journaling, busy timeout and the v1 DDL, then stamps `user_version`.
+/// Idempotent: re-running on an existing database is a no-op for the tables.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+pub fn migrate(move db: bsqlite.Database) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let status: Result<(), bsqlite.Error> = try {
+        apply_ddl(mut db)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match status {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+}
+
+/// Runs the pragmas and DDL against a borrowed connection.
+// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
+priv fn apply_ddl(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec("PRAGMA journal_mode = WAL")?
+    db.exec("PRAGMA synchronous = NORMAL")?
+    db.set_busy_timeout(std.time.millis(5000))
+    for stmt in ddl_statements() {
+        db.exec(stmt)?
+    }
+    db.exec("PRAGMA user_version = ${SCHEMA_VERSION}")?
+    ()
+}

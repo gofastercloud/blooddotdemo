@@ -1,0 +1,83 @@
+/// Deterministic tests for the whiteboard schema, bounded writer queue and `expected_rev` CAS.
+/// Uses a temporary on-disk WAL database; no Process spawn and no wall-clock sleeps.
+namespace bdd.board
+
+priv fn cas_test_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    match rows.cell(0, 0) {
+        .Some(bsqlite.OwnedVal.Int(n)) => n,
+        _ => -1,
+    }
+}
+
+priv fn cas_test_seed(mut db: bsqlite.Database) -> () needs { std.sys.Fs } {
+    let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+    let _ = submit(ch, WriteCmd.SeedSlot { slot_id: "Spec", domain: "Spec", owned_file: "film/spec.blood" })
+    let _ = drain(mut db, ch, Vec.new<WriteOutcome>())
+    std.sync.Channel.release(move ch)
+}
+
+test "migrate creates the v1 tables and is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-schema")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = migrate(bsqlite.Database.open_rw(path)?)?
+        defer bsqlite.Database.close(move db)
+        let db2 = migrate(bsqlite.Database.open_rw(path)?)?
+        defer bsqlite.Database.close(move db2)
+        assert cas_test_count(mut db2, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")? == 5
+        assert cas_test_count(mut db2, "PRAGMA user_version")? == 1
+    }
+}
+
+test "bounded queue applies backpressure when full" {
+    provide { std.sys.Host } {
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(2)
+        defer std.sync.Channel.release(move ch)
+        let a = submit(ch, WriteCmd.SeedSlot { slot_id: "A", domain: "Spec", owned_file: "a.blood" })
+        let b = submit(ch, WriteCmd.SeedSlot { slot_id: "B", domain: "Spec", owned_file: "b.blood" })
+        let c = submit(ch, WriteCmd.SeedSlot { slot_id: "C", domain: "Spec", owned_file: "c.blood" })
+        assert a is .Ok(_)
+        assert b is .Ok(_)
+        assert c is .Err(BoardError.Backpressure)
+        assert std.sync.Channel.len(ch) == 2
+    }
+}
+
+test "stale expected_rev is rejected and fresh rev commits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-cas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = migrate(bsqlite.Database.open_rw(path)?)?
+        defer bsqlite.Database.close(move db)
+        cas_test_seed(mut db)
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "aa", metrics_json: "{}", verdict: "Ready", created_at_ms: 1 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "bb", metrics_json: "{}", verdict: "Ready", created_at_ms: 2 })
+        let outcomes = drain(mut db, ch, Vec.new<WriteOutcome>())
+        assert outcomes[0] is .Committed { slot_id: _, new_rev: 2 }
+        assert outcomes[1] is .StaleRevision { slot_id: _, expected_rev: 1, actual_rev: 2 }
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM receipts")? == 1
+        assert cas_test_count(mut db, "SELECT rev FROM slots WHERE slot_id = 'Spec'")? == 2
+    }
+}
+
+test "oversized metrics_json is rejected without touching the slot" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-metrics")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = migrate(bsqlite.Database.open_rw(path)?)?
+        defer bsqlite.Database.close(move db)
+        cas_test_seed(mut db)
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "cc", metrics_json: std.text.repeat("x", METRICS_MAX_BYTES + 1), verdict: "Clean", created_at_ms: 3 })
+        let outcomes = drain(mut db, ch, Vec.new<WriteOutcome>())
+        assert outcomes[0] is .Rejected { slot_id: _, reason: _ }
+        assert cas_test_count(mut db, "SELECT rev FROM slots WHERE slot_id = 'Spec'")? == 1
+    }
+}
