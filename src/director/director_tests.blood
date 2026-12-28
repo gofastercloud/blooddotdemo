@@ -1,0 +1,166 @@
+/// Unit tests for the Director storyboard schema and content-addressed shot cache.
+namespace blooddotdemo.director
+
+const VALID: str = """
+{
+    "schema": "blood.demo/director/v1",
+    "title": "Launch",
+    "shots": [
+        {"id": "intro", "kind": "card", "duration_ms": 2000, "prompt": "Hello"},
+        {"id": "demo.term", "kind": "terminal", "duration_ms": 4000, "seed": 7},
+        {"id": "hero", "kind": "scene3d", "duration_ms": 3000}
+    ]
+}
+"""
+
+fn expect_kind(input: str, expected: ErrorKind) {
+    let res = try parse_director(input)
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => {
+            assert(e.kind == expected)
+        },
+    }
+}
+
+fn one_shot(id: str) -> str {
+    "{\"schema\":\"blood.demo/director/v1\",\"shots\":[{\"id\":\"${id}\",\"kind\":\"card\",\"duration_ms\":1000}]}"
+}
+
+fn card(prompt: str) -> Shot {
+    Shot { id: "a", kind: .Card, duration_ms: 1000, seed: 0, prompt: prompt.clone() }
+}
+
+test "valid storyboard parses with defaults" {
+    let sb = parse_director(VALID)?
+    assert(sb.shots.len() == 3)
+    assert(sb.title == .Some("Launch"))
+    assert(sb.shots[0].seed == 0)
+    assert(sb.shots[1].kind == .Terminal)
+    assert(sb.shots[1].prompt == "")
+}
+
+test "schema, json and shape errors fail closed" {
+    expect_kind("{\"schema\":\"blood.demo/v2\",\"shots\":[]}", .UnsupportedSchema)
+    expect_kind("[1]", .MalformedJson)
+    expect_kind("{\"schema\":\"blood.demo/director/v1\"}", .DecodeFailed)
+    expect_kind("{\"schema\":\"blood.demo/director/v1\",\"shots\":[]}", .NoShots)
+}
+
+test "oversized payload is rejected" {
+    let big = "x".repeat(MAX_DIRECTOR_PAYLOAD_BYTES + 1)
+    expect_kind(big, .PayloadTooLarge)
+}
+
+test "invalid ids and durations are rejected" {
+    expect_kind(one_shot("Upper"), .InvalidShotId)
+    expect_kind(one_shot("a/b"), .InvalidShotId)
+    expect_kind(one_shot(".hidden"), .InvalidShotId)
+    expect_kind(one_shot("trail."), .InvalidShotId)
+    expect_kind(one_shot(""), .InvalidShotId)
+    expect_kind(
+        "{\"schema\":\"blood.demo/director/v1\",\"shots\":[{\"id\":\"a\",\"kind\":\"card\",\"duration_ms\":0}]}",
+        .InvalidDuration,
+    )
+    expect_kind(
+        "{\"schema\":\"blood.demo/director/v1\",\"shots\":[{\"id\":\"a\",\"kind\":\"card\",\"duration_ms\":600001}]}",
+        .InvalidDuration,
+    )
+}
+
+test "duplicate ids are rejected" {
+    let two = "{\"schema\":\"blood.demo/director/v1\",\"shots\":[{\"id\":\"a\",\"kind\":\"card\",\"duration_ms\":1},{\"id\":\"a\",\"kind\":\"card\",\"duration_ms\":1}]}"
+    expect_kind(two, .DuplicateShotId)
+}
+
+test "reserved manifest filename variants are rejected as shot ids" {
+    expect_kind(one_shot("manifest"), .ReservedShotId)
+    expect_kind(one_shot("manifest.json"), .ReservedShotId)
+    expect_kind(one_shot("manifest.json.tmp"), .ReservedShotId)
+    expect_kind(one_shot("manifest.bak"), .ReservedShotId)
+    let ok = parse_director(one_shot("manifests"))?
+    assert(ok.shots.len() == 1)
+}
+
+test "reserved manifest detection covers case, dots, spaces, streams and paths" {
+    assert(is_reserved_manifest_name("manifest.json"))
+    assert(is_reserved_manifest_name("MANIFEST.JSON"))
+    assert(is_reserved_manifest_name("manifest~"))
+    assert(is_reserved_manifest_name("Manifest"))
+    assert(is_reserved_manifest_name("manifest.json."))
+    assert(is_reserved_manifest_name("manifest.json "))
+    assert(is_reserved_manifest_name("manifest .json"))
+    assert(is_reserved_manifest_name(".manifest"))
+    assert(is_reserved_manifest_name("manifest.json::$$DATA"))
+    assert(is_reserved_manifest_name("shots/ab/manifest.json"))
+    assert(is_reserved_manifest_name("shots\\ab\\MANIFEST.json"))
+    assert(!is_reserved_manifest_name("manifest-2.json"))
+    assert(!is_reserved_manifest_name("intro.json"))
+    assert(!is_reserved_manifest_name("manifest/intro"))
+}
+
+test "cache key is deterministic and ignores shot id" {
+    let a = shot_cache_key(card("hi"), "1080p60")
+    let b = shot_cache_key(Shot { id: "other", kind: .Card, duration_ms: 1000, seed: 0, prompt: "hi" }, "1080p60")
+    assert(a == b)
+    assert(is_valid_key(a))
+}
+
+test "cache key changes with every render-relevant input" {
+    let base = shot_cache_key(card("hi"), "p")
+    assert(base != shot_cache_key(card("ho"), "p"))
+    assert(base != shot_cache_key(card("hi"), "q"))
+    assert(base != shot_cache_key(Shot { id: "a", kind: .Terminal, duration_ms: 1000, seed: 0, prompt: "hi" }, "p"))
+    assert(base != shot_cache_key(Shot { id: "a", kind: .Card, duration_ms: 1001, seed: 0, prompt: "hi" }, "p"))
+    assert(base != shot_cache_key(Shot { id: "a", kind: .Card, duration_ms: 1000, seed: 1, prompt: "hi" }, "p"))
+}
+
+test "cache key normalises CRLF and is unambiguous across fields" {
+    assert(shot_cache_key(card("a\r\nb"), "p") == shot_cache_key(card("a\nb"), "p"))
+    assert(shot_cache_key(card("x"), "ab") != shot_cache_key(card("bx"), "a"))
+}
+
+test "key validation and confined paths" {
+    let key = shot_cache_key(card("hi"), "p")
+    let path = key_path(key)?
+    assert(path == "shots/${key[0..2]}/${key}.shot")
+    assert(!is_valid_key("../etc/passwd"))
+    assert(!is_valid_key("g".repeat(64)))
+    let res = try key_path("../../escape")
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .InvalidKey),
+    }
+}
+
+test "plan marks recorded shots as cached" {
+    let sb = parse_director(VALID)?
+    let cache = ShotCache.new()
+    let cold = cache.plan(sb, "p")?
+    assert(cold.len() == 3)
+    assert(!cold[0].cached)
+    let entry = cache.record(cold[0].key, 128)?
+    assert(entry.path == cold[0].path)
+    assert(cache.lookup(cold[0].key) == .Some(entry))
+    assert(cache.lookup(cold[1].key) == .None)
+    let warm = cache.plan(sb, "p")?
+    assert(warm[0].cached)
+    assert(!warm[1].cached)
+    let other = cache.plan(sb, "different-profile")?
+    assert(!other[0].cached)
+}
+
+test "record rejects invalid keys and plan rejects invalid storyboards" {
+    let cache = ShotCache.new()
+    let r = try cache.record("nope", 1)
+    match r {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .InvalidKey),
+    }
+    let bad = Storyboard { schema: DIRECTOR_SCHEMA, title: .None, shots: [] }
+    let p = try cache.plan(bad, "p")
+    match p {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.kind == .InvalidStoryboard),
+    }
+}
