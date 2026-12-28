@@ -1,0 +1,188 @@
+/// Bloodcast NLE: timeline assembly, transitions, and MP4/WebM export planning.
+///
+/// Layer 1 pure planning: turns an ordered clip list into one deterministic
+/// ffmpeg argv (never a shell string). No process spawning, filesystem,
+/// network, or clock access; the orchestrator executes the returned command.
+namespace blooddotdemo.director
+
+/// Final container formats.
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    Mp4,
+    WebM,
+}
+
+/// Transition joining one clip to the next.
+@derive(Copy, Eq)
+pub enum TransitionKind {
+    Cut,
+    Fade,
+}
+
+/// One rendered clip on the timeline.
+@derive(Eq)
+pub struct Clip {
+    pub path: str,
+    pub duration_ms: u64,
+}
+
+/// Classification of export planning failures.
+@derive(Copy, Eq)
+pub enum CastErrorKind {
+    NoClips,
+    InvalidPath,
+    InvalidDuration,
+    BadExtension,
+}
+
+/// Structured error returned by export planning.
+@derive(Eq)
+pub struct CastError {
+    pub kind: CastErrorKind,
+    pub message: str,
+}
+
+/// Rejects absolute, option-like, protocol/drive, traversal, backslash and
+/// line-break paths so ffmpeg never sees a non-local target.
+fn cast_confined(p: str) -> bool {
+    !(p.is_empty() || p.starts_with("/") || p.starts_with("-") || p.contains(":")
+        || p.contains("..") || p.contains("\\") || p.contains("\n") || p.contains("\r"))
+}
+
+/// Returns the file extension (with dot) required for a format.
+pub fn export_extension(f: ExportFormat) -> str {
+    match f {
+        .Mp4 => ".mp4",
+        .WebM => ".webm",
+    }
+}
+
+/// Formats milliseconds as seconds with exactly three decimals ("1.500").
+pub fn seconds_text(ms: u64) -> str {
+    let frac = ms % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${ms / 1000}.${pad}${frac}"
+}
+
+/// Total timeline length: clip durations minus one overlap per fade join.
+pub fn timeline_duration_ms(clips: Vec<Clip>, kind: TransitionKind, transition_ms: u64) -> u64 {
+    let total: u64 = 0
+    for c in clips {
+        total = total + c.duration_ms
+    }
+    if kind == .Fade && clips.len() >= 2 {
+        total = total - transition_ms * (clips.len() - 1)
+    }
+    total
+}
+
+/// Builds the video filter graph. A single clip passes through `null`; a Cut join uses `concat`;
+/// Fade joins chain `xfade` with cumulative offsets and finish on `[vout]`.
+fn video_graph(clips: Vec<Clip>, kind: TransitionKind, transition_ms: u64) -> str {
+    let n = clips.len()
+    if n == 1 {
+        return "[0:v]null[vout]"
+    }
+    if kind == .Cut {
+        let ins = ""
+        let i: u64 = 0
+        while i < n {
+            ins = "${ins}[${i}:v]"
+            i = i + 1
+        }
+        return "${ins}concat=n=${n}:v=1:a=0[vout]"
+    }
+    let graph = ""
+    let acc: u64 = clips[0].duration_ms
+    let i: u64 = 1
+    while i < n {
+        let src = if i == 1 { "[0:v]" } else { "[v${i - 1}]" }
+        let dst = if i == n - 1 { "[vout]" } else { "[v${i}]" }
+        let offset = acc - transition_ms
+        let sep = if i == 1 { "" } else { ";" }
+        graph = "${graph}${sep}${src}[${i}:v]xfade=transition=fade:duration=${seconds_text(transition_ms)}:offset=${seconds_text(offset)}${dst}"
+        acc = offset + clips[i].duration_ms
+        i = i + 1
+    }
+    graph
+}
+
+/// Builds the final export argv. `audio_path` may be empty for a silent cast;
+/// otherwise it is mapped as the last input and trimmed to the timeline length.
+/// Fade transitions must be shorter than every clip so offsets stay positive.
+pub fn build_export(
+    clips: Vec<Clip>,
+    kind: TransitionKind,
+    transition_ms: u64,
+    audio_path: str,
+    fmt: ExportFormat,
+    out_path: str,
+    overwrite: bool,
+) -> Vec<str> fails { CastError } {
+    if clips.len() == 0 {
+        fail CastError { kind: .NoClips, message: "export requires at least one clip" }
+    }
+    if !cast_confined(out_path) {
+        fail CastError { kind: .InvalidPath, message: "output path '${out_path}' must be a confined relative path" }
+    }
+    if !out_path.ends_with(export_extension(fmt)) {
+        fail CastError { kind: .BadExtension, message: "output path '${out_path}' must end with ${export_extension(fmt)}" }
+    }
+    if !audio_path.is_empty() && !cast_confined(audio_path) {
+        fail CastError { kind: .InvalidPath, message: "audio path '${audio_path}' must be a confined relative path" }
+    }
+    for c in clips {
+        if !cast_confined(c.path) {
+            fail CastError { kind: .InvalidPath, message: "clip path '${c.path}' must be a confined relative path" }
+        }
+        if c.duration_ms == 0 {
+            fail CastError { kind: .InvalidDuration, message: "clip '${c.path}' must have a positive duration" }
+        }
+        if kind == .Fade && clips.len() >= 2 && (transition_ms == 0 || transition_ms >= c.duration_ms) {
+            fail CastError { kind: .InvalidDuration, message: "fade of ${transition_ms}ms must be positive and shorter than clip '${c.path}'" }
+        }
+    }
+    let argv: Vec<str> = []
+    argv.push("ffmpeg")
+    argv.push(if overwrite { "-y" } else { "-n" })
+    for c in clips {
+        argv.push("-i")
+        argv.push(c.path.clone())
+    }
+    if !audio_path.is_empty() {
+        argv.push("-i")
+        argv.push(audio_path.clone())
+    }
+    argv.push("-filter_complex")
+    argv.push(video_graph(clips.clone(), kind, transition_ms))
+    argv.push("-map")
+    argv.push("[vout]")
+    if !audio_path.is_empty() {
+        argv.push("-map")
+        argv.push("${clips.len()}:a")
+        argv.push("-t")
+        argv.push(seconds_text(timeline_duration_ms(clips.clone(), kind, transition_ms)))
+    }
+    match fmt {
+        .Mp4 => {
+            argv.push("-c:v")
+            argv.push("libx264")
+            argv.push("-pix_fmt")
+            argv.push("yuv420p")
+            argv.push("-movflags")
+            argv.push("+faststart")
+            argv.push("-c:a")
+            argv.push("aac")
+        },
+        .WebM => {
+            argv.push("-c:v")
+            argv.push("libvpx-vp9")
+            argv.push("-pix_fmt")
+            argv.push("yuv420p")
+            argv.push("-c:a")
+            argv.push("libopus")
+        },
+    }
+    argv.push(out_path.clone())
+    argv
+}
