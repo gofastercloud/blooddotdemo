@@ -1,19 +1,7 @@
 Package {
-    name: "blooddotdemo"
+    name: "bdd"
     version: "0.1.0"
     toolchain: "0.0.25"
-    ffi: Ffi {
-        symbols: ["blooddemo_*"]
-        macos: Link {
-            c_sources: ["src/host/mac/window_capture.m", "src/host/mac/pty_host.c"]
-            include_dirs: ["src/host/mac"]
-            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
-            frameworks: ["ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo", "AVFoundation", "Foundation"]
-        }
-        linux: Link {
-            c_sources: ["src/host/linux/window_capture_stub.c", "src/host/mac/pty_host.c"]
-            include_dirs: ["src/host/mac"]
-            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
-        }
-    }
+    entry: "bdd.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
 }

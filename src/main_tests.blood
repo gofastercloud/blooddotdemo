@@ -1,0 +1,6 @@
+/// Smoke tests for the `bdd` MVP v0.1 scaffold.
+namespace bdd
+
+test "version returns 0.1.0" {
+    assert(version() == "0.1.0")
+}

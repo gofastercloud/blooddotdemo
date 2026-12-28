@@ -1,0 +1,34 @@
+# Canonical Blood.Demo (`bdd`) configuration schema (MVP v0.1)
+
+[project]
+name = "wasmshark_demo"
+prompt = "Create a 30-second dark-mode launch demo for WASMShark showing packet inspection, live BPF filter typing, and sub-millisecond flamegraph zoom."
+webapp_url = "http://127.0.0.1:4173"
+start_cmd = ""
+duration_s = 30
+fps = 60
+bpm = 120.0
+lufs_target = -16.5
+
+[harness]
+driver = "agy"              # "agy" (ACP v1 stdio) | "claude" (claude -p stream-json)
+concurrency = 4
+max_critic_bounces = 2
+
+[capture]
+viewport_width = 1920
+viewport_height = 1080
+cdp_url = ""                # optional: attach to running developer Chrome
+storage_state = ""          # optional: .bdd/auth.json cookies/localStorage
+
+[audio]
+mode = "fal"                # "fal" | "draft" | "native"
+tts_endpoint = "elevenlabs/tts/eleven-v4"
+music_endpoint = "elevenlabs/music/v2.5"
+sfx_endpoint = "elevenlabs/sound-effects/v3"
+
+[render]
+preset = "print"            # "print" | "master" | "social-x" | "prores"
+spp = 64
+bounces = 8
+denoise = "oidn"            # "oidn" | "builtin"

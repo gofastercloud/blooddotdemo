@@ -1,6 +1,7 @@
 # Blood compiler & store artifacts
 .blood/
 .blood-db/
+.bdd/
 target/
 dist/
 out/

@@ -1,40 +1,14 @@
-/// `blooddotdemo` (`blood.demo`) native entrypoint.
-///
-/// Thin host entrypoint delegating CLI parsing, subcommand execution, and
-/// scoped MCP server dispatch to `blooddotdemo.cli`.
-namespace blooddotdemo
+/// Blood.Demo (`bdd`) CLI entry point (MVP v0.1 scaffold).
+namespace bdd
 
-/// Returns the canonical `blood.demo` version string.
-priv fn version_string() -> str {
-    blooddotdemo.cli.version_string()
+/// Returns the semantic version of the `bdd` CLI.
+pub fn version() -> str {
+    "0.1.0"
 }
 
-/// Pure smoke-test dispatcher for basic non-I/O commands (`--version`, `help`,
-/// pure `doctor`, and usage errors).
-priv fn dispatch_args(args: Vec<str>) -> (u8, str) {
-    let cmd = match try blooddotdemo.cli.parse_args(args) {
-        .Ok(c) => c,
-        .Err(e) => return (2, e.message),
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("bdd ${version()} — Blood.Demo studio CLI (see SPEC.md)")
     }
-    match cmd {
-        .Version => (0, "${version_string()}\n"),
-        .Help => (0, blooddotdemo.cli.format_usage()),
-        .Doctor { .. } => (0, "blood.demo 0.1.0\nengine: native-blood (0.0.23)\nstatus: ok\n"),
-        _ => (2, blooddotdemo.cli.format_usage()),
-    }
-}
-
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks } {
-        provide { CaptureHost.Native } {
-            let out = blooddotdemo.cli.run_cli(std.os.args())
-            if !out.stdout.is_empty() {
-                std.sys.Stdio.write_out(std.bytes.of_str(out.stdout))?
-            }
-            if !out.stderr.is_empty() {
-                std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr))?
-            }
-            out.exit_code
-        }
-    }
+    0u8
 }
