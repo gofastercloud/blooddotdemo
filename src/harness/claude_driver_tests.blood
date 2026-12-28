@@ -1,0 +1,185 @@
+/// Deterministic tests for the headless `claude -p` driver (SPEC.md §5.2): argv, tool scoping, skills staging,
+/// stream-json outcome parsing and the refusal paths of `run_worker`. Real temporary directories and planted
+/// symlinks only. Nothing spawns `claude`, and there are no wall-clock sleeps.
+namespace bdd.harness
+
+/// The argv a default-scoped run must produce, in order (SPEC §5.2).
+priv const WANT_TOOLS: str = "Read,Edit,Write,Bash,mcp__bdd_whiteboard__*"
+
+/// A string of `n` `a` bytes, for the prompt size limit.
+priv fn cd_repeat(n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+/// A one-element tool list.
+priv fn cd_one(move name: str) -> Vec<str> {
+    let v = Vec.new()
+    v.push(name)
+    v
+}
+
+/// A two-element tool list.
+priv fn cd_two(move a: str, move b: str) -> Vec<str> {
+    let v = Vec.new()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+/// Plans a default-scoped run, failing the test with the reason if it was refused.
+priv fn cd_plan(move prompt: str) -> ClaudeRun needs { std.test.Asserts } {
+    match plan_run("/work", prompt, default_tools()) {
+        .Ok(r) => r,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ClaudeRun { work_dir: "", argv: Vec.new() }
+        }
+    }
+}
+
+/// Renders an outcome or error as one comparable string.
+priv fn cd_text(r: Result<ClaudeOutcome, str>) -> str {
+    match r {
+        .Ok(.Success { result: text }) => "Success:${text}",
+        .Ok(.Failed { reason: why }) => "Failed:${why}",
+        .Err(why) => "ERR:${why}",
+    }
+}
+
+/// Writes `text` to `path`, creating no directories.
+priv fn cd_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+/// A lease for `kind` over a temporary `film/` with `owned.blood` in scope.
+priv fn cd_lease(move kind: DriverKind, move film: str, move cas: str) -> AgentDriver needs { std.test.Asserts } {
+    match open_driver(kind, "Capture", "owned.blood", film.clone(), cas.clone()) {
+        .Ok(d) => d,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            AgentDriver { kind: DriverKind.Claude, slot_id: "Capture", owned_file: "", film_dir: film.clone(), cas_dir: cas.clone() }
+        }
+    }
+}
+
+test "argv carries the mandatory SPEC 5.2 flags in order" {
+    let r = cd_plan("make the hero shot")
+    let a = r.argv.clone()
+    assert a.len() == 12
+    assert a[0] == "claude"
+    assert a[1] == "-p"
+    assert a[2] == "make the hero shot"
+    assert a[3] == "--output-format"
+    assert a[4] == "stream-json"
+    assert a[5] == "--verbose"
+    assert a[6] == "--setting-sources"
+    assert a[7] == "user"
+    assert a[8] == "--mcp-config"
+    assert a[9] == ".bdd/mcp.json"
+    assert a[10] == "--allowedTools"
+    assert a[11] == WANT_TOOLS
+    assert r.work_dir == "/work"
+}
+
+test "scoped tools refuse wildcards, foreign servers, empty lists and empty names" {
+    assert scoped_tools(cd_one("Bash(*)")) is .Err(_)
+    assert scoped_tools(cd_one("mcp__other__*")) is .Err(_)
+    assert scoped_tools(cd_one("Glob")) is .Err(_)
+    assert scoped_tools(Vec.new()) is .Err(_)
+    assert scoped_tools(cd_two("Read", "")) is .Err(_)
+    assert scoped_tools(cd_two("Read", "Edit")) == .Ok("Read,Edit")
+    assert scoped_tools(default_tools()) == .Ok(WANT_TOOLS)
+}
+
+test "plan_run refuses an empty work directory, an empty prompt and an oversized prompt" {
+    assert plan_run("", "go", default_tools()) is .Err(_)
+    assert plan_run("/work", "", default_tools()) is .Err(_)
+    assert plan_run("/work", cd_repeat(65537), default_tools()) is .Err(_)
+    assert plan_run("/work", "go", cd_one("Bash(*)")) is .Err(_)
+    assert plan_run("/work", cd_repeat(65536), default_tools()) is .Ok(_)
+}
+
+test "stage_skills mirrors .agents/skills into .claude/skills and is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-stage")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let work = "${dir.path()}/work"
+        std.sys.Fs.make_dir_all("${work}/.agents/skills")?
+        cd_put("${work}/.agents/skills/probe.md", "skill body")?
+        assert stage_skills(work.clone()) is .Ok(_)
+        assert stage_skills(work.clone()) is .Ok(_)
+        assert std.sys.Fs.read_link("${work}/.claude/skills")? == "../.agents/skills"
+        assert std.sys.Fs.read_text("${work}/.claude/skills/probe.md")? == "skill body"
+    }
+}
+
+test "stage_skills refuses a real directory and a foreign symlink in place of the mirror" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-foreign")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let real = "${dir.path()}/real"
+        std.sys.Fs.make_dir_all("${real}/.claude/skills")?
+        assert stage_skills(real.clone()) is .Err(_)
+        let planted = "${dir.path()}/planted"
+        std.sys.Fs.make_dir_all("${planted}/.agents/skills")?
+        std.sys.Fs.make_dir_all("${planted}/.claude")?
+        std.sys.Fs.symlink("${dir.path()}/outside", "${planted}/.claude/skills")?
+        assert stage_skills(planted.clone()) is .Err(_)
+        assert std.sys.Fs.read_link("${planted}/.claude/skills")? == "${dir.path()}/outside"
+    }
+}
+
+test "stage_skills refuses a foreign symlink whose target is a real directory and leaves it intact" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-dirlink")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let work = "${dir.path()}/work"
+        std.sys.Fs.make_dir_all("${work}/.agents/skills")?
+        std.sys.Fs.make_dir_all("${work}/.claude")?
+        let elsewhere = "${dir.path()}/elsewhere"
+        std.sys.Fs.make_dir_all(elsewhere.clone())?
+        std.sys.Fs.symlink(elsewhere.clone(), "${work}/.claude/skills")?
+        assert stage_skills(work.clone()) is .Err(_)
+        assert std.sys.Fs.read_link("${work}/.claude/skills")? == elsewhere
+    }
+}
+
+test "read_outcome returns the final result event and skips noise" {
+    let s = "not json\n{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}\n"
+    assert cd_text(read_outcome(s)) == "Success:done"
+}
+
+test "read_outcome reports an error result as Failed and a missing result as an error" {
+    let failed = "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n"
+    assert cd_text(read_outcome(failed)) == "Failed:error_max_turns"
+    let flagged = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"x\"}"
+    assert cd_text(read_outcome(flagged)) == "Failed:success"
+    assert cd_text(read_outcome("{\"type\":\"assistant\"}\n")) == "ERR:no result event in stream-json output"
+    assert cd_text(read_outcome("")) == "ERR:no result event in stream-json output"
+}
+
+test "run_worker refuses a non-claude lease before staging or spawning anything" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-kind")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let work = "${dir.path()}/work"
+        let d = cd_lease(DriverKind.Agy, "${dir.path()}/film", "${dir.path()}/cas")
+        assert run_worker(d, work.clone(), "go", default_tools()) is .Err(_)
+        assert !std.sys.Fs.exists("${work}/.claude")?
+    }
+}
+
+test "run_worker refuses an invalid run before staging or spawning anything" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-badrun")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let work = "${dir.path()}/work"
+        let d = cd_lease(DriverKind.Claude, "${dir.path()}/film", "${dir.path()}/cas")
+        assert run_worker(d, work.clone(), "", default_tools()) is .Err(_)
+        assert !std.sys.Fs.exists("${work}/.claude")?
+    }
+}

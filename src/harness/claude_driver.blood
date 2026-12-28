@@ -1,0 +1,269 @@
+/// Headless `claude -p` stream-json driver (SPEC.md §5.2). Builds the mandatory argv (`--setting-sources user`,
+/// `--mcp-config .bdd/mcp.json`, scoped `--allowedTools`), stages `.claude/skills` -> `.agents/skills` inside the
+/// work directory, runs the worker under the `owned_files` guard from `driver.blood`, and reads the terminal
+/// stream-json `result` event. Only `spawn_claude` and the staging calls touch the process or filesystem.
+namespace bdd.harness
+
+/// The MCP config every headless worker loads, relative to its work directory (SPEC §5.2).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub const CLAUDE_MCP_CONFIG: str = ".bdd/mcp.json"
+
+/// Skills mirror inside the work directory: the link is `.claude/skills`, it points at `../.agents/skills`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub const CLAUDE_SKILLS_LINK: str = ".claude/skills"
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub const CLAUDE_SKILLS_TARGET: str = "../.agents/skills"
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub const CLAUDE_SKILLS_DIR: str = ".agents/skills"
+
+/// Largest prompt accepted for one headless run, in bytes.
+priv const CLAUDE_PROMPT_MAX_BYTES: u64 = 65536
+
+/// A validated headless run: the work directory `claude` runs in, and its exact argv.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub struct ClaudeRun { work_dir: str, argv: Vec<str> }
+
+/// The terminal result of a headless run, read from the stream-json `result` event.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub enum ClaudeOutcome { Success { result: str }, Failed { reason: str } }
+
+/// Whether a skills link is absent, already the mirror, or something foreign that must not be replaced.
+priv enum LinkState { Missing, Mirror, Foreign }
+
+/// The default `--allowedTools` scope for a worker: `Read,Edit,Write,Bash,mcp__bdd_whiteboard__*` (SPEC §5.2).
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn default_tools() -> Vec<str> {
+    let tools = Vec.new()
+    tools.push("Read")
+    tools.push("Edit")
+    tools.push("Write")
+    tools.push("Bash")
+    tools.push("mcp__bdd_whiteboard__*")
+    tools
+}
+
+/// Joins the requested tools into one `--allowedTools` value. Refuses an empty list and any name outside the
+/// allowlist, so `Bash(*)`, a foreign MCP server or an empty name can never be granted.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn scoped_tools(requested: Vec<str>) -> Result<str, str> {
+    if requested.len() == 0 {
+        return .Err("at least one tool must be allowed")
+    }
+    let csv = ""
+    for name in requested {
+        if !tool_allowed(name.clone()) {
+            return .Err("tool outside the worker allowlist: ${name}")
+        }
+        if csv.len() > 0 {
+            csv.push(",")
+        }
+        csv.push(name)
+    }
+    .Ok(csv)
+}
+
+/// The exact headless argv (SPEC §5.2). `prompt` travels as one argv element; no shell is involved.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn headless_argv(move prompt: str, move tools_csv: str) -> Vec<str> {
+    let argv = Vec.new()
+    argv.push("claude")
+    argv.push("-p")
+    argv.push(prompt)
+    for flag in ["--output-format", "stream-json", "--verbose", "--setting-sources", "user", "--mcp-config", CLAUDE_MCP_CONFIG.clone(), "--allowedTools"] {
+        argv.push(flag.clone())
+    }
+    argv.push(tools_csv)
+    argv
+}
+
+/// Validates a run before anything is staged or spawned: a non-empty work directory, a prompt of 1..=65536 bytes,
+/// and a scoped tool list.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn plan_run(move work_dir: str, move prompt: str, move requested: Vec<str>) -> Result<ClaudeRun, str> {
+    if work_dir.len() == 0 {
+        return .Err("work directory is required")
+    }
+    if prompt.len() == 0 || prompt.len() > CLAUDE_PROMPT_MAX_BYTES {
+        return .Err("prompt must be 1..65536 bytes")
+    }
+    let tools = scoped_tools(requested)?
+    .Ok(ClaudeRun { work_dir: work_dir, argv: headless_argv(prompt, tools) })
+}
+
+/// Mirrors `.agents/skills` into `.claude/skills` inside `work_dir` as a relative symlink (SPEC §5.2), so `agy` and
+/// `claude -p` load identical skills. Idempotent when the link already points at the mirror. Refuses to replace a
+/// real file, a directory or a foreign link.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn stage_skills(work_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_dirs(work_dir.clone())?
+    let link = "${work_dir}/${CLAUDE_SKILLS_LINK}"
+    match link_state(link.clone())? {
+        .Missing => make_link(link),
+        .Mirror => .Ok(()),
+        .Foreign => .Err("refusing to replace ${link}: it is not the skills mirror"),
+    }
+}
+
+/// Reads stream-json stdout (one JSON event per line) and returns the final `result` event. Non-JSON lines are
+/// skipped. Fails when no `result` event arrived, so a crashed run is never reported as a success.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn read_outcome(stdout: str) -> Result<ClaudeOutcome, str> {
+    let last: Option<std.json.Value> = .None
+    for line in std.text.lines(stdout) {
+        let parsed = parse_line(line)
+        if parsed is .Some(v) {
+            if field_str(v.clone(), "type") == "result" {
+                last = .Some(v)
+            }
+        }
+    }
+    match last {
+        .Some(v) => .Ok(outcome_of(v)),
+        .None => .Err("no result event in stream-json output"),
+    }
+}
+
+/// Runs one headless worker under the `owned_files` guard. Validates the run and the lease kind, stages skills,
+/// takes the pre-worker CAS snapshot, runs `claude -p` in `work_dir`, then always confines the worker. A worker
+/// whose out-of-scope mutations were rolled back returns an error and its lease must be re-queued.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
+pub fn run_worker(move d: AgentDriver, move work_dir: str, move prompt: str, move requested: Vec<str>) -> Result<ClaudeOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+    if kind_name(d.kind.clone()) != "claude" {
+        return .Err("run_worker needs a claude lease")
+    }
+    let run = plan_run(work_dir.clone(), prompt, requested)?
+    stage_skills(work_dir.clone())?
+    let lease = lease_copy(d.clone())
+    let snap = guard_begin(lease)?
+    let spawned = spawn_claude(run)
+    match guard_end(move d, snap) {
+        .Bounced { slot_id: slot } => .Err("worker ${slot} bounced: out-of-scope mutation rolled back"),
+        .Accepted => read_outcome(spawned?),
+    }
+}
+
+/// Tool names a headless worker may be granted (SPEC §5.2). MCP access is scoped to the whiteboard server only.
+priv fn tool_allowed(name: str) -> bool {
+    name == "Read" || name == "Edit" || name == "Write" || name == "Bash" || name == "mcp__bdd_whiteboard__*"
+}
+
+/// Creates the skills source and the `.claude` parent inside `work_dir`.
+priv fn ensure_dirs(work_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("${work_dir}/${CLAUDE_SKILLS_DIR}")?
+        std.sys.Fs.make_dir_all("${work_dir}/.claude")?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create skills directories under ${work_dir}"),
+    }
+}
+
+/// Classifies whatever sits at the skills link path. Never follows the link.
+priv fn link_state(link: str) -> Result<LinkState, str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(link.clone())? {
+            .Ok(LinkState.Missing)
+        } else {
+            inspect_link(link)
+        }
+    } catch {
+        _ => .Err("cannot inspect ${link}"),
+    }
+}
+
+/// Reads an existing entry at `link`: the mirror symlink, or anything else.
+priv fn inspect_link(link: str) -> Result<LinkState, str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(link.clone())?
+        if st.kind != std.sys.FileKind.Symlink {
+            .Ok(LinkState.Foreign)
+        } else {
+            let target = std.sys.Fs.read_link(link)?
+            if target == CLAUDE_SKILLS_TARGET {
+                .Ok(LinkState.Mirror)
+            } else {
+                .Ok(LinkState.Foreign)
+            }
+        }
+    } catch {
+        _ => .Err("cannot read link metadata"),
+    }
+}
+
+/// Creates the relative skills symlink at `link`.
+priv fn make_link(link: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.symlink(CLAUDE_SKILLS_TARGET.clone(), link.clone())?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create skills link ${link}"),
+    }
+}
+
+/// Runs the validated argv in its work directory and returns stdout. A non-zero exit or a signal fails closed.
+priv fn spawn_claude(run: ClaudeRun) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(run.argv.clone())
+    cmd.cwd = run.work_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code } => if code.to_u64() == 0 { .Ok(out.stdout.clone()) } else { .Err("claude exited with a non-zero status") },
+            _ => .Err("claude terminated by a signal"),
+        }
+    } catch {
+        _ => .Err("cannot run claude"),
+    }
+}
+
+/// Copies a lease field by field, so the guard can take one copy while the caller keeps the other.
+priv fn lease_copy(d: AgentDriver) -> AgentDriver {
+    AgentDriver { kind: DriverKind.Claude, slot_id: d.slot_id.clone(), owned_file: d.owned_file.clone(), film_dir: d.film_dir.clone(), cas_dir: d.cas_dir.clone() }
+}
+
+/// Parses one stream-json line, or `.None` for anything that is not a JSON value.
+priv fn parse_line(line: str) -> Option<std.json.Value> {
+    if line.len() == 0 {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Maps the final `result` event to an outcome: success only when `subtype` is `success` and `is_error` is false.
+priv fn outcome_of(v: std.json.Value) -> ClaudeOutcome {
+    let subtype = field_str(v.clone(), "subtype")
+    if subtype == "success" && !field_bool(v.clone(), "is_error") {
+        .Success { result: field_str(v, "result") }
+    } else {
+        .Failed { reason: subtype }
+    }
+}
+
+/// A string member of a JSON object, or `""` when it is absent or not a string.
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    try {
+        match v.get(key)?.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+    } catch {
+        _ => "",
+    }
+}
+
+/// A boolean member of a JSON object, or `false` when it is absent or not a boolean.
+priv fn field_bool(v: std.json.Value, key: str) -> bool {
+    try {
+        match v.get(key)?.as_bool() {
+            .Some(b) => b,
+            .None => false,
+        }
+    } catch {
+        _ => false,
+    }
+}
