@@ -1,0 +1,135 @@
+/// Unit tests for Director kinetic choreography.
+namespace blooddotdemo.director
+
+fn sp() -> Spring {
+    Spring { stiffness_milli: 120_000, damping_milli: 20_000 }
+}
+
+test "spring starts at origin settles at target and is deterministic" {
+    assert(spring_value(0, 1000, 0, sp()) == 0)
+    let a = spring_value(0, 1000, 3000, sp())
+    assert(a > 950 && a < 1050)
+    assert(a == spring_value(0, 1000, 3000, sp()))
+}
+
+test "dolly moves all axes and fly-through clamps at last waypoint" {
+    let p0 = CameraPose { x: 0, y: 0, z: 0 }
+    let p1 = CameraPose { x: 1000, y: 2000, z: 3000 }
+    let p2 = CameraPose { x: 5000, y: 5000, z: 5000 }
+    let d = dolly(p0, p1, 3000, sp())
+    assert(d.y > d.x)
+    let pts: Vec<CameraPose> = [p0, p1, p2]
+    assert(fly_through(pts, 1000, 99_000, sp())? == p2)
+    assert(fly_through(pts, 1000, 0, sp())? == p0)
+}
+
+test "fly-through rejects empty path and bad leg" {
+    let empty: Vec<CameraPose> = []
+    let e = try fly_through(empty, 1000, 0, sp())
+    match e {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .EmptyPath)
+        },
+    }
+    let p = CameraPose { x: 0, y: 0, z: 0 }
+    let one: Vec<CameraPose> = [p]
+    let b = try fly_through(one, 0, 0, sp())
+    match b {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .InvalidDuration)
+        },
+    }
+}
+
+test "card transfer travels between lanes with lift arc" {
+    let s = card_transfer(0, 2, 400, 100, 1000, 0)?
+    assert(s.x == 0 && s.lift == 0)
+    let m = card_transfer(0, 2, 400, 100, 1000, 600)?
+    assert(m.x == 400 && m.lift > 0 && m.tilt_milli > 0)
+    let e = card_transfer(0, 2, 400, 100, 1000, 5000)?
+    assert(e.x == 800 && e.lift == 0 && e.tilt_milli == 0)
+    let back = card_transfer(2, 0, 400, 0, 1000, 500)?
+    assert(back.tilt_milli < 0)
+}
+
+test "card transfer validates inputs" {
+    let r = try card_transfer(0, 1, 0, 0, 100, 0)
+    match r {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .InvalidLane)
+        },
+    }
+    let r2 = try card_transfer(0, 1, 10, 0, 0, 0)
+    match r2 {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .InvalidDuration)
+        },
+    }
+}
+
+test "typing reveals chars then blinks cursor" {
+    assert(typing_at(5, 50, 500, 0, 120)?.visible_chars == 2)
+    assert(typing_at(5, 50, 500, 0, 120)?.cursor_on)
+    assert(typing_at(5, 50, 500, 100, 0)?.visible_chars == 0)
+    let done = typing_at(5, 50, 500, 0, 250)?
+    assert(done.visible_chars == 5 && done.cursor_on)
+    assert(!typing_at(5, 50, 500, 0, 800)?.cursor_on)
+    assert(typing_at(5, 50, 500, 0, 1300)?.cursor_on)
+}
+
+test "click ripple expands and fades then ends" {
+    assert(click_ripple(100, 400, 80, 50) == .None)
+    assert(click_ripple(100, 400, 80, 500) == .None)
+    match click_ripple(100, 400, 80, 200) {
+        .Some(a) => {
+            match click_ripple(100, 400, 80, 400) {
+                .Some(b) => {
+                    assert(b.radius > a.radius && b.alpha_milli < a.alpha_milli)
+                },
+                .None => assert(false),
+            }
+        },
+        .None => assert(false),
+    }
+}
+
+test "count up is monotonic hits target and validates beat" {
+    assert(count_up(1000, 0, 500, 4, 0)? == 0)
+    assert(count_up(1000, 0, 500, 4, 2000)? == 1000)
+    assert(count_up(1000, 0, 500, 4, 9999)? == 1000)
+    let prev = 0
+    for t in 0..2000 {
+        let v = count_up(1000, 0, 500, 4, t.to_i64())?
+        assert(v >= prev)
+        prev = v
+    }
+    assert(count_up(1000, 0, 500, 4, 500)? == 156)
+    let r = try count_up(1, 0, 0, 4, 0)
+    match r {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .InvalidBeat)
+        },
+    }
+}
+
+test "act worlds are distinct and out of range fails" {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            let a = act_world(i)?
+            let b = act_world(j)?
+            assert(a.name != b.name && a.hue_deg != b.hue_deg)
+        }
+    }
+    let r = try act_world(5)
+    match r {
+        .Ok(_) => assert(false),
+        .Err(x) => {
+            assert(x.kind == .InvalidAct)
+        },
+    }
+}
