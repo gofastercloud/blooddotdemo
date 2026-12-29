@@ -8,8 +8,8 @@ pub const ACP_MAX_LINE_BYTES: u64 = 1048576
 /// Maximum stderr bytes buffered per worker into `.cutaway/logs/<slot_id>.stderr.log` (64 KiB).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by drain_stderr until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_MAX_STDERR_BYTES: u64 = 65536
-/// Maximum stdout/transcript bytes buffered per worker into `.cutaway/logs/<slot_id>.stdout.log` (256 KiB).
-pub const ACP_MAX_STDOUT_LOG_BYTES: u64 = 262144
+/// Maximum stdout/transcript bytes buffered per worker into `.cutaway/logs/<slot_id>.stdout.log` (2 MiB).
+pub const ACP_MAX_STDOUT_LOG_BYTES: u64 = 2097152
 priv const MAX_SYMLINK_HOPS: u64 = 8
 /// Per-read stdout wait timeout while pumping an ACP session (180 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).

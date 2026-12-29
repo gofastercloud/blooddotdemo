@@ -1,0 +1,49 @@
+/// Deterministic unit tests for ACP transport stdout log buffering limits (SPEC.md §5.1).
+/// Uses `std.sys.MemFs` only; spawns no subprocesses and performs no wall-clock sleeps.
+namespace bdd.harness
+
+/// Builds an ASCII string of exactly `len` bytes using 64-byte chunks to keep allocation linear.
+priv fn make_filler_bytes(len: u64, fill: str) -> str fails { std.Malformed } {
+    let chunk = ""
+    for _ in 0..64 {
+        chunk.push(fill)
+    }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let rem: u64 = len
+    while rem >= chunk.len() {
+        buf.push_str(chunk)
+        rem -= chunk.len()
+    }
+    for _ in 0..rem {
+        buf.push_str(fill)
+    }
+    buf.to_str()?
+}
+
+test "ACP_MAX_STDOUT_LOG_BYTES is raised to 2 MiB" {
+    assert(ACP_MAX_STDOUT_LOG_BYTES == 2097152)
+    assert(ACP_MAX_STDOUT_LOG_BYTES == 2 * 1024 * 1024)
+}
+
+test "write_slot_stdout_log retains payloads exceeding the old 256 KiB limit" {
+    let above_old_cap: u64 = 262144 + 4096
+    let payload = make_filler_bytes(above_old_cap, "a")?
+    assert(payload.len() == above_old_cap)
+    provide { std.sys.MemFs } {
+        write_slot_stdout_log("/proj", "Spec", payload)
+        let saved = std.sys.Fs.read_text("/proj/.cutaway/logs/Spec.stdout.log")?
+        assert(saved.len() == above_old_cap)
+        assert(saved == payload)
+    }
+}
+
+test "write_slot_stdout_log truncates payloads larger than 2 MiB at ACP_MAX_STDOUT_LOG_BYTES" {
+    let oversized: u64 = ACP_MAX_STDOUT_LOG_BYTES + 1024
+    let payload = make_filler_bytes(oversized, "b")?
+    assert(payload.len() == oversized)
+    provide { std.sys.MemFs } {
+        write_slot_stdout_log("/proj", "Geo", payload)
+        let saved = std.sys.Fs.read_text("/proj/.cutaway/logs/Geo.stdout.log")?
+        assert(saved.len() == ACP_MAX_STDOUT_LOG_BYTES)
+    }
+}
