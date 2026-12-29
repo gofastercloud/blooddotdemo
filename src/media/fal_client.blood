@@ -23,6 +23,10 @@ pub const FAL_MAX_STATUS_BYTES: u64 = 1048576
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_AUDIO_BYTES: u64 = 134217728
 
+/// Maximum allowed length of a Fal `request_id` (`[A-Za-z0-9_-]{1,128}`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub const FAL_MAX_REQUEST_ID_BYTES: u64 = 128
+
 /// Status-stream reads before giving up on a request that never reports `COMPLETED`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_STREAM_READS: u64 = 5
@@ -128,9 +132,51 @@ pub fn submit(key: str, m: FalModel, body: str) -> Result<str, str> needs { http
     parse_submit(body_text(resp)?)
 }
 
+/// Validates that `id` matches `[A-Za-z0-9_-]{1,128}` before interpolating it into a queue URL.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn validate_request_id(id: str) -> Result<(), str> {
+    if id.len() == 0 || id.len() > FAL_MAX_REQUEST_ID_BYTES {
+        return .Err("Fal request_id must be 1..=${FAL_MAX_REQUEST_ID_BYTES} characters")
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 {
+            return .Err("Fal request_id contains an invalid character")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a Fal audio download URL fail-closed: HTTPS only, no userinfo/control/backslash bytes,
+/// optional port 443 only, valid DNS labels (blocking IP literals), and host matching `fal.media`,
+/// `*.fal.media`, `fal.run` or `*.fal.run` (SDR-002).
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+pub fn validate_download_url(url: str) -> Result<(), str> {
+    if !is_safe_url_text(url) {
+        return .Err("Fal download URL is empty or contains forbidden characters")
+    }
+    let parsed = std.url.parse(url) catch {
+        _ => return .Err("Fal download URL is malformed"),
+    }
+    if parsed.scheme != "https" {
+        return .Err("Fal download URL must use https")
+    }
+    if parsed.userinfo.len() != 0 {
+        return .Err("Fal download URL must not contain userinfo")
+    }
+    if !has_valid_https_port(url, parsed.port) {
+        return .Err("Fal download URL must omit port or use port 443")
+    }
+    if !is_valid_dns_host(parsed.host) || !is_fal_host(parsed.host) {
+        return .Err("Fal download host is not in the fal.media/fal.run allowlist")
+    }
+    .Ok(())
+}
+
 /// Reads the status stream until it reports `COMPLETED`, re-opening it at most `FAL_MAX_STREAM_READS` times.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn await_completed(key: str, m: FalModel, id: str) -> Result<(), str> needs { http.Client } {
+    validate_request_id(id)?
     let url = "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}/requests/${id}/status/stream"
     for attempt in 0..FAL_MAX_STREAM_READS {
         let req = fal_request(http.Method.Get, url, key, "status")?
@@ -145,14 +191,18 @@ pub fn await_completed(key: str, m: FalModel, id: str) -> Result<(), str> needs 
 /// Fetches the finished result document for request `id`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn fetch_result(key: str, m: FalModel, id: str) -> Result<str, str> needs { http.Client } {
+    validate_request_id(id)?
     let url = "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}/requests/${id}"
     let req = fal_request(http.Method.Get, url, key, "result")?
     body_text(fal_send(req, "result")?)
 }
 
-/// Downloads the audio file behind a Fal URL. These URLs are temporary, so the caller should cache at once.
+/// Downloads the audio file behind a validated Fal CDN URL without forwarding `Authorization` or
+/// following redirects (non-2xx responses fail closed). These URLs are temporary, so callers should
+/// cache immediately.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn download(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    validate_download_url(url)?
     let req = http.ClientRequest.get(url)
         .with_max_response_bytes(FAL_MAX_AUDIO_BYTES)
         .with_timeout(http.ClientTimeout { total_ms: FAL_TIMEOUT_MS })
@@ -160,22 +210,20 @@ pub fn download(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
     .Ok(resp.body)
 }
 
-/// Reads the request id from a submit reply.
+/// Reads and validates the request id from a submit reply.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn parse_submit(json: str) -> Result<str, str> {
-    try {
-        let reply = std.json.decode<SubmitReply>(json)?
-        if reply.request_id.len() == 0 {
-            .Err("Fal submit reply has an empty request_id")
-        } else {
-            .Ok(reply.request_id)
-        }
+    let id: Result<str, str> = try {
+        .Ok(std.json.decode<SubmitReply>(json)?.request_id)
     } catch {
         _ => .Err("Fal submit reply is not JSON with request_id"),
     }
+    let checked = id?
+    validate_request_id(checked)?
+    .Ok(checked)
 }
 
-/// True when any `data:` frame in the SSE body `stream` reports `COMPLETED`.
+/// True when any SSE event in `stream` reports `COMPLETED`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn stream_completed(stream: str) -> bool {
     for status in status_frames(stream) {
@@ -186,19 +234,109 @@ pub fn stream_completed(stream: str) -> bool {
     false
 }
 
-/// The `status` of every decodable `data:` frame in the SSE body `stream`, in order.
+/// The `status` of every decodable SSE event in `stream`, parsed with 1P `http.SseParser`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn status_frames(stream: str) -> Vec<str> {
     let out = Vec.new()
-    for line in stream.lines() {
-        if line.starts_with("data:") {
-            match frame_status(line[5..line.len()].trim()) {
+    let parser = http.SseParser.new()
+    let raw = std.bytes.of_str(stream)
+    let at: u64 = 0
+    loop {
+        let ev: Option<http.SseEvent> = parser.step(raw.view_of(), mut at) catch {
+            _ => .None,
+        }
+        match ev {
+            .Some(frame) => match frame_status(frame.data.trim()) {
                 .Some(status) => out.push(status),
                 .None => {}
-            }
+            },
+            .None => return out,
         }
     }
-    out
+}
+
+/// True when `url` is non-empty and contains no control bytes, ASCII spaces or backslashes.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn is_safe_url_text(url: str) -> bool {
+    if url.len() == 0 {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the authority in `url` either omits the port or specifies exactly `:443`.
+/// Accepts both `.None` (WHATWG normalisation in `std.url.parse` strips default HTTPS port 443)
+/// and `.Some(443)`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn has_valid_https_port(url: str, port: Option<u16>) -> bool {
+    let sep = url.find("://") catch {
+        _ => return false,
+    }
+    let rest = url[sep + 3..url.len()]
+    let end = authority_end(rest)
+    let authority = rest[0..end]
+    let colon = authority.find(":") catch {
+        _ => return port.is_none(),
+    }
+    let port_text = authority[colon + 1..authority.len()]
+    (port.is_none() || port is .Some(443)) && port_text == "443"
+}
+
+/// Byte offset where the URL authority ends (before `/`, `?` or `#`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn authority_end(rest: str) -> u64 {
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            return i
+        }
+    }
+    rest.len()
+}
+
+/// True when lowercased `host` consists solely of valid DNS labels (rejecting IPs and empty labels).
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn is_valid_dns_host(host: str) -> bool {
+    if host.len() == 0 || host.len() > 253 {
+        return false
+    }
+    for label in host.split(".") {
+        if !is_valid_dns_label(label) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when one DNS label is 1..=63 ASCII alnum/hyphen bytes and neither starts nor ends with `-`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn is_valid_dns_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || n > 63 {
+        return false
+    }
+    if !std.text.is_ascii_alnum(label.byte(0)) || !std.text.is_ascii_alnum(label.byte(n - 1)) {
+        return false
+    }
+    for i in 0..n {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when lowercased `host` matches `fal.media`, `*.fal.media`, `fal.run` or `*.fal.run`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+priv fn is_fal_host(host: str) -> bool {
+    host == "fal.media" || host.ends_with(".fal.media") || host == "fal.run" || host.ends_with(".fal.run")
 }
 
 /// The `status` field of one SSE `data:` payload, or `None` when it is not a status frame.

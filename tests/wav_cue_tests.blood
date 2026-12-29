@@ -194,15 +194,86 @@ test "endpoints follow the SPEC section 7.2 table" {
     assert FalModel.endpoint(.SfxV3) == "elevenlabs/sound-effects/v3"
 }
 
-test "parse_submit reads the request id and rejects replies without one" {
+test "validate_request_id accepts [A-Za-z0-9_-]{1,128} and rejects path traversal or oversize ids" {
+    assert validate_request_id("abc_123-XYZ").is_ok()
+    assert validate_request_id("").is_err()
+    assert validate_request_id("../admin").is_err()
+    assert validate_request_id("id/with/slash").is_err()
+    assert validate_request_id("id?token=1").is_err()
+    assert validate_request_id("id#frag").is_err()
+    assert validate_request_id("id with space").is_err()
+    assert validate_request_id("id%2f1").is_err()
+    let long_ok = "a".repeat(128)
+    let too_long = "a".repeat(129)
+    assert validate_request_id(long_ok).is_ok()
+    assert validate_request_id(too_long).is_err()
+}
+
+test "parse_submit reads the request id and rejects replies without a valid one" {
     assert parse_submit("{\"request_id\":\"abc-123\",\"status_url\":\"x\"}") is .Ok("abc-123")
     assert parse_submit("{}").is_err()
     assert parse_submit("{\"request_id\":\"\"}").is_err()
+    assert parse_submit("{\"request_id\":\"../../evil\"}").is_err()
     assert parse_submit("not json").is_err()
 }
 
-test "status_frames decodes data lines and skips everything else" {
-    let stream = "event: message\ndata: {\"status\":\"IN_QUEUE\",\"queue_position\":0}\n\ndata: {\"status\":\"IN_PROGRESS\",\"logs\":[]}\n\ndata: not json\n\n"
+test "await_completed and fetch_result reject invalid request ids before sending any request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert await_completed("test-key", .Kokoro, "../evil").is_err()
+        assert fetch_result("test-key", .Kokoro, "a/b").is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "validate_download_url enforces HTTPS *.fal.media/*.fal.run allowlist and blocks SSRF" {
+    assert validate_download_url("https://v3.fal.media/out.wav").is_ok()
+    assert validate_download_url("https://fal.media/out.wav").is_ok()
+    assert validate_download_url("https://V3B.FAL.MEDIA:443/a/b.pcm?sig=1").is_ok()
+    assert validate_download_url("https://queue.fal.run/files/out.wav").is_ok()
+    assert validate_download_url("https://fal.run/out.wav").is_ok()
+    assert validate_download_url("").is_err()
+    assert validate_download_url("http://v3.fal.media/out.wav").is_err()
+    assert validate_download_url("https://127.0.0.1/out.wav").is_err()
+    assert validate_download_url("https://[::1]/out.wav").is_err()
+    assert validate_download_url("https://169.254.169.254/latest/meta-data/").is_err()
+    assert validate_download_url("https://10.0.0.1/secret").is_err()
+    assert validate_download_url("https://localhost/out.wav").is_err()
+    assert validate_download_url("https://evil.example/out.wav").is_err()
+    assert validate_download_url("https://notfal.media/out.wav").is_err()
+    assert validate_download_url("https://fal.media.evil.example/out.wav").is_err()
+    assert validate_download_url("https://fal.media@evil.example/out.wav").is_err()
+    assert validate_download_url("https://v3.fal.media:8443/out.wav").is_err()
+    assert validate_download_url("https://v3.fal.media:0/out.wav").is_err()
+    assert validate_download_url("https://v3.fal.media:/out.wav").is_err()
+    assert validate_download_url("https://v3.fal.media./out.wav").is_err()
+    assert validate_download_url("https://v3..fal.media/out.wav").is_err()
+    assert validate_download_url("https://fal.media\\@evil.example/out.wav").is_err()
+}
+
+test "download blocks SSRF URLs and never follows redirects to untrusted hosts" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", "http://169.254.169.254/latest/meta-data/") catch { _ => () }
+    let route = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Url { url: "https://v3.fal.media/redir.wav" },
+        302,
+        move headers,
+        Vec.new(),
+    )
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(move route)) } {
+        assert download("https://169.254.169.254/latest/meta-data/").is_err()
+        assert download("http://v3.fal.media/out.wav").is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+        match download("https://v3.fal.media/redir.wav") {
+            .Ok(_) => std.test.fail_msg("redirect must fail closed"),
+            .Err(why) => assert why.contains("HTTP 302"),
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "status_frames decodes SSE events including CRLF, comments and multiline data" {
+    let stream = ": keepalive\r\nevent: message\r\ndata: {\"status\":\"IN_QUEUE\",\"queue_position\":0}\r\n\r\ndata: {\"status\":\r\ndata: \"IN_PROGRESS\",\"logs\":[]}\r\n\r\ndata: not json\r\n\r\n"
     let statuses = status_frames(stream)
     assert statuses.len() == 2
     assert statuses[0] == "IN_QUEUE"

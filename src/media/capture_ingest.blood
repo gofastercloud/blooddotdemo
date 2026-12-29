@@ -36,6 +36,18 @@ pub const READY_MAX_STATUS: u64 = 399
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const READY_TIMEOUT_MS: u64 = 2000
 
+/// Time limit for one `ffprobe` invocation, in nanoseconds (30 seconds).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const FFPROBE_TIMEOUT_NS: u64 = 30000000000
+
+/// Time limit for one `ffmpeg` transcode, in nanoseconds (300 seconds).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub const FFMPEG_TIMEOUT_NS: u64 = 300000000000
+
+/// Output byte cap for one `ffprobe` reply (64 KiB).
+// bandage-ignore-next-line unused-const -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+pub const PROBE_MAX_OUTPUT_BYTES: u64 = 65536
+
 /// The fields of a `.mov` that the normaliser must get right, read back with ffprobe.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub struct MovInfo { codec: str, width: u64, height: u64, fps_num: u64, fps_den: u64 }
@@ -121,9 +133,41 @@ pub fn is_ready_status(code: u64) -> bool {
     code >= READY_MIN_STATUS && code <= READY_MAX_STATUS
 }
 
-/// One GET of `url`. True when it answers with a ready status; a transport error counts as not ready.
+/// Validates that `url` uses `http` or `https`, has a non-empty host, carries no userinfo or
+/// control/space/backslash bytes, and omits any zero port.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn validate_http_url(url: str) -> Result<(), str> {
+    if url.len() == 0 {
+        return .Err("WebApp URL is empty")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 {
+            return .Err("WebApp URL contains forbidden characters")
+        }
+    }
+    let parsed = std.url.parse_view(url) catch {
+        _ => return .Err("WebApp URL is malformed"),
+    }
+    let is_http = std.text.eq_ignore_ascii_case(parsed.scheme, "http") || std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+    if !is_http {
+        return .Err("WebApp URL must use http or https")
+    }
+    if parsed.userinfo.len() != 0 || parsed.host.len() == 0 {
+        return .Err("WebApp URL must have a host and no userinfo")
+    }
+    if parsed.port is .Some(0) {
+        return .Err("WebApp URL port must be non-zero")
+    }
+    .Ok(())
+}
+
+/// One GET of `url`. True when it answers with a ready status; invalid schemes or transport errors count as not ready.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn ready_once(url: str) -> bool needs { http.Client } {
+    if validate_http_url(url).is_err() {
+        return false
+    }
     let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: READY_TIMEOUT_MS })
     try {
         let resp = http.Client.execute(req)?
@@ -133,9 +177,11 @@ pub fn ready_once(url: str) -> bool needs { http.Client } {
     }
 }
 
-/// Asks `url` up to `attempts` times, pausing `interval_ms` between asks. Fails once every ask is refused.
+/// Asks `url` up to `attempts` times, pausing `interval_ms` between asks. Fails immediately on
+/// invalid URL schemes or once every ask is refused.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn poll_ready(url: str, attempts: u64, interval_ms: u64) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    validate_http_url(url)?
     for attempt in 0..attempts {
         if ready_once(url) {
             return .Ok(())
@@ -147,26 +193,73 @@ pub fn poll_ready(url: str, attempts: u64, interval_ms: u64) -> Result<(), str> 
     .Err("WebApp ${url} did not answer HTTP 200..399 after ${attempts} attempts")
 }
 
-/// The argv that runs `start_cmd` in the background through `sh`, with its output sent to /dev/null.
+/// Splits `start_cmd` into direct argv tokens with zero shell invocation, rejecting empty input,
+/// control bytes and shell metacharacters.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
-pub fn boot_argv(start_cmd: str) -> Vec<str> {
-    let argv = Vec.new()
-    argv.push("sh")
-    argv.push("-c")
-    argv.push("(${start_cmd}) >/dev/null 2>&1 &")
-    argv
-}
-
-/// Makes the WebApp ready: when `url` is not already answering and `start_cmd` is set, boots the
-/// dev server, then polls with `poll_ready`. An empty `start_cmd` only polls.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
-pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -> Result<(), str> needs { http.Client, std.sys.Clock, std.sys.Process } {
-    if start_cmd.len() > 0 && !ready_once(url) {
-        if !run_ok(boot_argv(start_cmd)) {
-            return .Err("start command could not be launched: ${start_cmd}")
+pub fn start_argv(start_cmd: str) -> Result<Vec<str>, str> {
+    if start_cmd.len() == 0 {
+        return .Err("start command is empty")
+    }
+    for i in 0..start_cmd.len() {
+        if !is_safe_start_byte(start_cmd.byte(i)) {
+            return .Err("start command contains forbidden shell or control character")
         }
     }
-    poll_ready(url, attempts, interval_ms)
+    let argv = Vec.new()
+    for token in start_cmd.trim().split(" ") {
+        if token.len() > 0 {
+            argv.push(token.clone())
+        }
+    }
+    if argv.len() == 0 {
+        return .Err("start command is empty")
+    }
+    .Ok(argv)
+}
+
+/// Process-group spawn options for a managed dev server: null stdio, `own_group: true`, never detached.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn start_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+}
+
+/// Terminates and reaps a managed dev server's entire process group when one was spawned.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+pub fn stop_server(move server: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match server {
+        .Some(child) => child.abort(),
+        .None => {}
+    }
+}
+
+/// Makes the WebApp ready: validates `url`, optionally launches `start_cmd` as a managed `own_group`
+/// `IoChild` (no `sh -c` backgrounding), and polls with `poll_ready`. Aborts and reaps the child
+/// process group if readiness fails.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -> Result<Option<std.sys.IoChild>, str> needs { http.Client, std.sys.Clock, std.sys.Process } {
+    validate_http_url(url)?
+    if start_cmd.len() == 0 || ready_once(url) {
+        poll_ready(url, attempts, interval_ms)?
+        return .Ok(.None)
+    }
+    let argv = start_argv(start_cmd)?
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), start_options()) catch {
+        _ => return .Err("start command could not be launched"),
+    }
+    match poll_ready(url, attempts, interval_ms) {
+        .Ok(_) => .Ok(.Some(child)),
+        .Err(why) => {
+            child.abort()
+            .Err(why)
+        }
+    }
 }
 
 /// The cache path of the `.mov` made from the WebM whose SHA-256 is `webm_sha`.
@@ -208,22 +301,41 @@ pub fn ingest_mov(webm: str, cas_dir: str, webm_sha: str) -> Result<str, str> ne
     }
 }
 
-/// Runs ffprobe on `path` and returns its reply, or `Err` when ffprobe cannot read the file.
+/// Runs bounded, timed ffprobe on `path` and returns its reply, or `Err` when ffprobe cannot read the file.
 // bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
 pub fn probe_csv(path: str) -> Result<str, str> needs { std.sys.Process } {
-    try {
-        let cmd = std.sys.argv_command(ffprobe_argv(path))
-        cmd.stdout = std.sys.Stream.Capture
-        cmd.stderr = std.sys.Stream.Null
-        let out = std.sys.Process.run(cmd)?
-        .Ok(out.stdout.clone())
-    } catch {
+    let out = std.sys.run_bytes(ffprobe_command(path), PROBE_MAX_OUTPUT_BYTES) catch {
+        _ => return .Err("ffprobe could not read ${path}"),
+    }
+    if out.timed_out || out.truncated {
+        return .Err("ffprobe timed out or overflowed for ${path}")
+    }
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 {
+            try {
+                .Ok(std.text.from_utf8(out.stdout)?)
+            } catch {
+                _ => .Err("ffprobe reply is not UTF-8"),
+            }
+        } else {
+            .Err("ffprobe could not read ${path}")
+        },
         _ => .Err("ffprobe could not read ${path}"),
     }
 }
 
+/// Builds the timed `ffprobe` command reading the first video stream's codec, size and frame rate.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn ffprobe_command(path: str) -> std.sys.Command {
+    let cmd = std.sys.argv_command(ffprobe_argv(path))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = FFPROBE_TIMEOUT_NS
+    cmd
+}
+
 /// The ffprobe argv that reads the first video stream's codec, size and frame rate as one CSV line.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from ffprobe_command; exercised by tests/capture_ingest_tests.blood
 priv fn ffprobe_argv(path: str) -> Vec<str> {
     let argv = Vec.new()
     argv.push("ffprobe")
@@ -273,9 +385,9 @@ priv fn build_mov(webm: str, partial: str, final_path: str) -> Result<str, str> 
     }
 }
 
-/// Runs ffmpeg to write `webm` as 60 fps all-intra ProRes 422 HQ at `partial`. True on success.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
-priv fn encode_mov(webm: str, partial: str) -> bool needs { std.sys.Process } {
+/// Builds the timed `ffmpeg` command converting `webm` into 60 fps all-intra ProRes 422 HQ at `partial`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+pub fn ffmpeg_command(webm: str, partial: str) -> std.sys.Command {
     let argv = Vec.new()
     argv.push("ffmpeg")
     argv.push("-v")
@@ -293,21 +405,43 @@ priv fn encode_mov(webm: str, partial: str) -> bool needs { std.sys.Process } {
     argv.push("-r")
     argv.push("60")
     argv.push(partial.clone())
-    run_ok(argv)
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = FFMPEG_TIMEOUT_NS
+    cmd
 }
 
-/// Runs `argv` with its output discarded. True when it exits 0.
+/// Runs ffmpeg to write `webm` as 60 fps all-intra ProRes 422 HQ at `partial`. True on success.
 // bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
-priv fn run_ok(argv: Vec<str>) -> bool needs { std.sys.Process } {
+priv fn encode_mov(webm: str, partial: str) -> bool needs { std.sys.Process } {
+    run_ok(ffmpeg_command(webm, partial))
+}
+
+/// Runs `cmd` with its configured streams and timeout. True when it exits 0.
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: reached only from the unwired ingest_mov chain (SPEC 7.1)
+priv fn run_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     try {
-        let cmd = std.sys.argv_command(argv)
-        cmd.stdout = std.sys.Stream.Null
-        cmd.stderr = std.sys.Stream.Null
         std.sys.Process.run(cmd)?
         true
     } catch {
         _ => false,
     }
+}
+
+/// False for ASCII control bytes and shell metacharacters so `start_cmd` never invokes a shell.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from start_argv; exercised by tests/capture_ingest_tests.blood
+priv fn is_safe_start_byte(b: u8) -> bool {
+    if b < 32 || b == 127 {
+        return false
+    }
+    let bad = ";|&`$()<>\\*?{}'\""
+    for i in 0..bad.len() {
+        if b == bad.byte(i) {
+            return false
+        }
+    }
+    true
 }
 
 /// True when `path` exists. An unreadable path counts as absent.
