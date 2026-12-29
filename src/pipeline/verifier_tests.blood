@@ -1,0 +1,310 @@
+/// Deterministic tests for the Wave 4 three-tier verifier (SPEC.md §8, ADR-002).
+///
+/// Covers Tier 1 command builders and lint defect parsing, Tier 2 `--stills` / `sheet` / `--pick`
+/// ray-probe checks, Tier 3 Visual Critic action parsing and bounded (`<= 2`) slot bounces, and
+/// fail-closed atomic promotion of `.bdd/params.override.json` (no unverified file left on disk).
+namespace bdd.pipeline
+
+/// True when nothing (not even a symlink) exists at `path`.
+priv fn path_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => true,
+        err => fail err,
+    }
+}
+
+/// Sample two-shot list containing one 3D shot and one 2D shot.
+priv fn sample_shots() -> Vec<ShotFrameSpec> {
+    let shots = Vec.new()
+    shots.push(ShotFrameSpec { shot_id: "S01", mid_frame: 30, hero_frame: 90, is_3d: true })
+    shots.push(ShotFrameSpec { shot_id: "S02", mid_frame: 150, hero_frame: 210, is_3d: false })
+    shots
+}
+
+test "target_binary_path accepts safe slugs and rejects traversal or flags" {
+    assert target_binary_path("wasmshark_demo") is .Ok("./target/wasmshark_demo")
+    assert target_binary_path("../evil") is .Err(_)
+    assert target_binary_path("-flag") is .Err(_)
+    assert target_binary_path("") is .Err(_)
+}
+
+test "Tier 1 command builders configure timeout, cwd and argv without shell" {
+    let v = match bloodshot_verify_cmd("/proj", "demo_one") {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert v.program == "./scripts/bloodshot"
+    assert v.cwd == "/proj"
+    assert v.timeout_ns == VERIFY_TIMEOUT_NS
+    assert v.args.len() == 2
+    assert v.args[0] == "verify"
+    assert v.args[1] == "demo_one"
+
+    let l = match lint_cmd("/proj", "demo_one") {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert l.program == "./target/demo_one"
+    assert l.timeout_ns == LINT_TIMEOUT_NS
+    assert l.args.len() == 2
+    assert l.args[0] == "--lint"
+    assert l.args[1] == "--json"
+}
+
+test "parse_lint_defects handles clean output, defect arrays and fails closed" {
+    match parse_lint_defects("{\"status\":\"CLEAN\",\"defect_count\":0,\"defects\":[]}") {
+        .Ok(ds) => assert ds.len() == 0,
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match parse_lint_defects("{\"defects\":[{\"frame\":42,\"time_ns\":700000000,\"kind\":\"audio_clip\",\"detail\":\"+0.4 dBTP\"}]}") {
+        .Ok(ds) => {
+            assert ds.len() == 1
+            assert ds[0].frame == 42
+            assert ds[0].time_ns == 700000000
+            assert ds[0].kind == "audio_clip"
+            assert owner_slot_for_defect(ds[0].kind) == "Audio"
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert parse_lint_defects("not json").is_err()
+    assert parse_lint_defects("{\"defect_count\":3}").is_err()
+    assert parse_lint_defects("{\"defect_count\":3,\"defects\":[]}").is_err()
+    assert parse_lint_defects("{\"defects\":\"oops\"}").is_err()
+}
+
+test "owner_slot_for_defect routes each defect kind to its SPEC slot domain" {
+    assert owner_slot_for_defect("lufs_out_of_range") == "Audio"
+    assert owner_slot_for_defect("mesh_occlusion") == "Geo"
+    assert owner_slot_for_defect("low_contrast") == "Materials"
+    assert owner_slot_for_defect("camera_pop") == "Lighting"
+    assert owner_slot_for_defect("capture_frame_drop") == "Capture"
+    assert owner_slot_for_defect("layout_overflow") == "Composite"
+}
+
+test "Tier 2 stills, sheet and pick command builders format frames and options" {
+    let cfg = default_config("/proj", "demo_one")
+    let shots = sample_shots()
+    assert format_frame_list(shots) == "f30,f90,f150,f210"
+
+    let s = match stills_cmd(cfg, shots, "/proj/.bdd/stills", "") {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert s.program == "./target/demo_one"
+    assert s.args[0] == "--stills"
+    assert s.args[1] == "/proj/.bdd/stills"
+    assert s.args[2] == "--at"
+    assert s.args[3] == "f30,f90,f150,f210"
+    assert s.args[4] == "--json"
+
+    let sh = sheet_cmd("/proj", "/proj/.bdd/stills", "/proj/.bdd/stills/contact_sheet.png")
+    assert sh.program == "./scripts/bloodshot"
+    assert sh.args[0] == "sheet"
+
+    let p = match pick_cmd(cfg, 90) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert p.args[0] == "--pick"
+    assert p.args[1] == "960,540"
+    assert p.args[2] == "--at"
+    assert p.args[3] == "f90"
+    assert p.args[4] == "--json"
+}
+
+test "stills_cmd rejects empty shots and zero spp" {
+    let cfg = default_config("/proj", "demo_one")
+    let empty: Vec<ShotFrameSpec> = Vec.new()
+    assert stills_cmd(cfg, empty, "/proj/.bdd/stills", "").is_err()
+    cfg.spp = 0
+    assert stills_cmd(cfg, sample_shots(), "/proj/.bdd/stills", "").is_err()
+}
+
+test "parse_pick_json and is_valid_pick_hit accept screen geometry and reject sky" {
+    let hit = match parse_pick_json("S01", 90, 960, 540, "{\"hit\":\"laptop_screen\",\"normal\":\"0,0,1\",\"roughness\":0.12,\"key_light_share\":0.68}") {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert hit.shot_id == "S01"
+    assert hit.frame == 90
+    assert hit.x == 960
+    assert hit.y == 540
+    assert hit.hit_target == "laptop_screen"
+    assert is_valid_pick_hit(hit)
+
+    let sky = match parse_pick_json("S01", 90, 960, 540, "{\"hit\":\"sky\"}") {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert !is_valid_pick_hit(sky)
+    let bg = match parse_pick_json("S01", 90, 960, 540, "{\"target\":\"background\"}") {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert !is_valid_pick_hit(bg)
+    assert parse_pick_json("S01", 90, 960, 540, "broken").is_err()
+}
+
+test "parse_critic_action handles Clean, ParamTuned and BounceSlot and fails closed" {
+    assert parse_critic_action("{\"verdict\":\"Clean\"}") is .Ok(.Clean)
+
+    match parse_critic_action("{\"verdict\":\"ParamTuned\",\"shot_id\":\"S01\",\"verify_frame\":90,\"override_json\":{\"exposure\":0.4}}") {
+        .Ok(.ParamTuned { override_json, shot_id, verify_frame }) => {
+            assert shot_id == "S01"
+            assert verify_frame == 90
+            assert override_json.contains("exposure")
+        }
+        _ => std.test.fail_msg("expected ParamTuned action"),
+    }
+
+    match parse_critic_action("{\"verdict\":\"BounceSlot\",\"slot_id\":\"Geo\",\"reason\":\"bevel clipped\"}") {
+        .Ok(.BounceSlot { slot_id, reason }) => {
+            assert slot_id == "Geo"
+            assert reason == "bevel clipped"
+        }
+        _ => std.test.fail_msg("expected BounceSlot action"),
+    }
+
+    assert parse_critic_action("{\"verdict\":\"ParamTuned\"}").is_err()
+    assert parse_critic_action("{\"verdict\":\"BounceSlot\",\"slot_id\":\"bad slot\",\"reason\":\"x\"}").is_err()
+    assert parse_critic_action("{\"verdict\":\"BounceSlot\",\"slot_id\":\"Geo\",\"reason\":\"   \"}").is_err()
+    assert parse_critic_action("{\"verdict\":\"Invented\"}").is_err()
+}
+
+test "can_bounce_slot caps targeted bounces at MAX_SLOT_BOUNCES" {
+    assert can_bounce_slot(0)
+    assert can_bounce_slot(1)
+    assert !can_bounce_slot(2)
+    assert !can_bounce_slot(3)
+    assert !can_bounce_slot(-1)
+}
+
+test "apply_tier3_override_with promotes override atomically only after still passes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-ok")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let final_path = "${project}/${PARAMS_OVERRIDE_PATH}"
+        let temp_path = "${project}/${PARAMS_OVERRIDE_TMP_PATH}"
+        let candidate = "{\"exposure\":0.25,\"dof_stop\":2.8}"
+
+        let seen_temp = ""
+        let promoted = apply_tier3_override_with(project, candidate) { p =>
+            seen_temp = p.clone()
+            // While verification runs, only the temp path exists — never the live override path.
+            let absent = path_absent(final_path) catch {
+                err => {
+                    return .Err("lstat ${err.path} failed while checking final override path")
+                }
+            }
+            assert absent
+            .Ok(())
+        }
+        assert promoted is .Ok(_)
+        assert seen_temp == temp_path
+        assert path_absent(temp_path)?
+        assert std.sys.Fs.read_text(final_path)? == candidate
+    }
+}
+
+test "regression: failed Tier 3 verification leaves no unverified params.override.json on disk" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-fail-closed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let final_path = "${project}/${PARAMS_OVERRIDE_PATH}"
+        let temp_path = "${project}/${PARAMS_OVERRIDE_TMP_PATH}"
+        let candidate = "{\"exposure\":9.9}"
+
+        let res = apply_tier3_override_with(project, candidate) { _ =>
+            .Err("verification still failed")
+        }
+        assert res is .Err(_)
+        assert path_absent(final_path)?
+        assert path_absent(temp_path)?
+
+        // Also assert the concrete process-backed entry point fails closed with no override written.
+        let cfg = default_config(project, "missing_demo_bin")
+        let proc_res = apply_tier3_override(cfg, candidate, 90)
+        assert proc_res is .Err(_)
+        assert path_absent(final_path)?
+        assert path_absent(temp_path)?
+    }
+}
+
+test "regression: failed Tier 3 verification preserves previously verified override" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-preserve")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let final_path = "${project}/${PARAMS_OVERRIDE_PATH}"
+        let temp_path = "${project}/${PARAMS_OVERRIDE_TMP_PATH}"
+        let good = "{\"exposure\":0.1}"
+        let bad = "{\"exposure\":-99.0}"
+
+        assert apply_tier3_override_with(project, good) { _ => .Ok(()) }.is_ok()
+        assert apply_tier3_override_with(project, bad) { _ => .Err("bad still") }.is_err()
+        assert path_absent(temp_path)?
+        assert std.sys.Fs.read_text(final_path)? == good
+    }
+}
+
+test "evaluate_tier3 returns Verified on Clean and enforces bounded slot bounces" {
+    provide { std.sys.Host } {
+        let cfg = default_config("/proj", "demo_one")
+        assert evaluate_tier3(cfg, CriticAction.Clean, 0) is .Ok(.Verified { contact_sheet: _, params_applied: false })
+        assert evaluate_tier3(cfg, CriticAction.BounceSlot { slot_id: "Geo", reason: "clip" }, 0) is .Ok(.Bounced { tier: 3, slot_id: _, reason: _ })
+        assert evaluate_tier3(cfg, CriticAction.BounceSlot { slot_id: "Geo", reason: "clip" }, MAX_SLOT_BOUNCES) is .Ok(.Failed { tier: 3, reason: _ })
+    }
+}
+
+test "run_tier1 and run_tier2 fail closed when compiled film binary is absent" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = default_config(dir.path(), "missing_demo_bin")
+        let t1 = run_tier1(cfg)
+        assert t1 is .Err(_)
+        let t2 = run_tier2(cfg, sample_shots())
+        assert t2 is .Err(_)
+    }
+}
+
+test "verify_still_with_params_cmd requires params_path and passes it via --params-json" {
+    let cfg = default_config("/proj", "demo_one")
+    assert verify_still_with_params_cmd(cfg, "/proj/.bdd/stills-verify-tmp", 90, "").is_err()
+    let cmd = match verify_still_with_params_cmd(cfg, "/proj/.bdd/stills-verify-tmp", 90, "/proj/.bdd/params.override.tmp.json") {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.args[0] == "--stills"
+    assert cmd.args[4] == "--params-json"
+    assert cmd.args[5] == "/proj/.bdd/params.override.tmp.json"
+}
