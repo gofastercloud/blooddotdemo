@@ -1,0 +1,246 @@
+/// Deterministic unit tests for spring-damped and weighted 3D camera rig helpers
+/// (`src/pipeline/camera_rig.blood`).
+///
+/// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions verifying exact
+/// sub-step invariance, weighted target blending, smooth velocity continuity, loop closure, and
+/// zero `Smoothstep` discontinuities in generated `film/lighting.blood` snippets.
+namespace bdd.pipeline
+
+/// True when `a` and `b` agree within `tol`.
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+/// Builds a baseline hero framing target in SI metres.
+priv fn hero_pose() -> WeightedTarget {
+    WeightedTarget {
+        eye: Vec3 { x: -1.4, y: 1.2, z: 3.6 },
+        aim: Vec3 { x: 0.0, y: 0.3, z: 0.0 },
+        focal_m: 0.052,
+        stop: 4.0,
+        weight: 1.0,
+    }
+}
+
+/// Builds a shifted detail framing target in SI metres.
+priv fn detail_pose() -> WeightedTarget {
+    WeightedTarget {
+        eye: Vec3 { x: 0.9, y: 0.85, z: 1.8 },
+        aim: Vec3 { x: 0.1, y: 0.28, z: 0.05 },
+        focal_m: 0.085,
+        stop: 2.8,
+        weight: 1.0,
+    }
+}
+
+test "validate_spring and presets reject invalid values and enforce positive damping" {
+    assert validate_spring(handheld_weighted_spring()).is_ok()
+    assert validate_spring(tripod_fluid_head_spring()).is_ok()
+    assert validate_spring(cinema_dolly_spring()).is_ok()
+    match critical_spring(0.5) {
+        .Ok(p) => {
+            assert approx(p.omega_rad_s, 8.0, 1e-12)
+            assert approx(p.damping_ratio, 1.0, 1e-12)
+            assert approx(p.mass, 1.0, 1e-12)
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert critical_spring(0.0).is_err()
+    assert critical_spring(-1.0).is_err()
+    assert validate_spring(SpringParams { omega_rad_s: 0.0, damping_ratio: 1.0, mass: 1.0 }).is_err()
+    assert validate_spring(SpringParams { omega_rad_s: 4.0, damping_ratio: -0.1, mass: 1.0 }).is_err()
+    assert validate_spring(SpringParams { omega_rad_s: 4.0, damping_ratio: 1.0, mass: 0.0 }).is_err()
+    assert validate_spring(SpringParams { omega_rad_s: std.f64.NAN, damping_ratio: 1.0, mass: 1.0 }).is_err()
+    assert validate_rig_config(default_rig_config()).is_ok()
+}
+
+test "step_spring_1d is exact across sub-step refinement in all three damping regimes" {
+    let regimes: Vec<SpringParams> = [
+        SpringParams { omega_rad_s: 6.0, damping_ratio: 1.0, mass: 1.0 },
+        SpringParams { omega_rad_s: 5.0, damping_ratio: 0.55, mass: 1.3 },
+        SpringParams { omega_rad_s: 4.5, damping_ratio: 1.45, mass: 1.0 },
+    ]
+    for p in regimes {
+        let s0 = SpringState1D { pos: -0.5, vel: 1.2 }
+        let single = step_spring_1d(s0, 2.0, 0.0, p, 0.4)
+        let sub = s0
+        for _ in 0..40 {
+            match step_spring_1d(sub, 2.0, 0.0, p, 0.01) {
+                .Ok(next) => sub = next,
+                .Err(why) => std.test.fail_msg(why),
+            }
+        }
+        match single {
+            .Ok(one) => {
+                assert approx(one.pos, sub.pos, 1e-9)
+                assert approx(one.vel, sub.vel, 1e-9)
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+    }
+}
+
+test "step_spring_1d tracks constant-velocity target with zero lag and handles dt=0" {
+    let p = cinema_dolly_spring()
+    let target_vel = 1.75
+    let s0 = SpringState1D { pos: 3.0, vel: target_vel }
+    match step_spring_1d(s0, 3.0, target_vel, p, 0.5) {
+        .Ok(next) => {
+            assert approx(next.pos, 3.0 + target_vel * 0.5, 1e-12)
+            assert approx(next.vel, target_vel, 1e-12)
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match step_spring_1d(s0, 9.0, 0.0, p, 0.0) {
+        .Ok(same) => {
+            assert same.pos == s0.pos
+            assert same.vel == s0.vel
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert step_spring_1d(s0, 0.0, 0.0, p, -0.01).is_err()
+    assert step_spring_1d(s0, std.f64.INFINITY, 0.0, p, 0.01).is_err()
+}
+
+test "blend_weighted_targets normalises arbitrary positive weights and rejects invalid sets" {
+    let a = hero_pose()
+    let b = detail_pose()
+    let list: Vec<WeightedTarget> = [
+        WeightedTarget { eye: a.eye, aim: a.aim, focal_m: a.focal_m, stop: a.stop, weight: 3.0 },
+        WeightedTarget { eye: b.eye, aim: b.aim, focal_m: b.focal_m, stop: b.stop, weight: 1.0 },
+    ]
+    match blend_weighted_targets(list) {
+        .Ok(out) => {
+            assert approx(out.weight, 1.0, 1e-12)
+            assert approx(out.eye.x, 0.75 * a.eye.x + 0.25 * b.eye.x, 1e-12)
+            assert approx(out.eye.z, 0.75 * a.eye.z + 0.25 * b.eye.z, 1e-12)
+            assert approx(out.focal_m, 0.75 * a.focal_m + 0.25 * b.focal_m, 1e-12)
+            assert approx(out.stop, 0.75 * a.stop + 0.25 * b.stop, 1e-12)
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    let empty: Vec<WeightedTarget> = []
+    assert blend_weighted_targets(empty).is_err()
+    let zero_w: Vec<WeightedTarget> = [
+        WeightedTarget { eye: a.eye, aim: a.aim, focal_m: a.focal_m, stop: a.stop, weight: 0.0 },
+    ]
+    assert blend_weighted_targets(zero_w).is_err()
+    let neg_w: Vec<WeightedTarget> = [
+        WeightedTarget { eye: a.eye, aim: a.aim, focal_m: a.focal_m, stop: a.stop, weight: -1.0 },
+    ]
+    assert blend_weighted_targets(neg_w).is_err()
+}
+
+test "camera rig settles smoothly with continuous velocity across a sudden shot cut target" {
+    let cfg = default_rig_config()
+    let start = hero_pose()
+    let goal = detail_pose()
+    let targets = Vec.with_capacity(180)
+    for _ in 0..180 {
+        targets.push(goal.clone())
+    }
+    match evaluate_rig_curve(start, targets, cfg) {
+        .Ok(samples) => {
+            assert samples.len() == 181
+            assert approx(samples[0].time_s, 0.0, 1e-12)
+            assert approx(samples[180].time_s, 3.0, 1e-9)
+            assert vec3_distance(samples[180].eye.pos, goal.eye) < 0.25
+            assert vec3_distance(samples[180].aim.pos, goal.aim) < 0.01
+            assert approx(samples[180].focal_m.pos, goal.focal_m, 1e-4)
+            assert approx(samples[180].stop.pos, goal.stop, 1e-3)
+            match check_velocity_continuity(samples, cfg.fixed_dt_s, 0.05, 0.20, 0.85) {
+                .Ok(rep) => {
+                    assert rep.is_continuous
+                    assert rep.max_pos_step_m < 0.05
+                    assert rep.max_vel_delta_mps < 0.20
+                    assert rep.max_accel_delta_mps2 < 0.85
+                }
+                .Err(why) => std.test.fail_msg(why),
+            }
+            assert focus_distance_m(samples[180].eye.pos, samples[180].aim.pos) > 1.0
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+test "check_velocity_continuity detects an injected discontinuous velocity jump" {
+    let cfg = default_rig_config()
+    let p = hero_pose()
+    let s0 = match rig_at_rest(p) {
+        .Ok(r) => r,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    let s1 = match step_camera_rig(s0, p, cfg) {
+        .Ok(r) => r,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    let jumped = CameraRigState {
+        eye: SpringState3D { pos: Vec3 { x: s1.eye.pos.x + 1.5, y: s1.eye.pos.y, z: s1.eye.pos.z }, vel: Vec3 { x: 9.0, y: 0.0, z: 0.0 } },
+        aim: s1.aim,
+        focal_m: s1.focal_m,
+        stop: s1.stop,
+        time_s: s1.time_s + cfg.fixed_dt_s,
+    }
+    let samples: Vec<CameraRigState> = [s0.clone(), s1.clone(), jumped]
+    match check_velocity_continuity(samples, cfg.fixed_dt_s, 0.1, 0.1, 1.0) {
+        .Ok(rep) => assert !rep.is_continuous,
+        .Err(why) => std.test.fail_msg(why),
+    }
+    let too_short: Vec<CameraRigState> = [s0, s1]
+    assert check_velocity_continuity(too_short, cfg.fixed_dt_s, 1.0, 1.0, 1.0).is_err()
+}
+
+test "cyclic orbit target closes cleanly and yields continuous loop trajectory" {
+    let center = Vec3 { x: 0.0, y: 0.25, z: 0.0 }
+    let t0 = sample_orbit_target(center, 2.5, 0.8, 0.5, 0.0, 0.0, 0.052, 4.0)
+    let t_end = sample_orbit_target(center, 2.5, 0.8, 0.5, 0.0, 2.0, 0.052, 4.0)
+    match t0 {
+        .Ok(a) => match t_end {
+            .Ok(b) => {
+                assert vec3_distance(a.eye, b.eye) < 1e-12
+                let targets = Vec.with_capacity(120)
+                for i in 1..=120 {
+                    match sample_orbit_target(center, 2.5, 0.8, 0.5, 0.0, i.to_f64() / 60.0, 0.052, 4.0) {
+                        .Ok(pt) => targets.push(pt),
+                        .Err(why) => std.test.fail_msg(why),
+                    }
+                }
+                match evaluate_rig_curve(a, targets, default_rig_config()) {
+                    .Ok(samples) => {
+                        match check_velocity_continuity(samples, DEFAULT_FIXED_DT_S, 0.25, 0.2, 2.5) {
+                            .Ok(rep) => assert rep.is_continuous,
+                            .Err(why) => std.test.fail_msg(why),
+                        }
+                    }
+                    .Err(why) => std.test.fail_msg(why),
+                }
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert sample_orbit_target(center, 0.0, 0.5, 0.5, 0.0, 0.0, 0.052, 4.0).is_err()
+}
+
+test "generated lighting.blood helper contains zero Smoothstep calls and scanner ignores comments" {
+    match render_lighting_rig_blood("cutaway_hero", default_rig_config(), hero_pose()) {
+        .Ok(src) => {
+            assert src.contains("namespace bloodshot.cutaway_hero")
+            assert src.contains("Camera3D.photograph")
+            assert src.contains("RIG_SENSOR_H_M")
+            assert !contains_smoothstep_call(src)
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert render_lighting_rig_blood("../bad", default_rig_config(), hero_pose()).is_err()
+    assert !contains_smoothstep_call("// Zero Smoothstep allowed\nlet label = \"no smoothstep\"\n")
+    assert contains_smoothstep_call("let u = std.f64.smoothstep(0.0, 1.0, t)\n")
+    assert contains_smoothstep_call("let u = bloodshot.ease_at(Ease.Smoother, t)\n")
+    assert contains_smoothstep_call("let u = smootherstep(0.0, 1.0, t)\n")
+}

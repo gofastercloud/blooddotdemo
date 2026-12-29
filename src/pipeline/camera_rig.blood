@@ -1,0 +1,462 @@
+/// Deterministic spring-damped and weighted 3D camera rig helpers (inspired by camera-grip
+/// physics) for generated Bloodshot `film/lighting.blood` scenes.
+///
+/// Every solver is purely functional, SI-metre denominated (`1.0 = 1 m`), and uses the exact
+/// closed-form solution of the damped harmonic oscillator so stepping `dt` once matches sub-stepping
+/// `dt / N` `N` times to machine precision with zero drift and zero `Smoothstep` discontinuities.
+namespace bdd.pipeline
+
+/// Threshold separating the critically damped branch from underdamped / overdamped branches.
+priv const CRITICAL_ZETA_EPS: f64 = 1e-6
+/// Default full-frame / Bloodshot prop sensor height in SI metres (24 mm).
+pub const DEFAULT_SENSOR_H_M: f64 = 0.024
+/// Default fixed simulation step matching 60 fps film output (`1 / 60` s).
+pub const DEFAULT_FIXED_DT_S: f64 = 1.0 / 60.0
+/// Minimum positive weight accepted by target blending checks.
+priv const MIN_WEIGHT_SUM: f64 = 1e-9
+
+/// Three-dimensional position or velocity vector in SI metres (or metres per second).
+@derive(Copy)
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// Second-order spring-damper tuning parameters for a camera axis or lens parameter.
+@derive(Copy)
+pub struct SpringParams { pub omega_rad_s: f64, pub damping_ratio: f64, pub mass: f64 }
+
+/// Scalar position and velocity state for one damped channel (for example focal length or stop).
+@derive(Copy)
+pub struct SpringState1D { pub pos: f64, pub vel: f64 }
+
+/// Three-dimensional position and velocity state for a damped eye or aim point.
+@derive(Copy)
+pub struct SpringState3D { pub pos: Vec3, pub vel: Vec3 }
+
+/// One weighted camera framing target in SI metres.
+pub struct WeightedTarget {
+    pub eye: Vec3,
+    pub aim: Vec3,
+    pub focal_m: f64,
+    pub stop: f64,
+    pub weight: f64,
+}
+
+/// Complete deterministic state of a spring-damped 3D camera rig at `time_s`.
+pub struct CameraRigState {
+    pub eye: SpringState3D,
+    pub aim: SpringState3D,
+    pub focal_m: SpringState1D,
+    pub stop: SpringState1D,
+    pub time_s: f64,
+}
+
+/// Rig configuration defining spring response per channel, fixed step and sensor height.
+pub struct CameraRigConfig {
+    pub eye_spring: SpringParams,
+    pub aim_spring: SpringParams,
+    pub lens_spring: SpringParams,
+    pub fixed_dt_s: f64,
+    pub sensor_h_m: f64,
+}
+
+/// Summary of discrete position, velocity and acceleration continuity across sampled rig poses.
+@derive(Copy)
+pub struct ContinuityReport {
+    pub max_pos_step_m: f64,
+    pub max_vel_delta_mps: f64,
+    pub max_accel_delta_mps2: f64,
+    pub is_continuous: bool,
+}
+
+/// Returns the zero vector in SI metres.
+pub fn vec3_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Returns `a + b`.
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+/// Returns `a - b`.
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// Returns `v * s`.
+pub fn vec3_scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// Returns the Euclidean length of `v`.
+pub fn vec3_length(v: Vec3) -> f64 {
+    std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+/// Returns the Euclidean distance between `a` and `b` in SI metres.
+pub fn vec3_distance(a: Vec3, b: Vec3) -> f64 {
+    vec3_length(vec3_sub(a, b))
+}
+
+/// True when all three components of `v` are finite.
+priv fn vec3_is_finite(v: Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+/// Validates spring parameters; rejects non-finite or non-positive values.
+pub fn validate_spring(p: SpringParams) -> Result<SpringParams, str> {
+    if !std.f64.is_finite(p.omega_rad_s) || p.omega_rad_s <= 0.0 {
+        return .Err("spring omega_rad_s must be finite and positive")
+    }
+    if !std.f64.is_finite(p.damping_ratio) || p.damping_ratio <= 0.0 {
+        return .Err("spring damping_ratio must be finite and positive")
+    }
+    if !std.f64.is_finite(p.mass) || p.mass <= 0.0 {
+        return .Err("spring mass must be finite and positive")
+    }
+    .Ok(p)
+}
+
+/// Critically damped spring reaching ~98% of a step target in `response_s` seconds (`exp(-4)`).
+pub fn critical_spring(response_s: f64) -> Result<SpringParams, str> {
+    if !std.f64.is_finite(response_s) || response_s <= 0.0 {
+        return .Err("spring response_s must be finite and positive")
+    }
+    .Ok(SpringParams { omega_rad_s: 4.0 / response_s, damping_ratio: 1.0, mass: 1.0 })
+}
+
+/// Weighted handheld-operator preset with subtle inertial follow-through.
+pub fn handheld_weighted_spring() -> SpringParams {
+    SpringParams { omega_rad_s: 3.2, damping_ratio: 0.92, mass: 2.4 }
+}
+
+/// Critically damped tripod fluid-head preset for crisp, zero-overshoot aim locks.
+pub fn tripod_fluid_head_spring() -> SpringParams {
+    SpringParams { omega_rad_s: 5.0, damping_ratio: 1.0, mass: 1.0 }
+}
+
+/// Heavy overdamped cinema dolly preset for composed, zero-overshoot spatial glides.
+pub fn cinema_dolly_spring() -> SpringParams {
+    SpringParams { omega_rad_s: 3.6, damping_ratio: 1.15, mass: 4.0 }
+}
+
+/// Default camera rig config matching 60 fps SI-metre Bloodshot scenes.
+pub fn default_rig_config() -> CameraRigConfig {
+    CameraRigConfig {
+        eye_spring: cinema_dolly_spring(),
+        aim_spring: tripod_fluid_head_spring(),
+        lens_spring: tripod_fluid_head_spring(),
+        fixed_dt_s: DEFAULT_FIXED_DT_S,
+        sensor_h_m: DEFAULT_SENSOR_H_M,
+    }
+}
+
+/// Validates a full camera rig configuration, failing closed on invalid springs or steps.
+pub fn validate_rig_config(config: CameraRigConfig) -> Result<CameraRigConfig, str> {
+    let _ = validate_spring(config.eye_spring)?
+    let _ = validate_spring(config.aim_spring)?
+    let _ = validate_spring(config.lens_spring)?
+    if !std.f64.is_finite(config.fixed_dt_s) || config.fixed_dt_s <= 0.0 {
+        return .Err("rig fixed_dt_s must be finite and positive")
+    }
+    if !std.f64.is_finite(config.sensor_h_m) || config.sensor_h_m <= 0.0 {
+        return .Err("rig sensor_h_m must be finite and positive")
+    }
+    .Ok(config.clone())
+}
+
+/// Validates one weighted target pose.
+priv fn validate_target(t: WeightedTarget) -> Result<WeightedTarget, str> {
+    if !vec3_is_finite(t.eye) || !vec3_is_finite(t.aim) {
+        return .Err("camera target eye and aim must be finite")
+    }
+    if !std.f64.is_finite(t.focal_m) || t.focal_m <= 0.0 {
+        return .Err("camera target focal_m must be finite and positive")
+    }
+    if !std.f64.is_finite(t.stop) || t.stop <= 0.0 {
+        return .Err("camera target stop must be finite and positive")
+    }
+    if !std.f64.is_finite(t.weight) || t.weight < 0.0 {
+        return .Err("camera target weight must be finite and non-negative")
+    }
+    .Ok(t.clone())
+}
+
+/// Advances a 1D damped harmonic oscillator analytically over `dt_s` seconds.
+///
+/// Treats stiffness `k = omega^2`, damping `c = 2 * zeta * sqrt(k * m)`, and mass `m`, giving
+/// effective natural frequency `omega_n = omega / sqrt(m)` while preserving the exact damping
+/// ratio `zeta`. A constant `target_vel` produces zero steady-state tracking lag.
+pub fn step_spring_1d(state: SpringState1D, target: f64, target_vel: f64, params: SpringParams, dt_s: f64) -> Result<SpringState1D, str> {
+    let p = validate_spring(params)?
+    if !std.f64.is_finite(state.pos) || !std.f64.is_finite(state.vel) {
+        return .Err("spring state must be finite")
+    }
+    if !std.f64.is_finite(target) || !std.f64.is_finite(target_vel) {
+        return .Err("spring target and target_vel must be finite")
+    }
+    if !std.f64.is_finite(dt_s) || dt_s < 0.0 {
+        return .Err("spring dt_s must be finite and non-negative")
+    }
+    if dt_s == 0.0 {
+        return .Ok(state)
+    }
+    let wn = p.omega_rad_s / std.f64.sqrt(p.mass)
+    let y0 = state.pos - target
+    let vy0 = state.vel - target_vel
+    let (y, vy) = eval_damped_response(y0, vy0, wn, p.damping_ratio, dt_s)
+    .Ok(SpringState1D { pos: target + target_vel * dt_s + y, vel: target_vel + vy })
+}
+
+/// Exact analytical displacement and velocity for `y'' + 2*zeta*wn*y' + wn^2*y = 0`.
+priv fn eval_damped_response(y0: f64, vy0: f64, wn: f64, zeta: f64, dt: f64) -> (f64, f64) {
+    if std.f64.abs(zeta - 1.0) <= CRITICAL_ZETA_EPS {
+        let e = std.f64.exp(-wn * dt)
+        let c2 = vy0 + wn * y0
+        return (e * (y0 + c2 * dt), e * (vy0 - c2 * wn * dt))
+    }
+    if zeta < 1.0 {
+        let wd = wn * std.f64.sqrt(1.0 - zeta * zeta)
+        let decay = std.f64.exp(-zeta * wn * dt)
+        let c = std.f64.cos(wd * dt)
+        let s = std.f64.sin(wd * dt)
+        let c2 = (vy0 + zeta * wn * y0) / wd
+        let y = decay * (y0 * c + c2 * s)
+        let vy = decay * ((c2 * wd - y0 * zeta * wn) * c - (y0 * wd + c2 * zeta * wn) * s)
+        return (y, vy)
+    }
+    let root = std.f64.sqrt(zeta * zeta - 1.0)
+    let r1 = -wn * (zeta - root)
+    let r2 = -wn * (zeta + root)
+    let denom = r1 - r2
+    let c1 = (vy0 - r2 * y0) / denom
+    let c2 = (r1 * y0 - vy0) / denom
+    let e1 = std.f64.exp(r1 * dt)
+    let e2 = std.f64.exp(r2 * dt)
+    (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+}
+
+/// Advances a 3D spring-damped position channel axis-by-axis over `dt_s` seconds.
+pub fn step_spring_3d(state: SpringState3D, target: Vec3, target_vel: Vec3, params: SpringParams, dt_s: f64) -> Result<SpringState3D, str> {
+    let sx = step_spring_1d(SpringState1D { pos: state.pos.x, vel: state.vel.x }, target.x, target_vel.x, params, dt_s)?
+    let sy = step_spring_1d(SpringState1D { pos: state.pos.y, vel: state.vel.y }, target.y, target_vel.y, params, dt_s)?
+    let sz = step_spring_1d(SpringState1D { pos: state.pos.z, vel: state.vel.z }, target.z, target_vel.z, params, dt_s)?
+    .Ok(SpringState3D {
+        pos: Vec3 { x: sx.pos, y: sy.pos, z: sz.pos },
+        vel: Vec3 { x: sx.vel, y: sy.vel, z: sz.vel },
+    })
+}
+
+/// Blends one or more weighted camera framing targets into a single normalised target pose.
+pub fn blend_weighted_targets(targets: [WeightedTarget]) -> Result<WeightedTarget, str> {
+    if targets.len() == 0 {
+        return .Err("cannot blend empty camera target list")
+    }
+    let wsum = 0.0
+    let eye = vec3_zero()
+    let aim = vec3_zero()
+    let focal = 0.0
+    let stop = 0.0
+    for raw in targets {
+        let t = validate_target(raw)?
+        wsum += t.weight
+        eye = vec3_add(eye, vec3_scale(t.eye, t.weight))
+        aim = vec3_add(aim, vec3_scale(t.aim, t.weight))
+        focal += t.focal_m * t.weight
+        stop += t.stop * t.weight
+    }
+    if !std.f64.is_finite(wsum) || wsum <= MIN_WEIGHT_SUM {
+        return .Err("camera target weights must sum to a positive finite value")
+    }
+    let inv = 1.0 / wsum
+    .Ok(WeightedTarget {
+        eye: vec3_scale(eye, inv),
+        aim: vec3_scale(aim, inv),
+        focal_m: focal * inv,
+        stop: stop * inv,
+        weight: 1.0,
+    })
+}
+
+/// Initialises a stationary camera rig state directly on `pose`.
+pub fn rig_at_rest(pose: WeightedTarget) -> Result<CameraRigState, str> {
+    let t = validate_target(pose)?
+    .Ok(CameraRigState {
+        eye: SpringState3D { pos: t.eye, vel: vec3_zero() },
+        aim: SpringState3D { pos: t.aim, vel: vec3_zero() },
+        focal_m: SpringState1D { pos: t.focal_m, vel: 0.0 },
+        stop: SpringState1D { pos: t.stop, vel: 0.0 },
+        time_s: 0.0,
+    })
+}
+
+/// Advances the full 3D camera rig by `config.fixed_dt_s` toward `target`.
+pub fn step_camera_rig(state: CameraRigState, target: WeightedTarget, config: CameraRigConfig) -> Result<CameraRigState, str> {
+    let c = validate_rig_config(config)?
+    let t = validate_target(target)?
+    if !std.f64.is_finite(state.time_s) {
+        return .Err("rig state time_s must be finite")
+    }
+    let next_eye = step_spring_3d(state.eye, t.eye, vec3_zero(), c.eye_spring, c.fixed_dt_s)?
+    let next_aim = step_spring_3d(state.aim, t.aim, vec3_zero(), c.aim_spring, c.fixed_dt_s)?
+    let next_focal = step_spring_1d(state.focal_m, t.focal_m, 0.0, c.lens_spring, c.fixed_dt_s)?
+    let next_stop = step_spring_1d(state.stop, t.stop, 0.0, c.lens_spring, c.fixed_dt_s)?
+    .Ok(CameraRigState {
+        eye: next_eye,
+        aim: next_aim,
+        focal_m: next_focal,
+        stop: next_stop,
+        time_s: state.time_s + c.fixed_dt_s,
+    })
+}
+
+/// Computes the physical focus distance between `eye` and `aim` in SI metres.
+pub fn focus_distance_m(eye: Vec3, aim: Vec3) -> f64 {
+    vec3_distance(eye, aim)
+}
+
+/// Samples a cyclic trigonometric orbit target (loop-exact with zero `Smoothstep` curves).
+pub fn sample_orbit_target(center: Vec3, radius_m: f64, height_m: f64, freq_hz: f64, phase_rad: f64, t_s: f64, focal_m: f64, stop: f64) -> Result<WeightedTarget, str> {
+    if !vec3_is_finite(center) || !std.f64.is_finite(radius_m) || radius_m <= 0.0 {
+        return .Err("orbit center must be finite and radius_m must be positive")
+    }
+    if !std.f64.is_finite(height_m) || !std.f64.is_finite(freq_hz) || !std.f64.is_finite(phase_rad) || !std.f64.is_finite(t_s) {
+        return .Err("orbit angles and time must be finite")
+    }
+    let angle = std.f64.TAU * freq_hz * t_s + phase_rad
+    let eye = Vec3 {
+        x: center.x + radius_m * std.f64.cos(angle),
+        y: center.y + height_m,
+        z: center.z + radius_m * std.f64.sin(angle),
+    }
+    validate_target(WeightedTarget { eye, aim: center, focal_m, stop, weight: 1.0 })
+}
+
+/// Evaluates a deterministic fixed-timestep sequence of camera rig states starting at `initial`.
+pub fn evaluate_rig_curve(initial: WeightedTarget, targets: [WeightedTarget], config: CameraRigConfig) -> Result<Vec<CameraRigState>, str> {
+    let c = validate_rig_config(config)?
+    let cur = rig_at_rest(initial)?
+    let out = Vec.with_capacity(targets.len() + 1)
+    out.push(cur.clone())
+    for target in targets {
+        cur = step_camera_rig(cur, target, c)?
+        out.push(cur.clone())
+    }
+    .Ok(out)
+}
+
+/// Checks adjacent sampled poses for bounded position step, velocity continuity and acceleration.
+pub fn check_velocity_continuity(samples: [CameraRigState], dt_s: f64, max_pos_step_m: f64, max_vel_delta_mps: f64, max_accel_delta_mps2: f64) -> Result<ContinuityReport, str> {
+    if samples.len() < 3 {
+        return .Err("continuity check requires at least 3 samples")
+    }
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 {
+        return .Err("continuity dt_s must be finite and positive")
+    }
+    let max_pos = 0.0
+    let max_vel = 0.0
+    let max_acc = 0.0
+    let prev_acc = vec3_scale(vec3_sub(samples[1].eye.vel, samples[0].eye.vel), 1.0 / dt_s)
+    for i in 1..samples.len() {
+        let pos_step = vec3_distance(samples[i].eye.pos, samples[i - 1].eye.pos)
+        let vel_delta = vec3_distance(samples[i].eye.vel, samples[i - 1].eye.vel)
+        if pos_step > max_pos { max_pos = pos_step }
+        if vel_delta > max_vel { max_vel = vel_delta }
+        let acc = vec3_scale(vec3_sub(samples[i].eye.vel, samples[i - 1].eye.vel), 1.0 / dt_s)
+        if i >= 2 {
+            let acc_delta = vec3_distance(acc, prev_acc)
+            if acc_delta > max_acc { max_acc = acc_delta }
+        }
+        prev_acc = acc
+    }
+    let ok = max_pos <= max_pos_step_m && max_vel <= max_vel_delta_mps && max_acc <= max_accel_delta_mps2
+    .Ok(ContinuityReport {
+        max_pos_step_m: max_pos,
+        max_vel_delta_mps: max_vel,
+        max_accel_delta_mps2: max_acc,
+        is_continuous: ok,
+    })
+}
+
+/// True when `source` contains a forbidden `Smoothstep` / `smootherstep` / `Ease.Smoother` call
+/// outside `//` line comments and double-quoted string literals.
+pub fn contains_smoothstep_call(source: str) -> bool {
+    let n = source.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_comment = false
+    loop {
+        if i >= n { return false }
+        let b = source.byte(i)
+        if in_comment {
+            if b == 10u8 { in_comment = false }
+            i += 1
+            continue
+        }
+        if in_str {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 { in_str = false }
+            i += 1
+            continue
+        }
+        if b == 47u8 && i + 1 < n && source.byte(i + 1) == 47u8 {
+            in_comment = true
+            i += 2
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if has_forbidden_curve_at(source, i) { return true }
+        i += 1
+    }
+}
+
+/// True when `source` matches a forbidden Smoothstep / Smoother identifier starting at byte `pos`.
+priv fn has_forbidden_curve_at(source: str, pos: u64) -> bool {
+    matches_bytes_at(source, pos, "Smoothstep") || matches_bytes_at(source, pos, "smoothstep") || matches_bytes_at(source, pos, "smootherstep") || matches_bytes_at(source, pos, "Ease.Smoother")
+}
+
+/// True when `needle` occurs byte-for-byte in `haystack` starting at `pos`.
+priv fn matches_bytes_at(haystack: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > haystack.len() { return false }
+    for j in 0..needle.len() {
+        if haystack.byte(pos + j) != needle.byte(j) { return false }
+    }
+    true
+}
+
+/// Generates deterministic Bloodshot `0.0.23` `film/lighting.blood` spring-damped camera rig
+/// helpers using SI metres and zero `Smoothstep` calls.
+pub fn render_lighting_rig_blood(slug: str, config: CameraRigConfig, initial: WeightedTarget) -> Result<str, str> {
+    if !bdd.board.valid_slug(slug) {
+        return .Err("invalid namespace slug for lighting rig: ${slug}")
+    }
+    let c = validate_rig_config(config)?
+    let p = validate_target(initial)?
+    let src = "namespace bloodshot.${slug}\n"
+    src.push("// Spring-damped SI-metre camera rig helpers (zero Smoothstep discontinuities).\n")
+    src.push("pub const RIG_SENSOR_H_M: f32 = ${c.sensor_h_m}\n")
+    src.push("pub const RIG_FIXED_DT_S: f32 = ${c.fixed_dt_s}\n")
+    src.push("pub const RIG_EYE_OMEGA: f32 = ${c.eye_spring.omega_rad_s}\n")
+    src.push("pub const RIG_EYE_ZETA: f32 = ${c.eye_spring.damping_ratio}\n")
+    src.push("pub const RIG_EYE_MASS: f32 = ${c.eye_spring.mass}\n")
+    src.push("pub const RIG_INIT_EYE_X: f32 = ${p.eye.x}\n")
+    src.push("pub const RIG_INIT_EYE_Y: f32 = ${p.eye.y}\n")
+    src.push("pub const RIG_INIT_EYE_Z: f32 = ${p.eye.z}\n")
+    src.push("pub const RIG_INIT_AIM_X: f32 = ${p.aim.x}\n")
+    src.push("pub const RIG_INIT_AIM_Y: f32 = ${p.aim.y}\n")
+    src.push("pub const RIG_INIT_AIM_Z: f32 = ${p.aim.z}\n")
+    src.push("pub const RIG_INIT_FOCAL_M: f32 = ${p.focal_m}\n")
+    src.push("pub const RIG_INIT_STOP: f32 = ${p.stop}\n")
+    src.push("pub fn pose_damped_camera(eye: bloodshot.V3, aim: bloodshot.V3, focal_m: f32, stop: f32) -> bloodshot.Camera3D {\n")
+    src.push("    let delta = aim.sub(eye)\n")
+    src.push("    let dist = delta.dot(delta.unit())\n")
+    src.push("    bloodshot.Camera3D.photograph(eye, aim, dist, RIG_SENSOR_H_M, focal_m, stop)\n")
+    src.push("}\n")
+    .Ok(src)
+}
