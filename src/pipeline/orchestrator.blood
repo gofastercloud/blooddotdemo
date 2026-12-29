@@ -197,8 +197,8 @@ priv fn run_initial_waves_live(cfg: OrchestratorConfig, plan: [SlotPlan], mut st
     let w2 = plans_for_wave(plan, 2)
     let inputs = match prepare_wave2_inputs(cfg, w2, mut state, on_progress) { .Ok(v) => v, .Err(out) => return .Some(out) }
     let eff = effective_concurrency(cfg.concurrency)
-    let results = std.tasks.for_n_bounded(inputs.len(), if eff == 0 { 1 } else { eff }) { i => run_harness_slot(inputs[i].cfg, inputs[i].plan, inputs[i].prompt) }
-    if commit_wave2_live(cfg, w2, inputs, results, mut state, on_progress) is .Some(e) { return .Some(e) }
+    let timed = std.tasks.for_n_bounded(inputs.len(), if eff == 0 { 1 } else { eff }) { i => let t0 = std.sys.Clock.now(); let r = run_harness_slot(inputs[i].cfg, inputs[i].plan, inputs[i].prompt); let t1 = std.sys.Clock.now(); (r, if t1 >= t0 { (t1 - t0) / 1000000 } else { 0 }) }
+    if commit_wave2_live(cfg, w2, inputs, timed, mut state, on_progress) is .Some(e) { return .Some(e) }
     emit_wave_ms(cfg, 2, w2_start)
     let w3_start = std.sys.Clock.now()
     for p in plans_for_wave(plan, 3) { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }
@@ -225,10 +225,10 @@ priv fn commit_wave2_results(cfg: OrchestratorConfig, slots: [SlotPlan], inputs:
     .None
 }
 
-priv fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], results: [SlotResult], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+priv fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], results: [(SlotResult, u64)], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     for i in 0..slots.len() {
-        let p = slots[i]; emit_capture_receipt(cfg, p, results[i])
-        match handle_slot_outcome(cfg, p, results[i], inputs[i].attempt, mut state, on_progress) { .Ok(retry) => if retry { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }, .Err(e) => return .Some(e) }
+        let p = slots[i]; let (res, ms) = results[i]; emit_slot_ms(cfg, p, ms); emit_capture_receipt(cfg, p, res)
+        match handle_slot_outcome(cfg, p, res, inputs[i].attempt, mut state, on_progress) { .Ok(retry) => if retry { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }, .Err(e) => return .Some(e) }
     }
     .None
 }
@@ -263,7 +263,7 @@ priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: R
     let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
-        let res = run_harness_slot(cfg, p, prompt); emit_capture_receipt(cfg, p, res)
+        let s_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, p, prompt); emit_slot_ms(cfg, p, ms_since(s_start)); emit_capture_receipt(cfg, p, res)
         match handle_slot_outcome(cfg, p, res, attempt, mut state, on_progress) { .Ok(retry) => if !retry { return .None }, .Err(e) => return .Some(e) }
     }
 }
@@ -479,7 +479,7 @@ priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -
     let t2 = run_tier2(ver_cfg, cfg.shots)?
     if !t2.ok { return .Ok(CriticAction.BounceSlot { slot_id: "Lighting", reason: "3D pick probe missed geometry on ${t2.failed_probe}" }) }
     let prompt = bdd.harness.build_prompt(.Critic, "Verify", "", Vec.new())?
-    let res = run_harness_slot(cfg, slot_plan_for(.Critic, cfg.shots[0].shot_id), prompt)
+    let critic_plan = slot_plan_for(.Critic, cfg.shots[0].shot_id); let c_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, critic_plan, prompt); emit_slot_ms(cfg, critic_plan, ms_since(c_start))
     match res.outcome { .Completed => parse_critic_action(res.critic_json), .Bounced { reason } => .Err("critic bounced: ${reason}"), .Failed { reason } => .Err("critic failed: ${reason}") }
 }
 
@@ -494,10 +494,10 @@ priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<
 priv fn clone_plan(p: SlotPlan) -> SlotPlan { SlotPlan { wave: p.wave, role: p.role.clone(), slot_id: p.slot_id.clone(), shot_id: p.shot_id.clone(), owned_file: p.owned_file.clone(), slot_domain: p.slot_domain.clone() } }
 
 priv fn telltale_cfg(cfg: OrchestratorConfig) -> bdd.telemetry.TelltaleConfig { bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
-priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let now_ns = std.sys.Clock.now(); let _ = bdd.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, if now_ns >= start_ns { (now_ns - start_ns) / 1000000 } else { 0 }) }
-priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
-    if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if bdd.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = bdd.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } }
-}
+priv fn ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } { let now_ns = std.sys.Clock.now(); if now_ns >= start_ns { (now_ns - start_ns) / 1000000 } else { 0 } }
+priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = bdd.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, ms_since(start_ns)) }
+priv fn emit_slot_ms(cfg: OrchestratorConfig, p: SlotPlan, duration_ms: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = bdd.telemetry.emit_slot_duration(telltale_cfg(cfg), cfg.demo_slug, p.wave, p.slot_id, duration_ms) }
+priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if bdd.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = bdd.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } } }
 pub fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
     let shots = Vec.with_capacity(c.shots.len())
     for s in c.shots { shots.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d }) }

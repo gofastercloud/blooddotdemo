@@ -16,10 +16,11 @@ pub fn main() -> u8 {
 }
 
 /// Routes one parsed argv using the current project directory (`"."`) and `"cutaway"` binary name.
-/// Public with the original five-service `needs` row so existing MCP and routing tests drive it;
-/// `build` validates config and defers live scheduling to `route_in` (called by `main`).
+/// Public with the non-`Tasks` `needs` row (including `std.sys.Net` / `std.sys.Unix` for
+/// `mcp-board` Telltale emission) so MCP and routing tests drive it directly; `build` validates
+/// config and defers live scheduling to `route_in` (called by `main`).
 // bandage-ignore-next-line test-only-definition -- retained for src/board/mcp_server_tests.blood which drives bdd.route without std.tasks.Tasks.
-pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     if argv.len() > 0 && argv[0] == "mcp-board" {
         return bdd.board.run_mcp_board(argv)
     }

@@ -43,12 +43,17 @@ test "candidate_socket_paths orders XDG_RUNTIME_DIR, TMPDIR, /tmp and HOME cache
     assert list[2] == "/Users/dev/.cache/telltale/telltale.sock"
 }
 
-test "encode_ingest_json serialises all seven cutaway metrics as valid JSON" {
+test "encode_ingest_json serialises all twelve cutaway metrics as valid JSON" {
     let samples = [
         wave_duration_sample("demo_a", 2, 1450),
+        slot_duration_sample("demo_a", 2, "Geo", 612),
+        check_module_ms_sample("demo_a", "Geo", 3180),
         capture_frames_sample("demo_a", 300),
         lint_defects_sample("demo_a", 1),
         render_frame_ms_sample("demo_a", "print", 42.5),
+        render_compile_ms_sample("demo_a", "print", 1250.0),
+        render_ms_per_frame_sample("demo_a", "print", 38.25),
+        render_encode_ms_sample("demo_a", "print", 840.0),
         render_spp_sample("demo_a", "print", 64),
         qa_lufs_sample("demo_a", "print", -16.5),
         qa_flashes_sample("demo_a", "print", 0.5),
@@ -58,14 +63,46 @@ test "encode_ingest_json serialises all seven cutaway metrics as valid JSON" {
     assert parsed.is_object()
     let arr = parsed.get("samples") catch { _ => std.json.Value.Null }
     assert arr.is_array()
-    assert arr.len() == 7
+    assert arr.len() == 12
     assert json.contains("cutaway_wave_duration_ms")
+    assert json.contains("cutaway_slot_duration_ms")
+    assert json.contains("cutaway_check_module_ms")
     assert json.contains("cutaway_capture_frames_total")
     assert json.contains("cutaway_lint_defects_total")
     assert json.contains("cutaway_render_frame_ms")
+    assert json.contains("cutaway_render_compile_ms")
+    assert json.contains("cutaway_render_ms_per_frame")
+    assert json.contains("cutaway_render_encode_ms")
     assert json.contains("cutaway_render_spp")
     assert json.contains("cutaway_qa_lufs")
     assert json.contains("cutaway_qa_flashes_per_s")
+}
+
+test "parse_render_phases extracts compile, per-frame and encode timings with gpu_ms fallback" {
+    let full = parse_render_phases("phase compile_ms=1250, ms_per_frame=38.5; encode_ms=840\n")
+    assert match full.compile_ms { .Some(v) => v == 1250.0, .None => false }
+    assert match full.ms_per_frame { .Some(v) => v == 38.5, .None => false }
+    assert match full.encode_ms { .Some(v) => v == 840.0, .None => false }
+
+    let fallback = parse_render_phases("BLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120")
+    assert fallback.compile_ms is .None
+    assert match fallback.ms_per_frame { .Some(v) => v == 120.0, .None => false }
+    assert fallback.encode_ms is .None
+
+    let invalid = parse_render_phases("compile_ms=-5 ms_per_frame=NaN encode_ms=bad")
+    assert invalid.compile_ms is .None
+    assert invalid.ms_per_frame is .None
+    assert invalid.encode_ms is .None
+}
+
+test "discover_socket_path reads TELLTALE_UDS automatically under Env.Test" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("TELLTALE_UDS", "/mock/env-telltale.sock")
+        let def = config_from_cli("", false)
+        assert discover_socket_path(def) is .Some("/mock/env-telltale.sock")
+        let disabled = config_from_cli("", true)
+        assert discover_socket_path(disabled) is .None
+    }
 }
 
 test "encode_ingest_json skips -inf LUFS, +inf and NaN while preserving valid batch samples" {
@@ -135,9 +172,11 @@ test "emit_batch and post_ingest_uds degrade silently to false when disabled or 
     provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live } {
         let off = config_from_cli("/tmp/missing-cutaway-telltale.sock", true)
         assert !emit_wave_duration(off, "demo_a", 1, 50)
+        assert !emit_slot_duration(off, "demo_a", 2, "Geo", 25)
+        assert !emit_check_module_ms(off, "demo_a", "Geo", 120)
         assert !emit_capture_frames(off, "demo_a", 10)
         assert !emit_lint_defects(off, "demo_a", 0)
-        assert !emit_render_metrics(off, "demo_a", "print", 64, "", -16.0, 1.0)
+        assert !emit_render_metrics(off, "demo_a", "print", 64, "", -16.0, 1.0, RenderPhaseTimings { compile_ms: .Some(10.0), ms_per_frame: .Some(2.0), encode_ms: .Some(5.0) })
         // Missing socket path degrades silently without error.
         let missing = config_from_cli("/tmp/definitely-no-telltale-sock-325.sock", false)
         assert !emit_batch(missing, [wave_duration_sample("demo_a", 1, 10)])

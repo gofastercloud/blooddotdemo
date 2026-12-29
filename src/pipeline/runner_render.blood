@@ -64,6 +64,9 @@ pub struct RenderReceipt {
     pub bounces: u64
     pub denoise: str
     pub gpu_info: str
+    pub compile_ms: Option<f64>
+    pub ms_per_frame: Option<f64>
+    pub encode_ms: Option<f64>
     pub qa: QaReport
     pub cas_digests: Vec<CasDigest>
     pub output_truncated: bool
@@ -248,6 +251,9 @@ pub fn encode_render_receipt_json(r: RenderReceipt) -> str {
     b.push_str(",\"spp\":${r.spp},\"bounces\":${r.bounces}")
     push_str_kv(mut b, "denoise", r.denoise, false)
     push_str_kv(mut b, "gpu_info", r.gpu_info, false)
+    push_opt_f64_kv(mut b, "compile_ms", r.compile_ms)
+    push_opt_f64_kv(mut b, "ms_per_frame", r.ms_per_frame)
+    push_opt_f64_kv(mut b, "encode_ms", r.encode_ms)
     b.push_str(",\"output_truncated\":${if r.output_truncated { "true" } else { "false" }}")
     b.push_str(",\"qa\":{\"ok\":${if r.qa.ok { "true" } else { "false" }},\"flashes_per_s\":${r.qa.flashes_per_s},\"integrated_lufs\":${r.qa.integrated_lufs},\"true_peak_db\":${r.qa.true_peak_db},\"clipped_samples\":${r.qa.clipped_samples}}")
     b.push_str(",\"cas_digests\":[")
@@ -296,8 +302,9 @@ pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.s
     let qa_cap = runner_run_checked(qa_cmd(cfg.project_dir, cfg.output_path)?, "bloodshot qa", RUNNER_MAX_OUTPUT_BYTES, false)?
     let qa = parse_and_check_qa(qa_cap.output, cfg)?
     let gpu_info = extract_gpu_info(cap.output)
+    let phases = bdd.telemetry.parse_render_phases(cap.output)
     let tt_cfg = bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale)
-    let _ = bdd.telemetry.emit_render_metrics(tt_cfg, cfg.demo_slug, preset_label(cfg.preset), cfg.spp, gpu_info, qa.integrated_lufs, qa.flashes_per_s)
+    let _ = bdd.telemetry.emit_render_metrics(tt_cfg, cfg.demo_slug, preset_label(cfg.preset), cfg.spp, gpu_info, qa.integrated_lufs, qa.flashes_per_s, phases)
     if !qa.ok {
         return .Err("post-render QA gate failed: ${qa.failures[0]}")
     }
@@ -314,6 +321,9 @@ pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.s
         bounces: cfg.bounces,
         denoise: denoise_label(cfg.denoise),
         gpu_info: gpu_info,
+        compile_ms: phases.compile_ms,
+        ms_per_frame: phases.ms_per_frame,
+        encode_ms: phases.encode_ms,
         qa: qa,
         cas_digests: collect_cas_digests(cfg.project_dir)?,
         output_truncated: cap.truncated,
@@ -346,4 +356,14 @@ priv fn push_str_kv(mut buf: std.bytes.Bytes, key: str, val: str, first: bool) {
     std.json.push_str(mut buf, key)
     buf.push_str(":")
     std.json.push_str(mut buf, val)
+}
+
+priv fn push_opt_f64_kv(mut buf: std.bytes.Bytes, key: str, val: Option<f64>) {
+    buf.push_str(",")
+    std.json.push_str(mut buf, key)
+    buf.push_str(":")
+    match val {
+        .Some(v) if std.f64.is_finite(v) => buf.push_str("${v}"),
+        _ => buf.push_str("null"),
+    }
 }

@@ -17,9 +17,14 @@ pub const DEFAULT_SOCKET_TMP: str = "/tmp/telltale.sock"
 
 /// Canonical `cutaway_*` metric names emitted to Telltale.
 pub const METRIC_WAVE_DURATION_MS: str = "cutaway_wave_duration_ms"
+pub const METRIC_SLOT_DURATION_MS: str = "cutaway_slot_duration_ms"
+pub const METRIC_CHECK_MODULE_MS: str = "cutaway_check_module_ms"
 pub const METRIC_CAPTURE_FRAMES_TOTAL: str = "cutaway_capture_frames_total"
 pub const METRIC_LINT_DEFECTS_TOTAL: str = "cutaway_lint_defects_total"
 pub const METRIC_RENDER_FRAME_MS: str = "cutaway_render_frame_ms"
+pub const METRIC_RENDER_COMPILE_MS: str = "cutaway_render_compile_ms"
+pub const METRIC_RENDER_MS_PER_FRAME: str = "cutaway_render_ms_per_frame"
+pub const METRIC_RENDER_ENCODE_MS: str = "cutaway_render_encode_ms"
 pub const METRIC_RENDER_SPP: str = "cutaway_render_spp"
 pub const METRIC_QA_LUFS: str = "cutaway_qa_lufs"
 pub const METRIC_QA_FLASHES_PER_S: str = "cutaway_qa_flashes_per_s"
@@ -47,7 +52,16 @@ pub struct MetricSample {
     pub labels: Vec<MetricLabel>
 }
 
+/// Parsed render phase timing breakdown extracted from render log output.
+pub struct RenderPhaseTimings {
+    pub compile_ms: Option<f64>
+    pub ms_per_frame: Option<f64>
+    pub encode_ms: Option<f64>
+}
+
 /// Builds a `TelltaleConfig` from parsed CLI flags (`--telltale-uds`, `--no-telltale`).
+/// When `telltale_uds` is empty and `no_telltale` is `false`, `discover_socket_path` resolves
+/// `$TELLTALE_UDS` automatically (so callers launching `cutaway mcp-board` pass `TELLTALE_UDS`).
 pub fn config_from_cli(telltale_uds: str, no_telltale: bool) -> TelltaleConfig {
     TelltaleConfig { socket_path: telltale_uds.clone(), enabled: !no_telltale }
 }
@@ -67,6 +81,16 @@ pub fn wave_duration_sample(demo_slug: str, wave: u64, duration_ms: u64) -> Metr
     sample(METRIC_WAVE_DURATION_MS, duration_ms.to_f64(), [label("demo", demo_slug), label("wave", "${wave}")])
 }
 
+/// Builds a `cutaway_slot_duration_ms` sample.
+pub fn slot_duration_sample(demo_slug: str, wave: u64, slot_id: str, duration_ms: u64) -> MetricSample {
+    sample(METRIC_SLOT_DURATION_MS, duration_ms.to_f64(), [label("demo", demo_slug), label("wave", "${wave}"), label("slot", slot_id)])
+}
+
+/// Builds a `cutaway_check_module_ms` sample.
+pub fn check_module_ms_sample(demo_slug: str, slot_id: str, duration_ms: u64) -> MetricSample {
+    sample(METRIC_CHECK_MODULE_MS, duration_ms.to_f64(), [label("demo", demo_slug), label("slot", slot_id)])
+}
+
 /// Builds a `cutaway_capture_frames_total` sample.
 pub fn capture_frames_sample(demo_slug: str, frames: u64) -> MetricSample {
     sample(METRIC_CAPTURE_FRAMES_TOTAL, frames.to_f64(), [label("demo", demo_slug)])
@@ -80,6 +104,21 @@ pub fn lint_defects_sample(demo_slug: str, defects: u64) -> MetricSample {
 /// Builds a `cutaway_render_frame_ms` sample.
 pub fn render_frame_ms_sample(demo_slug: str, preset: str, frame_ms: f64) -> MetricSample {
     sample(METRIC_RENDER_FRAME_MS, frame_ms, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_render_compile_ms` sample.
+pub fn render_compile_ms_sample(demo_slug: str, preset: str, compile_ms: f64) -> MetricSample {
+    sample(METRIC_RENDER_COMPILE_MS, compile_ms, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_render_ms_per_frame` sample.
+pub fn render_ms_per_frame_sample(demo_slug: str, preset: str, ms_per_frame: f64) -> MetricSample {
+    sample(METRIC_RENDER_MS_PER_FRAME, ms_per_frame, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_render_encode_ms` sample.
+pub fn render_encode_ms_sample(demo_slug: str, preset: str, encode_ms: f64) -> MetricSample {
+    sample(METRIC_RENDER_ENCODE_MS, encode_ms, [label("demo", demo_slug), label("preset", preset)])
 }
 
 /// Builds a `cutaway_render_spp` sample.
@@ -168,17 +207,46 @@ pub fn discover_socket_path(cfg: TelltaleConfig) -> Option<str> needs { std.sys.
 
 /// Extracts `gpu_ms=<value>` from a `BLOODSHOT_GPU_INFO` log line when present, non-negative and finite.
 pub fn parse_gpu_frame_ms(gpu_info: str) -> Option<f64> {
-    for tok in gpu_info.split(" ") {
-        if tok.starts_with("gpu_ms=") {
-            let raw = tok[7..tok.len()].trim()
-            let val = std.num.parse_f64(raw) catch { _ => return .None }
-            if std.f64.is_finite(val) && val >= 0.0 {
-                return .Some(val)
+    parse_key_ms(gpu_info, "gpu_ms=")
+}
+
+/// Extracts render phase timings (`compile_ms=`, `ms_per_frame=`, `encode_ms=`) from log output.
+/// Falls back to `gpu_ms=` for `ms_per_frame` when an explicit `ms_per_frame=` token is absent.
+pub fn parse_render_phases(log_text: str) -> RenderPhaseTimings {
+    let compile_ms = parse_key_ms(log_text, "compile_ms=")
+    let explicit_frame = parse_key_ms(log_text, "ms_per_frame=")
+    let ms_per_frame = if explicit_frame is .Some(_) { explicit_frame } else { parse_key_ms(log_text, "gpu_ms=") }
+    let encode_ms = parse_key_ms(log_text, "encode_ms=")
+    RenderPhaseTimings { compile_ms: compile_ms, ms_per_frame: ms_per_frame, encode_ms: encode_ms }
+}
+
+priv fn parse_key_ms(text: str, prefix: str) -> Option<f64> {
+    for line in text.lines() {
+        for tok in line.split(" ") {
+            if tok.starts_with(prefix) {
+                let raw = strip_trailing_punct(tok[prefix.len()..tok.len()].trim())
+                let val = std.num.parse_f64(raw) catch { _ => return .None }
+                if std.f64.is_finite(val) && val >= 0.0 {
+                    return .Some(val)
+                }
+                return .None
             }
-            return .None
         }
     }
     .None
+}
+
+priv fn strip_trailing_punct(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == 44 || b == 59 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    raw[0..end].clone()
 }
 
 /// Extracts a captured frame count from a Capture receipt's `metrics_json` when present.
@@ -296,6 +364,16 @@ pub fn emit_wave_duration(cfg: TelltaleConfig, demo_slug: str, wave: u64, durati
     emit_batch(cfg, [wave_duration_sample(demo_slug, wave, duration_ms)])
 }
 
+/// Emits a single `cutaway_slot_duration_ms` sample (no-op when Telltale is absent or disabled).
+pub fn emit_slot_duration(cfg: TelltaleConfig, demo_slug: str, wave: u64, slot_id: str, duration_ms: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    emit_batch(cfg, [slot_duration_sample(demo_slug, wave, slot_id, duration_ms)])
+}
+
+/// Emits a single `cutaway_check_module_ms` sample (no-op when Telltale is absent or disabled).
+pub fn emit_check_module_ms(cfg: TelltaleConfig, demo_slug: str, slot_id: str, duration_ms: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    emit_batch(cfg, [check_module_ms_sample(demo_slug, slot_id, duration_ms)])
+}
+
 /// Emits a single `cutaway_capture_frames_total` sample (no-op when Telltale is absent or disabled).
 pub fn emit_capture_frames(cfg: TelltaleConfig, demo_slug: str, frames: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
     emit_batch(cfg, [capture_frames_sample(demo_slug, frames)])
@@ -306,12 +384,21 @@ pub fn emit_lint_defects(cfg: TelltaleConfig, demo_slug: str, defects: u64) -> b
     emit_batch(cfg, [lint_defects_sample(demo_slug, defects)])
 }
 
-/// Emits render and QA metrics in one batch (non-finite `lufs` such as `-inf` is skipped safely).
-pub fn emit_render_metrics(cfg: TelltaleConfig, demo_slug: str, preset: str, spp: u64, gpu_info: str, lufs: f64, flashes_per_s: f64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+/// Emits render phase, GPU frame and QA metrics in one batch (non-finite values are skipped safely).
+pub fn emit_render_metrics(cfg: TelltaleConfig, demo_slug: str, preset: str, spp: u64, gpu_info: str, lufs: f64, flashes_per_s: f64, phases: RenderPhaseTimings) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let samples: Vec<MetricSample> = Vec.new()
     samples.push(render_spp_sample(demo_slug, preset, spp))
     if parse_gpu_frame_ms(gpu_info) is .Some(ms) {
         samples.push(render_frame_ms_sample(demo_slug, preset, ms))
+    }
+    if phases.compile_ms is .Some(ms) {
+        samples.push(render_compile_ms_sample(demo_slug, preset, ms))
+    }
+    if phases.ms_per_frame is .Some(ms) {
+        samples.push(render_ms_per_frame_sample(demo_slug, preset, ms))
+    }
+    if phases.encode_ms is .Some(ms) {
+        samples.push(render_encode_ms_sample(demo_slug, preset, ms))
     }
     samples.push(qa_lufs_sample(demo_slug, preset, lufs))
     samples.push(qa_flashes_sample(demo_slug, preset, flashes_per_s))

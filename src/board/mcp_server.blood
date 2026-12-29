@@ -5,7 +5,9 @@
 namespace bdd.board
 
 /// Runs the whiteboard MCP server over stdio for the project given by `--project` (default `.`).
-pub fn run_mcp_board(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Callers pass `TELLTALE_UDS` in the environment so `board_check_module` emits
+/// `cutaway_check_module_ms` to the configured Telltale UDS socket.
+pub fn run_mcp_board(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     serve(project_arg(argv))
 }
 

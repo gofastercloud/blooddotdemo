@@ -271,11 +271,12 @@ test "check_module runs ./scripts/bloodshot verify with slug and <=8KiB caps" {
         assert text.contains("\"exit_code\":0")
         assert text.contains("args:verify:my_demo")
         assert text.contains("\"timed_out\":false")
+        assert text.contains("\"elapsed_ms\":")
     }
 }
 
 test "serve answers initialize, refuses a traversal path and rejects unknown methods" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Unix.Live } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n")
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"board_register_asset\",\"arguments\":{\"local_path\":\"../secret.png\",\"kind\":\"ScreenshotPng\"}}}\n")
@@ -289,7 +290,7 @@ test "serve answers initialize, refuses a traversal path and rejects unknown met
 }
 
 test "route drives mcp-board and fails closed on unbuilt subcommands" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Unix.Live } {
         assert bdd.route(["mcp-board", "--project", "/proj"]) == 0u8
         assert bdd.route(["build"]) == 2u8
         assert bdd.route(["render", "--spp", "4"]) == 2u8
@@ -299,7 +300,7 @@ test "route drives mcp-board and fails closed on unbuilt subcommands" {
 }
 
 test "check_module and bloodshot_catalog resolve scripts/bloodshot via MemFs and Env.Test" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Unix.Live } {
         let root = "demo"
         mt_project(root)?
         {

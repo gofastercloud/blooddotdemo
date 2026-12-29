@@ -23,7 +23,9 @@ pub fn build_catalog() -> Result<mcp.Catalog, str> {
 }
 
 /// Runs one tool call against the project at `project` and wraps the outcome as an MCP result.
-pub fn dispatch(project: str, name: str, args: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Callers pass `TELLTALE_UDS` into `cutaway mcp-board` so `board_check_module` emits
+/// `cutaway_check_module_ms` to the configured Telltale socket automatically.
+pub fn dispatch(project: str, name: str, args: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     match run_tool(project, name, args) {
         .Ok(text) => mcp.Tool.Result.text(text),
         .Err(why) => mcp.Tool.Result.error(why),
@@ -40,7 +42,7 @@ priv fn tool(name: str, desc: str, schema: str) -> Result<mcp.Tool, str> {
 }
 
 /// Decodes the arguments and routes the call to its handler.
-priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let obj = parse_args(args)?
     if name == "board_get_lease" {
         return get_lease(project, obj)
@@ -255,8 +257,15 @@ pub fn bloodshot_catalog_with(project: str, obj: std.json.Value, exec: (std.sys.
 }
 
 /// `board_check_module`: runs the isolated 0.0.23 `scripts/bloodshot verify <slug>` with a
-/// timeout and `<= 8 KiB` per-stream output cap (SPEC.md §3.1, §4.3, §8).
-priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// timeout and `<= 8 KiB` per-stream output cap (SPEC.md §3.1, §4.3, §8). Emits
+/// `cutaway_check_module_ms` via `config_from_cli("", false)` (callers pass `TELLTALE_UDS` into
+/// `cutaway mcp-board`) and includes `elapsed_ms` in the returned JSON for profiling.
+priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    check_module_with(project, obj) { cmd, max_bytes => spawn_bytes(cmd, max_bytes) }
+}
+
+/// Runs `board_check_module` through `exec` for deterministic compile-time and UDS emission tests.
+pub fn check_module_with(project: str, obj: std.json.Value, exec: (std.sys.Command, u64) -> Result<std.sys.BytesOutput, std.sys.IoError> from {}) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let slot_id = arg_str(obj, "slot_id")?
     let db = open_slot_reader(project, slot_id)?
     defer bsqlite.Database.close(move db)
@@ -270,11 +279,13 @@ priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> need
         return .Err("invalid demo_slug")
     }
     let script = resolve_bloodshot_script(project)
-    let out = run_in(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS, CMD_OUTPUT_MAX_BYTES)?
+    let out = run_in_with(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS, CMD_OUTPUT_MAX_BYTES, exec)?
+    let tt_cfg = bdd.telemetry.config_from_cli("", false)
+    let _ = bdd.telemetry.emit_check_module_ms(tt_cfg, slug, slot_id, out.elapsed_ms)
     let code = exit_code(out.status)
     let stdout = bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)
     let stderr = bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)
-    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(owned)},\"demo_slug\":${json_str(slug)},\"exit_code\":${code},\"timed_out\":${out.timed_out},\"truncated\":${out.truncated},\"stdout\":${json_str(stdout)},\"stderr\":${json_str(stderr)}}")
+    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(owned)},\"demo_slug\":${json_str(slug)},\"exit_code\":${code},\"timed_out\":${out.timed_out},\"truncated\":${out.truncated},\"elapsed_ms\":${out.elapsed_ms},\"stdout\":${json_str(stdout)},\"stderr\":${json_str(stderr)}}")
 }
 
 /// Exit status code; `999` marks a signal or unknown exit so it stays a non-zero integer.
@@ -283,11 +294,6 @@ priv fn exit_code(status: std.sys.Exit) -> u64 {
         .Code { code } => code.to_u64(),
         _ => 999,
     }
-}
-
-/// Runs `program` with `args` in `cwd` under `timeout_ns`, capping stdout/stderr at `max_bytes`.
-priv fn run_in(cwd: str, program: str, args: [str], timeout_ns: u64, max_bytes: u64) -> Result<std.sys.BytesOutput, str> needs { std.sys.Process } {
-    run_in_with(cwd, program, args, timeout_ns, max_bytes) { cmd, limit => spawn_bytes(cmd, limit) }
 }
 
 /// Builds the captured command and runs it through `exec` with a `max_bytes` stream cap.

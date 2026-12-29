@@ -7,7 +7,7 @@ namespace bdd.board
 priv const SERVER_NAME: str = "cutaway"
 
 /// Serves MCP over stdio for `project` until stdin closes. Returns the process status.
-pub fn serve(project: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn serve(project: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     match build_catalog() {
         .Ok(catalog) => start(project, move catalog),
         .Err(why) => {
@@ -18,7 +18,7 @@ pub fn serve(project: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
 }
 
 /// Opens the MCP session over `catalog` and pumps stdio until the transport stops.
-priv fn start(project: str, move catalog: mcp.Catalog) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn start(project: str, move catalog: mcp.Catalog) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     try {
         let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), bdd.version()), move catalog)?
         let runner = mcp.stdio.Runner.new()
@@ -33,7 +33,7 @@ priv fn start(project: str, move catalog: mcp.Catalog) -> u8 needs { std.sys.Clo
 }
 
 /// Reads one application event at a time, answers it, and stops at end of input or broken pipe.
-priv fn pump(project: str, mut runner: mcp.stdio.Runner, mut session: mcp.Session) -> () needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn pump(project: str, mut runner: mcp.stdio.Runner, mut session: mcp.Session) -> () needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     while running(runner) {
         match next_event(mut runner, mut session) {
             .Ok(.Some(event)) => handle(project, mut session, event),
@@ -76,7 +76,7 @@ priv fn flush_pending(mut runner: mcp.stdio.Runner, mut session: mcp.Session) ->
 
 /// Answers one event: tool calls run their handler, unsupported requests get `method not found`,
 /// and notifications need no reply.
-priv fn handle(project: str, mut session: mcp.Session, event: mcp.Event) -> () needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn handle(project: str, mut session: mcp.Session, event: mcp.Event) -> () needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     match event {
         .CallTool { call } => {
             let result = dispatch(project, call.name.clone(), call.arguments_raw.clone())

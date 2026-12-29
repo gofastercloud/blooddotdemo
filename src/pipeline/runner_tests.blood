@@ -308,6 +308,9 @@ test "encode_render_receipt_json serialises valid JSON with digests, QA and gpu 
         bounces: 8,
         denoise: "oidn",
         gpu_info: extract_gpu_info("init\nBLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120\n"),
+        compile_ms: .Some(1250.0),
+        ms_per_frame: .Some(42.5),
+        encode_ms: .Some(830.0),
         qa: qa,
         cas_digests: cas,
         output_truncated: true,
@@ -317,7 +320,32 @@ test "encode_render_receipt_json serialises valid JSON with digests, QA and gpu 
     assert parsed.is_object()
     assert json.contains("\"output_truncated\":true")
     assert json.contains("\"BLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120\"")
+    assert json.contains("\"compile_ms\":1250")
+    assert json.contains("\"ms_per_frame\":42.5")
+    assert json.contains("\"encode_ms\":830")
     assert json.contains("\".cutaway/cas/abc.mov\"")
+    let r_empty = RenderReceipt {
+        demo_slug: "demo_one",
+        output_path: "dist/demo_one.mp4",
+        output_sha256: "1111",
+        binary_sha256: "2222",
+        params_override_sha256: "",
+        preset: "print",
+        spp: 64,
+        bounces: 8,
+        denoise: "oidn",
+        gpu_info: "",
+        compile_ms: .None,
+        ms_per_frame: .None,
+        encode_ms: .None,
+        qa: QaReport { ok: true, flashes_per_s: 1.0, integrated_lufs: -16.5, true_peak_db: -1.6, clipped_samples: 0, failures: Vec.new() },
+        cas_digests: Vec.new(),
+        output_truncated: false,
+    }
+    let empty_json = encode_render_receipt_json(r_empty)
+    assert empty_json.contains("\"compile_ms\":null")
+    assert empty_json.contains("\"ms_per_frame\":null")
+    assert empty_json.contains("\"encode_ms\":null")
 }
 
 test "run_preview executes draft and sheet modes without leaving stale frames" {
@@ -363,14 +391,22 @@ test "run_render succeeds with >64 KiB exit-0 log, hashes deliverable and writes
         let project = dir.path()
         let fake_bin = "${project}/${BIN_DIR}/demo_one"
         let fake_qa = "${project}/${BLOODSHOT_SCRIPT}"
-        let b_ok = mk_script(fake_bin, "#!/bin/sh\necho 'BLOODSHOT_GPU_INFO metal_test'\nawk 'BEGIN{for(i=0;i<70000;i++) printf \"p\"}'\nprintf 'fake-mp4-bytes' > dist/demo_one.mp4\n") is .Ok(_)
+        let b_ok = mk_script(fake_bin, "#!/bin/sh\necho 'BLOODSHOT_GPU_INFO metal_test compile_ms=910 ms_per_frame=18.5 encode_ms=420'\nawk 'BEGIN{for(i=0;i<70000;i++) printf \"p\"}'\nprintf 'fake-mp4-bytes' > dist/demo_one.mp4\n") is .Ok(_)
         let q_ok = mk_script(fake_qa, "#!/bin/sh\nprintf '{\"flashes_per_s\":1.0,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":0}'\n") is .Ok(_)
         let cfg = default_render_config(project, "demo_one", "dist/demo_one.mp4")
         match run_render(cfg) {
             .Ok(receipt) => {
                 let receipt_exists = std.sys.Fs.exists("${project}/${RENDER_RECEIPT_PATH}")?
+                let receipt_text = std.sys.Fs.read_text("${project}/${RENDER_RECEIPT_PATH}")?
                 let want_out = sha256_file_required("${project}/dist/demo_one.mp4")
-                b_ok && q_ok && receipt_exists && receipt.output_truncated && want_out == Result.Ok(receipt.output_sha256)
+                b_ok && q_ok && receipt_exists && receipt.output_truncated
+                    && want_out == Result.Ok(receipt.output_sha256)
+                    && (match receipt.compile_ms { .Some(v) => v == 910.0, .None => false })
+                    && (match receipt.ms_per_frame { .Some(v) => v == 18.5, .None => false })
+                    && (match receipt.encode_ms { .Some(v) => v == 420.0, .None => false })
+                    && receipt_text.contains("\"compile_ms\":910")
+                    && receipt_text.contains("\"ms_per_frame\":18.5")
+                    && receipt_text.contains("\"encode_ms\":420")
             }
             .Err(_) => false,
         }

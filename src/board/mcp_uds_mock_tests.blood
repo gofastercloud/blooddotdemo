@@ -1,0 +1,247 @@
+/// Deterministic mock-UDS tests verifying `board_check_module` emits `cutaway_check_module_ms`
+/// to the socket configured via `$TELLTALE_UDS` and returns `elapsed_ms` in its JSON reply.
+///
+/// Uses `std.sys.MemFs`, `std.sys.Env.Test`, `std.sys.Clock.Fixed`, `std.sys.Process.Test` and
+/// an in-memory `MockUds` layer providing `std.sys.Unix`, `std.sys.Net` and `MockUdsControl`:
+/// zero real sockets, zero wall-clock sleeps and zero `pub` items. Callers launching
+/// `cutaway mcp-board` pass `TELLTALE_UDS` in the child environment so
+/// `bdd.telemetry.config_from_cli("", false)` resolves it automatically.
+namespace bdd.board
+
+priv struct MockUdsLog {
+    connected_paths: Vec<str>
+    sent_payloads: Vec<str>
+    replied: bool
+}
+
+priv shareable service MockUdsControl {
+    fn record_connect(path: str) -> std.os.Fd;
+    fn connected_paths() -> Vec<str>;
+    fn sent_payloads() -> Vec<str>;
+}
+
+priv fn new_mock_uds_log() -> MockUdsLog {
+    MockUdsLog { connected_paths: Vec.new(), sent_payloads: Vec.new(), replied: false }
+}
+
+priv fn mock_enosys() -> std.sys.IoError {
+    std.sys.io_of(std.os.ENOSYS, "mock-uds")
+}
+
+priv fn mock_record_connect(state: view std.sync.Shared<std.sync.Mutex<MockUdsLog>>, path: str) -> std.os.Fd {
+    std.sync.Shared.with_mutex(state) { mut log =>
+        log.connected_paths.push(path.clone())
+        log.replied = false
+    }
+    std.os.from_raw(42)
+}
+
+priv fn mock_record_send(state: view std.sync.Shared<std.sync.Mutex<MockUdsLog>>, bytes: [u8]) {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => "" }
+    std.sync.Shared.with_mutex(state) { mut log =>
+        log.sent_payloads.push(text)
+    }
+}
+
+priv fn mock_recv_http_ok(state: view std.sync.Shared<std.sync.Mutex<MockUdsLog>>, mut into: std.bytes.Bytes) -> u64 {
+    let send_reply = std.sync.Shared.with_mutex(state) { mut log =>
+        if log.replied {
+            false
+        } else {
+            log.replied = true
+            true
+        }
+    }
+    if !send_reply {
+        return 0
+    }
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    into.push_str(resp)
+    resp.len()
+}
+
+priv layer MockUnix: std.sys.Unix needs { MockUdsControl } {
+    fn listen(_path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn listen_with_mode(_path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        MockUdsControl.record_connect(path)
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+}
+
+priv layer MockNet: std.sys.Net, MockUdsControl {
+    let state: std.sync.Shared<std.sync.Mutex<MockUdsLog>> = std.sync.Shared.new_mutex<MockUdsLog>(new_mock_uds_log())
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        mock_record_send(state, bytes)
+    }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        .None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        .None
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        mock_recv_http_ok(state, mut into)
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        0
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {
+        ()
+    }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail mock_enosys()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+    fn record_connect(path: str) -> std.os.Fd {
+        mock_record_connect(state, path)
+    }
+    fn connected_paths() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut log => log.connected_paths.clone() }
+    }
+    fn sent_payloads() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut log => log.sent_payloads.clone() }
+    }
+}
+
+priv fn mock_elapsed_output(elapsed_ms: u64) -> std.sys.BytesOutput {
+    std.sys.BytesOutput {
+        status: std.sys.Exit.Code { code: 0 },
+        stdout: std.bytes.of_str("verify ok\n"),
+        stderr: Vec.new<u8>(),
+        truncated: false,
+        timed_out: false,
+        elapsed_ms: elapsed_ms,
+        spawn: .None,
+    }
+}
+
+priv fn seed_mock_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("${root}/film")?
+    std.sys.Fs.make_dir_all("${root}/.cutaway/cas")?
+    std.sys.Fs.make_dir_all("${root}/scripts")?
+    std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\n")?
+    let db = migrate(bsqlite.Database.open_rw("${root}/.cutaway/whiteboard.db")?)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('my_demo', 'p', 'http://localhost', 1800, 1)")?
+    let _ = db.exec("INSERT INTO slots (slot_id, domain, owned_file, status, rev) VALUES ('Spec', 'Spec', 'film/spec.blood', 'Pending', 1)")?
+}
+
+test "check_module_with resolves TELLTALE_UDS under Env.Test, emits cutaway_check_module_ms and returns elapsed_ms" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, MockNet, MockUnix } {
+        let root = "demo"
+        seed_mock_project(root)?
+        std.sys.Env.Test.set("TELLTALE_UDS", "/mock/cutaway-telltale.sock")
+        let obj = match parse_args("{\"slot_id\":\"Spec\"}") {
+            .Ok(v) => v,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let resolved = bdd.telemetry.discover_socket_path(bdd.telemetry.config_from_cli("", false))
+        assert resolved is .Some("/mock/cutaway-telltale.sock")
+        let res = check_module_with(root, obj) { cmd, limit =>
+            assert cmd.program == "./scripts/bloodshot"
+            assert limit == CMD_OUTPUT_MAX_BYTES
+            .Ok(mock_elapsed_output(4321))
+        }
+        match res {
+            .Ok(text) => {
+                assert text.contains("\"exit_code\":0")
+                assert text.contains("\"elapsed_ms\":4321")
+                assert text.contains("\"demo_slug\":\"my_demo\"")
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+        let paths = MockUdsControl.connected_paths()
+        let payloads = MockUdsControl.sent_payloads()
+        assert paths.len() == 1
+        assert paths[0] == "/mock/cutaway-telltale.sock"
+        assert payloads.len() == 1
+        assert payloads[0].starts_with("POST /v1/ingest HTTP/1.1\r\n")
+        assert payloads[0].contains("\"name\":\"cutaway_check_module_ms\"")
+        assert payloads[0].contains("\"value\":4321")
+        assert payloads[0].contains("\"demo\":\"my_demo\"")
+        assert payloads[0].contains("\"slot\":\"Spec\"")
+    }
+}
+
+test "check_module_with returns elapsed_ms without connecting when TELLTALE_UDS is unset" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, MockNet, MockUnix } {
+        let root = "demo_no_uds"
+        seed_mock_project(root)?
+        let obj = match parse_args("{\"slot_id\":\"Spec\"}") {
+            .Ok(v) => v,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert bdd.telemetry.discover_socket_path(bdd.telemetry.config_from_cli("", false)) is .None
+        let res = check_module_with(root, obj) { _cmd, _limit =>
+            .Ok(mock_elapsed_output(987))
+        }
+        match res {
+            .Ok(text) => assert text.contains("\"elapsed_ms\":987"),
+            .Err(why) => std.test.fail_msg(why),
+        }
+        assert MockUdsControl.connected_paths().len() == 0
+    }
+}
