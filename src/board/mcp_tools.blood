@@ -60,65 +60,44 @@ priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs {
     .Err("unknown tool: ${name}")
 }
 
-/// Parses the JSON object of tool arguments.
-priv fn parse_args(args: str) -> Result<std.json.Value, str> {
-    try {
-        .Ok(std.json.Value.parse(args)?)
-    } catch {
-        _ => .Err("arguments must be a JSON object"),
-    }
-}
-
-/// A required string argument.
-priv fn arg_str(obj: std.json.Value, key: str) -> Result<str, str> {
-    try {
-        let v = obj.get(key)?
-        match v.as_str() {
-            .Some(s) => .Ok(s.clone()),
-            .None => .Err("${key} must be a string"),
-        }
-    } catch {
-        _ => .Err("missing argument: ${key}"),
-    }
-}
-
-/// A required integer argument.
-priv fn arg_i64(obj: std.json.Value, key: str) -> Result<i64, str> {
-    try {
-        let v = obj.get(key)?
-        match v.as_i64() {
-            .Some(n) => .Ok(n),
-            .None => .Err("${key} must be an integer"),
-        }
-    } catch {
-        _ => .Err("missing argument: ${key}"),
-    }
-}
-
-/// Encodes `s` as a JSON string literal with full escaping.
-priv fn json_str(s: str) -> str {
-    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
-}
-
 /// Directory holding the immutable CAS blobs.
 priv fn cas_dir(project: str) -> str {
     "${project}/.bdd/cas"
 }
 
-/// Opens the project's whiteboard, creating `.bdd/` and applying the idempotent v1 schema first.
-priv fn open_board(project: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+/// Path to the project's SQLite WAL whiteboard database.
+priv fn db_path(project: str) -> str {
+    "${project}/.bdd/whiteboard.db"
+}
+
+/// Opens an existing whiteboard strictly read-only. Returns `.Ok(.None)` when not yet created.
+priv fn open_reader(project: str) -> Result<Option<bsqlite.Database>, str> needs { std.sys.Fs } {
+    let path = db_path(project)
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => return .Ok(.None),
+    }
+    if !is_regular_kind(st.kind) {
+        return .Err("whiteboard path is not a regular file")
+    }
     try {
-        std.sys.Fs.make_dir_all("${project}/.bdd")?
-        .Ok(migrate(bsqlite.Database.open_rw("${project}/.bdd/whiteboard.db")?)?)
+        .Ok(.Some(open_board_ro(path)?))
     } catch {
-        _ => .Err("cannot open the whiteboard in ${project}"),
+        _ => .Err("cannot open whiteboard read-only in ${project}"),
     }
 }
 
-/// Runs one parameterised statement against the project's whiteboard database.
-priv fn query(project: str, sql: str, params: [bsqlite.OwnedVal]) -> Result<bsqlite.RowSet, str> needs { std.sys.Fs } {
-    let db = open_board(project)?
-    defer bsqlite.Database.close(move db)
+/// Opens the writable whiteboard handle, creating `.bdd/` and applying the idempotent v1 schema.
+priv fn open_writer(project: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("${project}/.bdd")?
+        .Ok(open_board_rw(db_path(project))?)
+    } catch {
+        _ => .Err("cannot open whiteboard writer in ${project}"),
+    }
+}
+
+/// Runs one parameterised query on a borrowed read-only database handle.
+priv fn db_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Result<bsqlite.RowSet, str> needs { std.sys.Fs } {
     try {
         .Ok(db.query_params(sql, params)?)
     } catch {
@@ -126,9 +105,9 @@ priv fn query(project: str, sql: str, params: [bsqlite.OwnedVal]) -> Result<bsql
     }
 }
 
-/// Text of the first row's column `col`, or `""` when absent or not text.
-priv fn cell_text(rows: bsqlite.RowSet, col: u64) -> str {
-    match rows.cell(0, col) {
+/// Text of `(row, col)` in `rows`, or `""` when absent or not text.
+priv fn row_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
         .Some(v) => match v.as_str() {
             .Some(s) => s.clone(),
             .None => "",
@@ -137,9 +116,9 @@ priv fn cell_text(rows: bsqlite.RowSet, col: u64) -> str {
     }
 }
 
-/// Integer in the first row's column `col`, or `-1` when absent.
-priv fn cell_int(rows: bsqlite.RowSet, col: u64) -> i64 {
-    match rows.cell(0, col) {
+/// Integer of `(row, col)` in `rows`, or `-1` when absent.
+priv fn row_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
         .Some(v) => match v.as_i64() {
             .Some(n) => n,
             .None => -1,
@@ -148,51 +127,133 @@ priv fn cell_int(rows: bsqlite.RowSet, col: u64) -> i64 {
     }
 }
 
-/// The `owned_file` of `slot_id`, or an error naming the unknown slot.
-priv fn owned_file_of(project: str, slot_id: str) -> Result<str, str> needs { std.sys.Fs } {
-    let rows = query(project, "SELECT owned_file FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
-    if rows.len() == 0 {
-        return .Err("unknown slot: ${slot_id}")
+/// Builds the JSON representation of `project_meta`, or `"null"` when absent.
+priv fn read_meta_json(mut db: bsqlite.Database) -> Result<str, str> needs { std.sys.Fs } {
+    let meta = db_query(mut db, "SELECT demo_slug, webapp_url, fps, duration_frames FROM project_meta LIMIT 1", [])?
+    if meta.len() == 0 {
+        return .Ok("null")
     }
-    .Ok(cell_text(rows, 0))
+    .Ok("{\"demo_slug\":${json_str(row_text(meta, 0, 0))},\"webapp_url\":${json_str(row_text(meta, 0, 1))},\"fps\":${row_int(meta, 0, 2)},\"duration_frames\":${row_int(meta, 0, 3)}}")
 }
 
-/// `board_get_lease`: the slot's lease fields plus the project metadata row, if one exists.
-priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
-    let slot_id = arg_str(obj, "slot_id")?
+/// Appends `item` to a JSON array buffer `out` if it fits inside `budget` (reserving `]`).
+priv fn append_bounded(mut out: str, mut count: u64, item: str, budget: u64) -> bool {
+    let sep_len: u64 = if count > 0 { 1 } else { 0 }
+    if out.len() + sep_len + item.len() + 1 > budget {
+        return false
+    }
+    if count > 0 {
+        out.push(",")
+    }
+    out.push(item)
+    count += 1
+    true
+}
+
+/// Validates `slot_id` and opens the project's read-only WAL handle.
+priv fn open_slot_reader(project: str, slot_id: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
     if !valid_slot_id(slot_id) {
         return .Err("invalid slot_id")
     }
-    let rows = query(project, "SELECT owned_file, domain, status, rev, COALESCE(artifact_sha256, ''), COALESCE(shot_id, '') FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+    let .Some(db) = open_reader(project)? else {
+        return .Err("unknown slot: ${slot_id}")
+    }
+    .Ok(db)
+}
+
+/// Looks up `owned_file` for `slot_id` on a borrowed reader handle.
+priv fn read_slot_owned(mut db: bsqlite.Database, slot_id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let owned_rows = db_query(mut db, "SELECT owned_file FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+    if owned_rows.len() == 0 {
+        return .Err("unknown slot: ${slot_id}")
+    }
+    .Ok(row_text(owned_rows, 0, 0))
+}
+
+/// Builds the JSON array of `shots` ordered by ordinal, bounded to `budget` bytes.
+priv fn read_shots_json(mut db: bsqlite.Database, budget: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let sql = "SELECT shot_id, ordinal, start_frame, end_frame, shot_kind, ui_route, narration_script, visual_brief, camera_brief, rev FROM shots ORDER BY ordinal ASC"
+    let rows = db_query(mut db, sql, [])?
+    let out = "["
+    let count: u64 = 0
+    for i in 0..rows.len() {
+        let item = format_shot_json(row_text(rows, i, 0), row_int(rows, i, 1), row_int(rows, i, 2), row_int(rows, i, 3), row_text(rows, i, 4), row_text(rows, i, 5), row_text(rows, i, 6), row_text(rows, i, 7), row_text(rows, i, 8), row_int(rows, i, 9))
+        if !append_bounded(mut out, mut count, item, budget) {
+            break
+        }
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// Builds the JSON array of latest 5-field compact receipts (one per slot), bounded to `budget` bytes.
+priv fn read_latest_receipts_json(mut db: bsqlite.Database, budget: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let sql = "SELECT COALESCE(r.shot_id, ''), r.domain, r.artifact_sha256, r.metrics_json, r.verdict FROM receipts r WHERE r.receipt_id IN (SELECT MAX(receipt_id) FROM receipts GROUP BY slot_id) ORDER BY r.receipt_id ASC"
+    let rows = db_query(mut db, sql, [])?
+    let out = "["
+    let count: u64 = 0
+    for i in 0..rows.len() {
+        let item = format_receipt_json(row_text(rows, i, 0), row_text(rows, i, 1), row_text(rows, i, 2), row_text(rows, i, 3), row_text(rows, i, 4))
+        if !append_bounded(mut out, mut count, item, budget) {
+            break
+        }
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// `board_get_lease`: reads the slot lease, `project_meta`, `shots` and latest 5-field receipts
+/// from a single read-only WAL handle, keeping context under 8 KiB (SPEC.md §4.1, §4.3).
+priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let slot_id = arg_str(obj, "slot_id")?
+    let db = open_slot_reader(project, slot_id)?
+    defer bsqlite.Database.close(move db)
+    let rows = db_query(mut db, "SELECT owned_file, domain, status, rev, COALESCE(artifact_sha256, ''), COALESCE(shot_id, '') FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
     if rows.len() == 0 {
         return .Err("unknown slot: ${slot_id}")
     }
-    let meta = query(project, "SELECT demo_slug, webapp_url, fps, duration_frames FROM project_meta LIMIT 1", [])?
-    let meta_json = if meta.len() == 0 { "null" } else { "{\"demo_slug\":${json_str(cell_text(meta, 0))},\"webapp_url\":${json_str(cell_text(meta, 1))},\"fps\":${cell_int(meta, 2)},\"duration_frames\":${cell_int(meta, 3)}}" }
-    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(cell_text(rows, 0))},\"domain\":${json_str(cell_text(rows, 1))},\"status\":${json_str(cell_text(rows, 2))},\"expected_rev\":${cell_int(rows, 3)},\"artifact_sha256\":${json_str(cell_text(rows, 4))},\"shot_id\":${json_str(cell_text(rows, 5))},\"project_meta\":${meta_json}}")
+    let meta_json = read_meta_json(mut db)?
+    let head = "{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(row_text(rows, 0, 0))},\"domain\":${json_str(row_text(rows, 0, 1))},\"status\":${json_str(row_text(rows, 0, 2))},\"expected_rev\":${row_int(rows, 0, 3)},\"artifact_sha256\":${json_str(row_text(rows, 0, 4))},\"shot_id\":${json_str(row_text(rows, 0, 5))},\"project_meta\":${meta_json},\"shots\":"
+    let remain = if LEASE_CONTEXT_MAX_BYTES > head.len() + 32 { LEASE_CONTEXT_MAX_BYTES - head.len() - 32 } else { 2 }
+    let shots_budget = remain / 2
+    let shots_json = read_shots_json(mut db, shots_budget)?
+    let receipts_budget = if remain > shots_json.len() { remain - shots_json.len() } else { 2 }
+    let receipts_json = read_latest_receipts_json(mut db, receipts_budget)?
+    .Ok("${head}${shots_json},\"receipts\":${receipts_json}}")
 }
 
-/// `board_bloodshot_catalog`: runs `./scripts/bloodshot catalog <query> --limit N --json`.
+/// `board_bloodshot_catalog`: runs `./scripts/bloodshot catalog <query> --limit N --json`
+/// with a timeout and `<= 8 KiB` capture cap.
 priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Process } {
-    let text = arg_str(obj.clone(), "query")?
+    let text = arg_str(obj, "query")?
     let limit = arg_i64(obj, "limit")?
-    if !valid_limit(limit) || text.len() == 0 || text.len() > 200 {
+    if !valid_limit(limit) || !valid_catalog_query(text) {
         return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
     }
-    let out = run_in(project, "./scripts/bloodshot", ["catalog", text, "--limit", "${limit}", "--json"])?
+    let out = run_in(project, "./scripts/bloodshot", ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS)?
     finish_run(out)
 }
 
-/// `board_check_module`: runs `blood check` in the project and returns its diagnostics.
+/// `board_check_module`: runs the isolated 0.0.23 `./scripts/bloodshot verify <slug>` with a
+/// timeout and `<= 8 KiB` per-stream output cap (SPEC.md §3.1, §4.3, §8).
 priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let slot_id = arg_str(obj, "slot_id")?
-    if !valid_slot_id(slot_id) {
-        return .Err("invalid slot_id")
+    let db = open_slot_reader(project, slot_id)?
+    defer bsqlite.Database.close(move db)
+    let owned = read_slot_owned(mut db, slot_id)?
+    let meta_rows = db_query(mut db, "SELECT demo_slug FROM project_meta LIMIT 1", [])?
+    if meta_rows.len() == 0 {
+        return .Err("project_meta missing demo_slug")
     }
-    let owned = owned_file_of(project, slot_id)?
-    let out = run_in(project, "blood", ["check"])?
+    let slug = row_text(meta_rows, 0, 0)
+    if !valid_slug(slug) {
+        return .Err("invalid demo_slug")
+    }
+    let out = run_in(project, "./scripts/bloodshot", ["verify", slug.clone()], VERIFY_TIMEOUT_NS)?
     let code = exit_code(out.status)
-    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(owned)},\"exit_code\":${code},\"stdout\":${json_str(out.stdout)},\"stderr\":${json_str(out.stderr)}}")
+    let stdout = bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)
+    let stderr = bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)
+    .Ok("{\"slot_id\":${json_str(slot_id)},\"owned_file\":${json_str(owned)},\"demo_slug\":${json_str(slug)},\"exit_code\":${code},\"timed_out\":${out.timed_out},\"truncated\":${out.truncated},\"stdout\":${json_str(stdout)},\"stderr\":${json_str(stderr)}}")
 }
 
 /// Exit status code; `999` marks a signal or unknown exit so it stays a non-zero integer.
@@ -203,8 +264,8 @@ priv fn exit_code(status: std.sys.Exit) -> u64 {
     }
 }
 
-/// Runs `program` with `args` in `cwd`, capturing stdout and stderr.
-priv fn run_in(cwd: str, program: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+/// Runs `program` with `args` in `cwd` under `timeout_ns`, capping stdout/stderr at `CMD_OUTPUT_MAX_BYTES`.
+priv fn run_in(cwd: str, program: str, args: [str], timeout_ns: u64) -> Result<std.sys.BytesOutput, str> needs { std.sys.Process } {
     let argv: Vec<str> = Vec.new()
     argv.push(program.clone())
     for a in args {
@@ -214,28 +275,40 @@ priv fn run_in(cwd: str, program: str, args: [str]) -> Result<std.sys.Output, st
     cmd.cwd = cwd.clone()
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
     try {
-        .Ok(std.sys.Process.run_status(cmd)?)
+        .Ok(std.sys.run_bytes(cmd, CMD_OUTPUT_MAX_BYTES)?)
     } catch {
+        std.sys.IoError { kind: .TimedOut, path: _ } => .Err("${program} timed out"),
         _ => .Err("cannot run ${program}"),
     }
 }
 
-/// Maps a finished command to its stdout, or to its stderr when it failed.
-priv fn finish_run(out: std.sys.Output) -> Result<str, str> {
+/// Maps a finished command to its capped stdout, or fails on timeout, truncation or nonzero exit.
+priv fn finish_run(out: std.sys.BytesOutput) -> Result<str, str> {
+    if out.timed_out {
+        return .Err("command timed out")
+    }
+    if out.truncated {
+        return .Err("command output exceeded ${CMD_OUTPUT_MAX_BYTES} bytes")
+    }
     match out.status {
-        .Code { code } => if code.to_u64() == 0 { .Ok(out.stdout.clone()) } else { .Err(out.stderr.clone()) },
+        .Code { code } => if code.to_u64() == 0 { .Ok(bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)) } else { .Err(bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)) },
         _ => .Err("command terminated by signal"),
     }
 }
 
-/// `board_register_asset`: copies a project-local regular file into CAS. Symlinks, directories and
-/// other non-regular entries anywhere on the path are refused before any bytes are read.
+/// `board_register_asset`: copies a project-local regular file into CAS via bounded `O_NOFOLLOW`
+/// read and atomic write, then persists its metadata row in `cas_assets`.
 priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
-    let local = arg_str(obj.clone(), "local_path")?
+    let local = arg_str(obj, "local_path")?
     let kind = arg_str(obj, "kind")?
+    let meta_json = arg_opt_str(obj, "meta_json", "{}")?
     if !valid_asset_kind(kind) {
         return .Err("invalid kind")
+    }
+    if !valid_meta_json(meta_json) {
+        return .Err("invalid meta_json")
     }
     let abs = resolve_in_project(project, local)?
     let ext = plain_ext_of(abs)
@@ -244,26 +317,13 @@ priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> ne
     }
     refuse_unsafe_path(project, abs)?
     let asset = register(cas_dir(project), abs, ext)?
-    .Ok("{\"sha256\":${json_str(asset.sha256)},\"path\":${json_str(asset.path)},\"kind\":${json_str(kind)}}")
-}
-
-/// Absolute path of `local`, which must end up inside `project` and contain no `..` segment.
-priv fn resolve_in_project(project: str, local: str) -> Result<str, str> {
-    let abs = if local.starts_with("/") { local.clone() } else { "${project}/${local}" }
-    if !abs.starts_with("${project}/") || has_dot_dot(abs) {
-        return .Err("local_path must stay inside the project")
+    let rel_path = ".bdd/cas/${asset.sha256}.${ext}"
+    let cmd = WriteCmd.RegisterAsset { sha256: asset.sha256.clone(), kind: kind.clone(), rel_path: rel_path.clone(), byte_size: asset.byte_size.to_i64(), meta_json: meta_json }
+    match write_once(project, move cmd)? {
+        .AssetRegistered { sha256: _, rel_path: _ } => .Ok("{\"sha256\":${json_str(asset.sha256)},\"path\":${json_str(asset.path)},\"rel_path\":${json_str(rel_path)},\"byte_size\":${asset.byte_size},\"kind\":${json_str(kind)}}"),
+        .Rejected { slot_id: _, reason } => .Err("failed to persist cas_assets row: ${reason}"),
+        _ => .Err("unexpected writer outcome for cas_assets"),
     }
-    .Ok(abs.clone())
-}
-
-/// True when some segment of `path` is `..`.
-priv fn has_dot_dot(path: str) -> bool {
-    for part in path.split("/") {
-        if part == ".." {
-            return true
-        }
-    }
-    false
 }
 
 /// `lstat`s every component of `abs` below `project`: each directory must be a real directory and
@@ -298,37 +358,41 @@ priv fn lstat_of(path: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
     }
 }
 
-/// True when `kind` is a directory.
-priv fn is_dir_kind(kind: std.sys.FileKind) -> bool {
-    match kind {
-        .Dir => true,
-        _ => false,
+/// Checks `owned_file` and verifies `sha` is persisted in `cas_assets` with a regular blob on disk.
+priv fn check_commit_preconditions(project: str, slot_id: str, sha: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(db) = open_reader(project)? else {
+        return .Err("unknown slot: ${slot_id}")
     }
+    defer bsqlite.Database.close(move db)
+    let owned = read_slot_owned(mut db, slot_id)?
+    if !owned.starts_with("film/") || !valid_rel_path(owned) {
+        return .Err("owned_file must be inside film/")
+    }
+    let cas_rows = db_query(mut db, "SELECT rel_path FROM cas_assets WHERE sha256 = ?", [bsqlite.OwnedVal.text(sha)])?
+    if cas_rows.len() == 0 {
+        return .Err("artifact is not registered in CAS")
+    }
+    let rel_path = row_text(cas_rows, 0, 0)
+    if !rel_path.starts_with(".bdd/cas/") || !valid_rel_path(rel_path) {
+        return .Err("artifact is not registered in CAS")
+    }
+    let st = match lstat_of("${project}/${rel_path}") {
+        .Ok(s) => s,
+        .Err(_) => return .Err("artifact blob missing in CAS"),
+    }
+    if !is_regular_kind(st.kind) {
+        return .Err("artifact blob is not a regular file")
+    }
+    .Ok(())
 }
 
-/// True when a blob named `<sha>.<ext>` can be inspected in CAS for one of the registered extensions.
-priv fn artifact_in_cas(cas: str, sha: str) -> bool needs { std.sys.Fs } {
-    let prefix = "${sha}."
-    try {
-        let found = false
-        for e in std.sys.Fs.list(cas)? {
-            if e.name.starts_with(prefix) {
-                found = true
-            }
-        }
-        found
-    } catch {
-        _ => false,
-    }
-}
-
-/// `board_commit_receipt`: validates every field, checks the artifact is in CAS and the slot's
-/// `owned_file` is inside `film/`, then commits through the single writer with `expected_rev` CAS.
+/// `board_commit_receipt`: validates every field, checks `cas_assets` + disk blob and `owned_file`,
+/// then commits through the single writer handle with `expected_rev` CAS.
 priv fn tool_commit_receipt(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
-    let slot_id = arg_str(obj.clone(), "slot_id")?
-    let rev = arg_i64(obj.clone(), "expected_rev")?
-    let sha = arg_str(obj.clone(), "artifact_sha256")?
-    let metrics = arg_str(obj.clone(), "metrics_json")?
+    let slot_id = arg_str(obj, "slot_id")?
+    let rev = arg_i64(obj, "expected_rev")?
+    let sha = arg_str(obj, "artifact_sha256")?
+    let metrics = arg_str(obj, "metrics_json")?
     let verdict = arg_str(obj, "verdict")?
     if !valid_slot_id(slot_id) || !valid_rev(rev) || !valid_sha256(sha) || !valid_verdict(verdict) {
         return .Err("invalid receipt field")
@@ -336,26 +400,20 @@ priv fn tool_commit_receipt(project: str, obj: std.json.Value) -> Result<str, st
     if !metrics_fits(metrics) {
         return .Err("metrics_json exceeds ${METRICS_MAX_BYTES} bytes")
     }
-    let owned = owned_file_of(project, slot_id)?
-    if !owned.starts_with("film/") || !valid_rel_path(owned) {
-        return .Err("owned_file must be inside film/")
-    }
-    if !artifact_in_cas(cas_dir(project), sha) {
-        return .Err("artifact is not registered in CAS")
-    }
+    check_commit_preconditions(project, slot_id, sha)?
     let cmd = WriteCmd.CommitReceipt { slot_id: slot_id, expected_rev: rev, artifact_sha256: sha, metrics_json: metrics, verdict: verdict, created_at_ms: std.sys.Clock.wall().ns / 1000000 }
     describe_outcome(write_once(project, move cmd)?)
 }
 
-/// Submits one command to a fresh bounded queue and drains it through the single writer.
-priv fn write_once(project: str, move cmd: WriteCmd) -> Result<WriteOutcome, str> needs { std.sys.Clock, std.sys.Fs } {
+/// Submits one command to a fresh bounded queue and drains it through the writer handle.
+priv fn write_once(project: str, move cmd: WriteCmd) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
     let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
     defer std.sync.Channel.release(move ch)
     match submit(ch, move cmd) {
         .Ok(_) => (),
         .Err(_) => return .Err("board writer rejected the command"),
     }
-    let db = open_board(project)?
+    let db = open_writer(project)?
     defer bsqlite.Database.close(move db)
     let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
     first_outcome(mut outs)
@@ -373,9 +431,10 @@ priv fn first_outcome(mut outs: Vec<WriteOutcome>) -> Result<WriteOutcome, str> 
 /// Renders a writer outcome as the tool's JSON reply, or as an error.
 priv fn describe_outcome(move outcome: WriteOutcome) -> Result<str, str> {
     match outcome {
-        .Committed { slot_id, new_rev } => .Ok("{\"status\":\"committed\",\"slot_id\":${json_str(slot_id)},\"new_rev\":${new_rev}}"),
+        .Committed { slot_id, new_rev, slot_status } => .Ok("{\"status\":\"committed\",\"slot_id\":${json_str(slot_id)},\"new_rev\":${new_rev},\"slot_status\":${json_str(slot_status)}}"),
         .StaleRevision { slot_id, expected_rev, actual_rev } => .Err("stale expected_rev for ${slot_id}: expected ${expected_rev}, actual ${actual_rev}"),
         .Rejected { slot_id, reason } => .Err("receipt rejected for ${slot_id}: ${reason}"),
         .Seeded { slot_id } => .Err("unexpected seed outcome for ${slot_id}"),
+        .AssetRegistered { sha256, rel_path } => .Err("unexpected asset outcome for ${sha256}: ${rel_path}"),
     }
 }

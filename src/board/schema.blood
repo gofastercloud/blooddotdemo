@@ -2,11 +2,9 @@
 namespace bdd.board
 
 /// Schema version recorded in `PRAGMA user_version`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
 pub const SCHEMA_VERSION: i64 = 1
 
 /// Returns the DDL statements that define the whiteboard schema v1.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
 pub fn ddl_statements() -> Vec<str> {
     let stmts: Vec<str> = Vec.new()
     stmts.push("CREATE TABLE IF NOT EXISTS project_meta (demo_slug TEXT PRIMARY KEY, prompt TEXT NOT NULL, webapp_url TEXT NOT NULL, fps INTEGER NOT NULL DEFAULT 60, width_pt INTEGER NOT NULL DEFAULT 960, height_pt INTEGER NOT NULL DEFAULT 540, dpi_scale INTEGER NOT NULL DEFAULT 2, bpm REAL NOT NULL DEFAULT 120.0, duration_frames INTEGER NOT NULL, lufs_target REAL NOT NULL DEFAULT -16.5, created_at_ms INTEGER NOT NULL)")
@@ -19,7 +17,6 @@ pub fn ddl_statements() -> Vec<str> {
 
 /// Applies WAL journaling, busy timeout and the v1 DDL, then stamps `user_version`.
 /// Idempotent: re-running on an existing database is a no-op for the tables.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
 pub fn migrate(move db: bsqlite.Database) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let status: Result<(), bsqlite.Error> = try {
         apply_ddl(mut db)?
@@ -36,11 +33,25 @@ pub fn migrate(move db: bsqlite.Database) -> bsqlite.Database needs { std.sys.Fs
     }
 }
 
+/// Opens an existing whiteboard database strictly read-only with the WAL busy timeout.
+/// Never creates directories or files and never runs migrations.
+pub fn open_board_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    db.set_busy_timeout(std.time.millis(5000))
+    db
+}
+
+/// Opens a writable whiteboard database (creating parent directories if needed) and applies
+/// WAL journaling, busy timeout and the idempotent v1 schema.
+pub fn open_board_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    migrate(bsqlite.Database.open_rw(path)?)?
+}
+
 /// Runs the pragmas and DDL against a borrowed connection.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd mcp-board wires the writer (SPEC 4.1); exercised by tests/board_cas_tests.blood
 priv fn apply_ddl(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
     db.exec("PRAGMA journal_mode = WAL")?
     db.exec("PRAGMA synchronous = NORMAL")?
+    db.exec("PRAGMA foreign_keys = ON")?
     db.set_busy_timeout(std.time.millis(5000))
     for stmt in ddl_statements() {
         db.exec(stmt)?

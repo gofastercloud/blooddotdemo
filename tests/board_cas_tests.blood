@@ -58,7 +58,7 @@ test "stale expected_rev is rejected and fresh rev commits" {
         let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "aa", metrics_json: "{}", verdict: "Ready", created_at_ms: 1 })
         let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "bb", metrics_json: "{}", verdict: "Ready", created_at_ms: 2 })
         let outcomes = drain(mut db, ch, Vec.new<WriteOutcome>())
-        assert outcomes[0] is .Committed { slot_id: _, new_rev: 2 }
+        assert outcomes[0] is .Committed { slot_id: _, new_rev: 2, slot_status: _ }
         assert outcomes[1] is .StaleRevision { slot_id: _, expected_rev: 1, actual_rev: 2 }
         assert cas_test_count(mut db, "SELECT COUNT(*) FROM receipts")? == 1
         assert cas_test_count(mut db, "SELECT rev FROM slots WHERE slot_id = 'Spec'")? == 2
@@ -79,5 +79,73 @@ test "oversized metrics_json is rejected without touching the slot" {
         let outcomes = drain(mut db, ch, Vec.new<WriteOutcome>())
         assert outcomes[0] is .Rejected { slot_id: _, reason: _ }
         assert cas_test_count(mut db, "SELECT rev FROM slots WHERE slot_id = 'Spec'")? == 1
+    }
+}
+
+test "verdicts advance Verified, Bounced and Failed slot states" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-states")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = open_board_rw(path)?
+        defer bsqlite.Database.close(move db)
+        cas_test_seed(mut db)
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 1, artifact_sha256: "aa", metrics_json: "{}", verdict: "Clean", created_at_ms: 1 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 2, artifact_sha256: "bb", metrics_json: "{}", verdict: "ParamTuned", created_at_ms: 2 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 3, artifact_sha256: "cc", metrics_json: "{}", verdict: "BounceSlot", created_at_ms: 3 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 4, artifact_sha256: "dd", metrics_json: "{}", verdict: "BounceSlot", created_at_ms: 4 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 5, artifact_sha256: "ee", metrics_json: "{}", verdict: "BounceSlot", created_at_ms: 5 })
+        let _ = submit(ch, WriteCmd.CommitReceipt { slot_id: "Spec", expected_rev: 6, artifact_sha256: "ff", metrics_json: "{}", verdict: "Bogus", created_at_ms: 6 })
+        let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+        match outs[0] { .Committed { slot_id: _, new_rev: 2, slot_status } => assert slot_status == "Verified", _ => assert false }
+        match outs[1] { .Committed { slot_id: _, new_rev: 3, slot_status } => assert slot_status == "Verified", _ => assert false }
+        match outs[2] { .Committed { slot_id: _, new_rev: 4, slot_status } => assert slot_status == "Bounced", _ => assert false }
+        match outs[3] { .Committed { slot_id: _, new_rev: 5, slot_status } => assert slot_status == "Bounced", _ => assert false }
+        match outs[4] { .Committed { slot_id: _, new_rev: 6, slot_status } => assert slot_status == "Failed", _ => assert false }
+        assert outs[5] is .Rejected { slot_id: _, reason: _ }
+        assert cas_test_count(mut db, "SELECT bounce_count FROM slots WHERE slot_id = 'Spec'")? == 3
+        assert cas_test_count(mut db, "SELECT rev FROM slots WHERE slot_id = 'Spec'")? == 6
+    }
+}
+
+test "open_board_ro reads WAL rows and rejects writes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-ro")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let rw = open_board_rw(path)?
+        cas_test_seed(mut rw)
+        bsqlite.Database.close(move rw)
+        let ro = open_board_ro(path)?
+        defer bsqlite.Database.close(move ro)
+        assert cas_test_count(mut ro, "SELECT COUNT(*) FROM slots WHERE slot_id = 'Spec'")? == 1
+        let wrote: Result<i64, bsqlite.Error> = try {
+            .Ok(ro.exec_params("INSERT INTO slots (slot_id, domain, owned_file, status) VALUES ('X', 'Spec', 'film/x.blood', 'Pending')", [])?)
+        } catch {
+            e => .Err(e),
+        }
+        assert wrote.is_err()
+    }
+}
+
+test "RegisterAsset persists cas_assets rows idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-asset")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = open_board_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".bdd/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".bdd/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
+        let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+        assert outs[0] is .AssetRegistered { sha256: _, rel_path: _ }
+        assert outs[1] is .AssetRegistered { sha256: _, rel_path: _ }
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets")? == 1
+        assert cas_test_count(mut db, "SELECT byte_size FROM cas_assets")? == 42
     }
 }

@@ -7,8 +7,14 @@
 /// so a planted entry never prevents the restore of a tampered file.
 namespace bdd.board
 
+/// Maximum byte size accepted when reading or writing a CAS asset blob (256 MiB).
+pub const CAS_MAX_BLOB_BYTES: u64 = 268435456
+
+/// Maximum byte size accepted when snapshotting or checking a `film/` source file (4 MiB).
+pub const FILM_MAX_FILE_BYTES: u64 = 4194304
+
 /// An immutable blob stored under `.bdd/cas/`.
-pub struct CasAsset { sha256: str, path: str }
+pub struct CasAsset { sha256: str, path: str, byte_size: u64 = 0 }
 
 /// One regular file captured before a worker ran: its path under `film/`, digest and CAS blob.
 pub struct SnapEntry { rel: str, sha256: str, cas_path: str }
@@ -20,8 +26,8 @@ pub struct Snapshot { entries: Vec<SnapEntry> }
 /// `restored` lists files rolled back from CAS; `failures` lists steps that could not be completed.
 pub struct ConfineReport { violations: Vec<str>, restored: Vec<str>, failures: Vec<str> }
 
-/// Relative paths found under `film/`: regular `files`, and `bad` entries (symlinks, other kinds, unreadable).
-priv struct Scan { files: Vec<str>, bad: Vec<str> }
+/// Relative paths found under `film/`: regular `files`, post-order `dirs`, and `bad` entries.
+priv struct Scan { files: Vec<str>, dirs: Vec<str>, bad: Vec<str> }
 
 /// Lowercase hex SHA-256 digest of `data`. Fails closed: an encoding error is an `Err`, never an empty digest.
 pub fn sha256_hex(data: [u8]) -> Result<str, str> {
@@ -40,11 +46,16 @@ pub fn sha256_hex(data: [u8]) -> Result<str, str> {
     }
 }
 
-/// Stores `data` as `<cas_dir>/<sha256>.<ext>`. An existing blob with the same digest is kept as is.
+/// Stores `data` atomically as `<cas_dir>/<sha256>.<ext>`. An existing regular blob with the
+/// matching digest is kept as is; a corrupt blob or planted symlink is replaced atomically.
 pub fn put_bytes(cas_dir: str, data: Vec<u8>, ext: str) -> Result<CasAsset, str> needs { std.sys.Fs } {
     if !is_plain_ext(ext) {
         return .Err("invalid CAS extension")
     }
+    if data.len() > CAS_MAX_BLOB_BYTES {
+        return .Err("CAS blob exceeds maximum size")
+    }
+    let size = data.len()
     let sha = match sha256_hex(data) {
         .Ok(h) => h,
         .Err(why) => return .Err(why),
@@ -52,21 +63,18 @@ pub fn put_bytes(cas_dir: str, data: Vec<u8>, ext: str) -> Result<CasAsset, str>
     let path = "${cas_dir}/${sha}.${ext}"
     try {
         std.sys.Fs.make_dir_all(cas_dir)?
-        let present = std.sys.Fs.exists(path) catch {
-            _ => false,
+        if !current_matches_bounded(path, sha, CAS_MAX_BLOB_BYTES) {
+            std.sys.Fs.write_atomic(path, data)?
         }
-        if !present {
-            std.sys.Fs.write(path, data)?
-        }
-        .Ok(CasAsset { sha256: sha, path: path })
+        .Ok(CasAsset { sha256: sha, path: path, byte_size: size })
     } catch {
         _ => .Err("CAS write failed: ${path}"),
     }
 }
 
-/// Copies the file at `src` into CAS and returns its immutable path and digest.
+/// Copies the regular file at `src` into CAS using a bounded `O_NOFOLLOW` read and atomic write.
 pub fn register(cas_dir: str, src: str, ext: str) -> Result<CasAsset, str> needs { std.sys.Fs } {
-    let data = read_file(src)?
+    let data = read_file_bounded(src, CAS_MAX_BLOB_BYTES)?
     put_bytes(cas_dir, data, ext)
 }
 
@@ -83,7 +91,7 @@ pub fn snapshot(film_dir: str, cas_dir: str) -> Result<Snapshot, str> needs { st
         if !is_safe_ext(ext) {
             return .Err("unsafe extension in film/ before worker: ${rel}")
         }
-        let data = read_file(join_rel(film_dir, rel))?
+        let data = read_file_bounded(join_rel(film_dir, rel), FILM_MAX_FILE_BYTES)?
         let asset = put_bytes(cas_dir, data, ext)?
         entries.push(SnapEntry { rel: rel.clone(), sha256: asset.sha256, cas_path: asset.path })
     }
@@ -92,8 +100,8 @@ pub fn snapshot(film_dir: str, cas_dir: str) -> Result<Snapshot, str> needs { st
 
 /// Enforces `owned` (relative to `film_dir`) as the only file a worker may change.
 ///
-/// Never aborts early: unsafe entries are removed and recorded, then every out-of-scope snapshot
-/// entry is restored from CAS if it was changed, replaced or deleted. `owned` may change freely.
+/// Never aborts early: unsafe entries, out-of-scope files and planted subdirectories are removed
+/// and recorded, then every out-of-scope snapshot entry is restored from CAS atomically.
 pub fn confine(film_dir: str, snap: Snapshot, owned: str) -> ConfineReport needs { std.sys.Fs } {
     let report = ConfineReport { violations: Vec.new(), restored: Vec.new(), failures: Vec.new() }
     let scan = scan_tree(film_dir)
@@ -105,6 +113,11 @@ pub fn confine(film_dir: str, snap: Snapshot, owned: str) -> ConfineReport needs
             continue
         }
         if !is_safe_ext(ext_of(rel)) || !in_snapshot(snap, rel) {
+            remove_planted(film_dir, rel, mut report)
+        }
+    }
+    for rel in scan.dirs {
+        if !is_dir_allowed(snap, owned, rel) {
             remove_planted(film_dir, rel, mut report)
         }
     }
@@ -183,12 +196,27 @@ priv fn in_snapshot(snap: Snapshot, rel: str) -> bool {
     false
 }
 
-/// Reads a whole file, mapping any filesystem error to a message.
-priv fn read_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+/// True when `dir_rel` is an ancestor directory of `owned` or some snapshot entry.
+priv fn is_dir_allowed(snap: Snapshot, owned: str, dir_rel: str) -> bool {
+    let prefix = "${dir_rel}/"
+    if owned.starts_with(prefix) {
+        return true
+    }
+    for e in snap.entries {
+        if e.rel.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads a regular file with `O_NOFOLLOW` and a strict upper byte bound.
+priv fn read_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     try {
-        .Ok(std.sys.Fs.read(path)?)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+        .Ok(std.bytes.Bytes.into_vec(move bytes))
     } catch {
-        _ => .Err("unreadable: ${path}"),
+        _ => .Err("unreadable or unsafe: ${path}"),
     }
 }
 
@@ -211,9 +239,9 @@ priv fn list_dir(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs }
     }
 }
 
-/// Walks all of `film/`, collecting regular files and bad entries. Never aborts.
+/// Walks all of `film/`, collecting regular files, post-order dirs and bad entries. Never aborts.
 priv fn scan_tree(film_dir: str) -> Scan needs { std.sys.Fs } {
-    let acc = Scan { files: Vec.new(), bad: Vec.new() }
+    let acc = Scan { files: Vec.new(), dirs: Vec.new(), bad: Vec.new() }
     scan_dir(film_dir, "", mut acc)
     acc
 }
@@ -230,46 +258,43 @@ priv fn scan_dir(film_dir: str, rel: str, mut acc: Scan) -> () needs { std.sys.F
     }
 }
 
-/// Classifies one child path: directories recurse, regular files are collected, the rest is bad.
+/// Classifies one child path: directories recurse post-order, regular files are collected, the rest is bad.
 priv fn scan_child(film_dir: str, rel: str, mut acc: Scan) -> () needs { std.sys.Fs } {
     match kind_of(join_rel(film_dir, rel)) {
         .None => acc.bad.push(rel.clone()),
-        .Some(.Dir) => scan_dir(film_dir, rel, mut acc),
+        .Some(.Dir) => {
+            scan_dir(film_dir, rel, mut acc)
+            acc.dirs.push(rel.clone())
+        }
         .Some(.File) => acc.files.push(rel.clone()),
         .Some(_) => acc.bad.push(rel.clone()),
     }
 }
 
-/// Removes an unsafe or out-of-scope path and records the violation.
+/// Removes an unsafe or out-of-scope file, symlink or directory tree and records the violation.
 priv fn remove_planted(film_dir: str, rel: str, mut report: ConfineReport) -> () needs { std.sys.Fs } {
     report.violations.push("planted or unsafe entry removed: ${rel}")
     try {
-        std.sys.Fs.remove(join_rel(film_dir, rel))?
+        std.sys.Fs.remove_tree(join_rel(film_dir, rel))?
     } catch {
         _ => report.failures.push("could not remove ${rel}"),
     }
 }
 
-/// True when `path` is a regular file (not a link) whose content digest is `sha`.
-priv fn current_matches(path: str, sha: str) -> bool needs { std.sys.Fs } {
-    match kind_of(path) {
-        .Some(.File) => {}
-        _ => return false,
-    }
-    try {
-        let data = std.sys.Fs.read(path)?
-        match sha256_hex(data) {
+/// True when `path` is a regular file (opened with `O_NOFOLLOW`, bounded) whose digest equals `sha`.
+priv fn current_matches_bounded(path: str, sha: str, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    match read_file_bounded(path, max_bytes) {
+        .Ok(data) => match sha256_hex(data) {
             .Ok(got) => got == sha,
             .Err(_) => false,
-        }
-    } catch {
-        _ => false,
+        },
+        .Err(_) => false,
     }
 }
 
 /// Reads a CAS blob and verifies its digest before it may be restored.
 priv fn read_blob(cas_path: str, sha: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
-    let data = read_file(cas_path)?
+    let data = read_file_bounded(cas_path, CAS_MAX_BLOB_BYTES)?
     let got = match sha256_hex(data) {
         .Ok(h) => h,
         .Err(why) => return .Err(why),
@@ -302,7 +327,7 @@ priv fn clear_non_file(film_dir: str, rel: str, mut report: ConfineReport) -> ()
 priv fn restore_entry(film_dir: str, e: SnapEntry, mut report: ConfineReport) -> () needs { std.sys.Fs } {
     let path = join_rel(film_dir, e.rel)
     clear_non_file(film_dir, e.rel, mut report)
-    if current_matches(path, e.sha256) {
+    if current_matches_bounded(path, e.sha256, FILM_MAX_FILE_BYTES) {
         return
     }
     let data = match read_blob(e.cas_path, e.sha256) {
@@ -315,7 +340,7 @@ priv fn restore_entry(film_dir: str, e: SnapEntry, mut report: ConfineReport) ->
     report.violations.push("out-of-scope change rolled back: ${e.rel}")
     try {
         std.sys.Fs.make_dir_all(join_rel(film_dir, dir_part(e.rel)))?
-        std.sys.Fs.write(path, data)?
+        std.sys.Fs.write_atomic(path, data)?
         report.restored.push(e.rel.clone())
     } catch {
         _ => report.failures.push("restore failed: ${e.rel}"),

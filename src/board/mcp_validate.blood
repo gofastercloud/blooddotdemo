@@ -10,6 +10,24 @@ priv const SLOT_ID_MAX_BYTES: u64 = 255
 /// Largest `board_bloodshot_catalog` result count.
 pub const CATALOG_LIMIT_MAX: i64 = 100
 
+/// Hard byte cap per stream for subprocess output captured by `bdd mcp-board` (8 KiB).
+pub const CMD_OUTPUT_MAX_BYTES: u64 = 8192
+
+/// Hard byte cap for the compact context returned by `board_get_lease` (8 KiB, SPEC.md §4.1).
+pub const LEASE_CONTEXT_MAX_BYTES: u64 = 8192
+
+/// Timeout for `./scripts/bloodshot catalog` (30 s).
+pub const CATALOG_TIMEOUT_NS: u64 = 30000000000
+
+/// Timeout for `./scripts/bloodshot verify` (120 s).
+pub const VERIFY_TIMEOUT_NS: u64 = 120000000000
+
+/// Longest demo slug accepted for `./scripts/bloodshot verify <slug>`.
+priv const SLUG_MAX_BYTES: u64 = 64
+
+/// Longest query text accepted for `./scripts/bloodshot catalog`.
+priv const QUERY_MAX_BYTES: u64 = 200
+
 /// True when `s` is a non-empty slot identifier of at most 255 bytes of `[A-Za-z0-9_.-]`.
 pub fn valid_slot_id(s: str) -> bool {
     if s.len() == 0 || s.len() > SLOT_ID_MAX_BYTES {
@@ -104,6 +122,141 @@ pub fn plain_ext_of(path: str) -> str {
         }
     }
     ext
+}
+
+/// True when `s` is a safe demo slug: 1..=64 bytes of `[A-Za-z0-9_-]`, never starting with `-`.
+pub fn valid_slug(s: str) -> bool {
+    if s.len() == 0 || s.len() > SLUG_MAX_BYTES || s.byte(0) == 45 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `q` is a non-empty catalog query of at most 200 bytes without leading `-` or controls.
+pub fn valid_catalog_query(q: str) -> bool {
+    if q.len() == 0 || q.len() > QUERY_MAX_BYTES || q.byte(0) == 45 {
+        return false
+    }
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` fits `METRICS_MAX_BYTES` and parses as valid JSON.
+pub fn valid_meta_json(s: str) -> bool {
+    if s.len() > METRICS_MAX_BYTES {
+        return false
+    }
+    try {
+        let _ = std.json.Value.parse(s)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Encodes `s` as a JSON string literal with full escaping.
+pub fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+/// Decodes at most `max_bytes` of `bytes` as UTF-8, replacing any truncated or invalid tail.
+pub fn bytes_to_capped_str(bytes: [u8], max_bytes: u64) -> str {
+    let take = if bytes.len() > max_bytes { max_bytes } else { bytes.len() }
+    std.text.from_utf8_lossy(bytes[0..take])
+}
+
+/// Formats one 5-field compact receipt JSON object (SPEC.md §4.1).
+pub fn format_receipt_json(shot_id: str, domain: str, artifact_sha256: str, metrics_json: str, verdict: str) -> str {
+    "{\"shot_id\":${json_str(shot_id)},\"domain\":${json_str(domain)},\"artifact_sha256\":${json_str(artifact_sha256)},\"metrics_json\":${json_str(metrics_json)},\"verdict\":${json_str(verdict)}}"
+}
+
+/// Formats one shot row as a compact JSON object for `board_get_lease`.
+pub fn format_shot_json(shot_id: str, ordinal: i64, start_frame: i64, end_frame: i64, shot_kind: str, ui_route: str, narration: str, visual: str, camera: str, rev: i64) -> str {
+    "{\"shot_id\":${json_str(shot_id)},\"ordinal\":${ordinal},\"start_frame\":${start_frame},\"end_frame\":${end_frame},\"shot_kind\":${json_str(shot_kind)},\"ui_route\":${json_str(ui_route)},\"narration_script\":${json_str(narration)},\"visual_brief\":${json_str(visual)},\"camera_brief\":${json_str(camera)},\"rev\":${rev}}"
+}
+
+/// Parses the JSON object of tool arguments.
+pub fn parse_args(args: str) -> Result<std.json.Value, str> {
+    try {
+        .Ok(std.json.Value.parse(args)?)
+    } catch {
+        _ => .Err("arguments must be a JSON object"),
+    }
+}
+
+/// A required string argument.
+pub fn arg_str(obj: std.json.Value, key: str) -> Result<str, str> {
+    try {
+        let v = obj.get(key)?
+        match v.as_str() {
+            .Some(s) => .Ok(s.clone()),
+            .None => .Err("${key} must be a string"),
+        }
+    } catch {
+        _ => .Err("missing argument: ${key}"),
+    }
+}
+
+/// An optional string argument, returning `fallback` when absent.
+pub fn arg_opt_str(obj: std.json.Value, key: str, fallback: str) -> Result<str, str> {
+    let v = obj.get(key) catch {
+        _ => return .Ok(fallback.clone()),
+    }
+    match v.as_str() {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err("${key} must be a string"),
+    }
+}
+
+/// A required integer argument.
+pub fn arg_i64(obj: std.json.Value, key: str) -> Result<i64, str> {
+    try {
+        let v = obj.get(key)?
+        match v.as_i64() {
+            .Some(n) => .Ok(n),
+            .None => .Err("${key} must be an integer"),
+        }
+    } catch {
+        _ => .Err("missing argument: ${key}"),
+    }
+}
+
+/// Absolute path of `local`, which must end up inside `project` and contain no `..` segment.
+pub fn resolve_in_project(project: str, local: str) -> Result<str, str> {
+    let abs = if local.starts_with("/") { local.clone() } else { "${project}/${local}" }
+    if !abs.starts_with("${project}/") || has_dot_dot(abs) {
+        return .Err("local_path must stay inside the project")
+    }
+    .Ok(abs.clone())
+}
+
+/// True when some segment of `path` is `..`.
+priv fn has_dot_dot(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `kind` is a directory.
+pub fn is_dir_kind(kind: std.sys.FileKind) -> bool {
+    match kind {
+        .Dir => true,
+        _ => false,
+    }
 }
 
 /// Slot identifiers allow ASCII letters, digits, `_`, `.` and `-`.

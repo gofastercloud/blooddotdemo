@@ -4,7 +4,7 @@
 namespace bdd.board
 
 /// Creates `<root>/film`, `<root>/.bdd/cas` and a fresh, migrated whiteboard with one slot.
-priv fn mt_project(root: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+priv fn mt_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all("${root}/film")?
     std.sys.Fs.make_dir_all("${root}/.bdd/cas")?
     let db = migrate(bsqlite.Database.open_rw("${root}/.bdd/whiteboard.db")?)?
@@ -140,7 +140,7 @@ priv fn mt_sha_of(text: str) -> str {
     }
 }
 
-test "a fresh project opens an empty whiteboard and reports the missing slot" {
+test "a fresh project reports the missing slot without creating .bdd" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("mcp-fresh")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -148,6 +148,113 @@ test "a fresh project opens an empty whiteboard and reports the missing slot" {
         let r = dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
         assert mt_failed(r)
         assert mt_text(r).contains("unknown slot")
+        assert !(std.sys.Fs.exists("${root}/.bdd") catch { _ => false })
+    }
+}
+
+test "validators guard slugs, catalog queries, meta_json and capped output" {
+    assert valid_slug("wasmshark_demo-1")
+    assert !valid_slug("-bad")
+    assert !valid_slug("../escape")
+    assert valid_catalog_query("Camera3D.photograph")
+    assert !valid_catalog_query("--flag")
+    assert valid_meta_json("{\"w\":1920}")
+    assert !valid_meta_json("{not json")
+    assert !valid_meta_json(std.text.repeat("x", METRICS_MAX_BYTES + 1))
+    assert bytes_to_capped_str(std.bytes.of_str("abcdef"), 4) == "abcd"
+}
+
+test "register_asset persists cas_assets row and rejects invalid meta_json" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mcp-asset-db")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        mt_project(root)?
+        std.sys.write_text("${root}/film/still.png", "pixels")?
+        assert mt_failed(dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\",\"meta_json\":\"{bad\"}"))
+        let r = dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\",\"meta_json\":\"{\\\"w\\\":1920}\"}")
+        assert !mt_failed(r)
+        let db = open_board_ro("${root}/.bdd/whiteboard.db")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT kind, rel_path, byte_size, meta_json FROM cas_assets")?
+        assert rows.len() == 1
+        assert row_text(rows, 0, 0) == "StillPng"
+        assert row_text(rows, 0, 1).starts_with(".bdd/cas/")
+        assert row_int(rows, 0, 2) == 6
+        assert row_text(rows, 0, 3) == "{\"w\":1920}"
+    }
+}
+
+test "get_lease returns shots and only latest 5-field receipts per slot" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mcp-lease-ctx")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        mt_project(root)?
+        {
+            let db = open_board_rw("${root}/.bdd/whiteboard.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('demo_a', 'p', 'http://localhost', 1800, 1)")?
+            let _ = db.exec("INSERT INTO shots (shot_id, ordinal, start_frame, end_frame, shot_kind, ui_route, narration_script, visual_brief, camera_brief) VALUES ('S01', 1, 0, 300, 'Hero3DStaticScreen', '/', 'hi', 'v', 'c')")?
+            let _ = db.exec("INSERT INTO receipts (slot_id, shot_id, domain, artifact_sha256, metrics_json, verdict, created_at_ms) VALUES ('Spec', 'S01', 'Spec', 'old_sha', '{}', 'Ready', 1)")?
+            let _ = db.exec("INSERT INTO receipts (slot_id, shot_id, domain, artifact_sha256, metrics_json, verdict, created_at_ms) VALUES ('Spec', 'S01', 'Spec', 'new_sha', '{\"ok\":true}', 'Clean', 2)")?
+        }
+        let r = dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
+        assert !mt_failed(r)
+        let text = mt_text(r)
+        assert text.contains("\"shots\":[{")
+        assert text.contains("\"shot_id\":\"S01\"")
+        assert text.contains("\"artifact_sha256\":\"new_sha\"")
+        assert text.contains("\"verdict\":\"Clean\"")
+        assert !text.contains("old_sha")
+        assert text.len() <= LEASE_CONTEXT_MAX_BYTES
+    }
+}
+
+test "commit_receipt rejects unregistered disk blob and advances Verified/Bounced states" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mcp-commit-states")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        mt_project(root)?
+        let sha = mt_sha_of("ghost")
+        std.sys.write_text("${root}/.bdd/cas/${sha}.png", "ghost")?
+        let ghost_args = "{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"${sha}\",\"metrics_json\":\"{}\",\"verdict\":\"Ready\"}"
+        assert mt_failed(dispatch(root, "board_commit_receipt", ghost_args))
+        std.sys.write_text("${root}/film/still.png", "pixels")?
+        assert !mt_failed(dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}"))
+        let psha = mt_sha_of("pixels")
+        let clean = dispatch(root, "board_commit_receipt", "{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"${psha}\",\"metrics_json\":\"{}\",\"verdict\":\"Clean\"}")
+        assert !mt_failed(clean)
+        assert mt_text(clean).contains("\"slot_status\":\"Verified\"")
+        let bounce = dispatch(root, "board_commit_receipt", "{\"slot_id\":\"Spec\",\"expected_rev\":2,\"artifact_sha256\":\"${psha}\",\"metrics_json\":\"{}\",\"verdict\":\"BounceSlot\"}")
+        assert !mt_failed(bounce)
+        assert mt_text(bounce).contains("\"slot_status\":\"Bounced\"")
+    }
+}
+
+test "check_module runs ./scripts/bloodshot verify with slug and <=8KiB caps" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mcp-verify")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        mt_project(root)?
+        {
+            let db = open_board_rw("${root}/.bdd/whiteboard.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('my_demo', 'p', 'http://localhost', 1800, 1)")?
+        }
+        std.sys.Fs.make_dir_all("${root}/scripts")?
+        let script = "${root}/scripts/bloodshot"
+        std.sys.write_text(script, "#!/bin/sh\necho \"args:$1:$2\"\n")?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", script]))?
+        let r = dispatch(root, "board_check_module", "{\"slot_id\":\"Spec\"}")
+        assert !mt_failed(r)
+        let text = mt_text(r)
+        assert text.contains("\"demo_slug\":\"my_demo\"")
+        assert text.contains("\"exit_code\":0")
+        assert text.contains("args:verify:my_demo")
+        assert text.contains("\"timed_out\":false")
     }
 }
 

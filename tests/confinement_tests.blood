@@ -305,3 +305,85 @@ test "directory planted at the owned path is removed and out-of-scope file still
         assert report.failures.len() == 0
     }
 }
+
+test "empty and nested planted subdirectories are removed completely" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("confine-subdirs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        conf_seed(film)?
+        let snap = conf_snap(film, cas)
+        std.sys.Fs.make_dir_all("${film}/empty_dir")?
+        std.sys.Fs.make_dir_all("${film}/nested/deep")?
+        conf_put("${film}/nested/deep/junk.blood", "junk")?
+        let report = confine(film, snap, "owned.blood")
+        assert conf_absent("${film}/empty_dir")
+        assert conf_absent("${film}/nested/deep/junk.blood")
+        assert conf_absent("${film}/nested/deep")
+        assert conf_absent("${film}/nested")
+        assert report.violations.len() >= 3
+        assert report.failures.len() == 0
+    }
+}
+
+test "allowed parent directory of a snapshot file is preserved while sibling subdir is removed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("confine-keep-parent")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let cas = "${dir.path()}/.bdd/cas"
+        std.sys.Fs.make_dir_all("${film}/sub")?
+        conf_put("${film}/sub/keep.blood", "keep")?
+        conf_put("${film}/owned.blood", "owned")?
+        let snap = conf_snap(film, cas)
+        std.sys.Fs.make_dir_all("${film}/sub/planted")?
+        let report = confine(film, snap, "owned.blood")
+        assert conf_is_regular("${film}/sub/keep.blood")
+        assert conf_absent("${film}/sub/planted")
+        assert report.violations.len() == 1
+        assert report.failures.len() == 0
+    }
+}
+
+test "register refuses a trailing symlink with O_NOFOLLOW and records byte_size for regular files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("confine-nofollow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cas = "${dir.path()}/.bdd/cas"
+        let target = "${dir.path()}/secret.txt"
+        let link = "${dir.path()}/link.txt"
+        conf_put(target, "secret")?
+        std.sys.Fs.symlink(target, link)?
+        assert register(cas, link, "txt") is .Err(_)
+        let ok = register(cas, target, "txt")
+        match ok {
+            .Ok(a) => assert a.byte_size == 6,
+            .Err(why) => std.test.fail_msg(why),
+        }
+    }
+}
+
+test "put_bytes atomically replaces a symlink planted at the CAS blob path" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("confine-atomic-cas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cas = "${dir.path()}/.bdd/cas"
+        let outside = "${dir.path()}/outside.txt"
+        conf_put(outside, "untouched")?
+        std.sys.Fs.make_dir_all(cas)?
+        let sha = match sha256_hex(std.bytes.of_str("payload")) {
+            .Ok(h) => h,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                ""
+            }
+        }
+        let dest = "${cas}/${sha}.blood"
+        std.sys.Fs.symlink(outside, dest)?
+        let asset = conf_cas(cas, "payload", "blood")
+        assert conf_is_regular(asset.path)
+        assert std.sys.Fs.read_text(asset.path)? == "payload"
+        assert std.sys.Fs.read_text(outside)? == "untouched"
+    }
+}
