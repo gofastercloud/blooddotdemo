@@ -1,0 +1,243 @@
+/// Deterministic static pre-lint for generated Bloodshot `film/*.blood` modules.
+///
+/// Catches structural craft defects before `./scripts/bloodshot verify` or any MetalRT render:
+///   - `Smoothstep` / `smootherstep` / `smoother(` easing on camera or spatial moves.
+///   - Default flat-plastic `roughness: 0.55` on OpenPBR materials.
+///   - Missing `CinemaGrade` / AgX grading in `film/main.blood`.
+///   - Raw un-beveled `Mesh3D.box` / `Mesh3D.cube` calls lacking bevel or creased normals.
+/// Pure functions run without filesystem or clock access; `prelint_film_dir` refuses symlinks.
+namespace bdd.pipeline
+
+/// Maximum bytes read from a single `film/*.blood` file during pre-lint (1 MiB).
+pub const PRELINT_MAX_FILE_BYTES: u64 = 1048576
+/// Maximum findings retained from a single pre-lint pass.
+pub const PRELINT_MAX_FINDINGS: u64 = 128
+/// Defect kinds emitted by the static pre-lint (routed via `owner_slot_for_defect`).
+pub const PRELINT_SMOOTHSTEP_KIND: str = "prelint_smoothstep_camera"
+pub const PRELINT_ROUGHNESS_KIND: str = "prelint_default_roughness"
+pub const PRELINT_MISSING_GRADE_KIND: str = "prelint_missing_cinemagrade"
+pub const PRELINT_UNBEVELED_BOX_KIND: str = "prelint_unbeveled_box"
+
+/// One static pre-lint finding located at a 1-based source line.
+pub struct PrelintFinding { pub file: str, pub line: u64, pub kind: str, pub detail: str }
+/// Aggregate result of scanning zero or more `film/*.blood` files.
+pub struct PrelintReport { pub ok: bool, pub files_scanned: u64, pub findings: Vec<PrelintFinding> }
+
+/// Scans one `.blood` source buffer for Bloodshot craft violations.
+pub fn prelint_source(file_name: str, src: str) -> Vec<PrelintFinding> {
+    let raw_lines = src.lines()
+    let stripped: Vec<str> = Vec.with_capacity(raw_lines.len())
+    for line in raw_lines {
+        stripped.push(strip_comment_and_strings(line))
+    }
+    let findings: Vec<PrelintFinding> = Vec.new()
+    for i in 0..stripped.len() {
+        if findings.len() >= PRELINT_MAX_FINDINGS { break }
+        let line_no = i + 1
+        let code = stripped[i]
+        if has_smoothstep(code) {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_SMOOTHSTEP_KIND.clone(), detail: "Smoothstep/smoother easing forbidden on camera moves; use Ease.Bezier or cyclic trig orbit" })
+        }
+        if has_default_roughness(code) {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_ROUGHNESS_KIND.clone(), detail: "default flat-plastic roughness 0.55; set explicit OpenPBR roughness" })
+        }
+        if has_raw_box_call(code) && !window_has_bevel(stripped, i) {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_UNBEVELED_BOX_KIND.clone(), detail: "raw un-beveled Mesh3D box/cube; apply Mesh3D.beveled or creased_normals" })
+        }
+    }
+    if is_main_module(file_name) && findings.len() < PRELINT_MAX_FINDINGS {
+        check_cinema_grade(file_name, stripped, mut findings)
+    }
+    findings
+}
+
+/// Scans an explicit list of `(path, source)` pairs deterministically.
+pub fn prelint_files(files: [(str, str)]) -> PrelintReport {
+    let findings: Vec<PrelintFinding> = Vec.new()
+    for (path, src) in files {
+        if findings.len() >= PRELINT_MAX_FINDINGS { break }
+        let item_findings = prelint_source(path, src)
+        for f in item_findings {
+            if findings.len() >= PRELINT_MAX_FINDINGS { break }
+            findings.push(PrelintFinding { file: f.file.clone(), line: f.line, kind: f.kind.clone(), detail: f.detail.clone() })
+        }
+    }
+    PrelintReport { ok: findings.len() == 0, files_scanned: files.len(), findings: findings }
+}
+
+/// Converts pre-lint findings into Tier 1 `LintDefect` records.
+/// `frame` is always `-1` because a source line number is not a film frame index; file and line
+/// are included in `detail` instead.
+pub fn prelint_to_lint_defects(findings: [PrelintFinding]) -> Vec<LintDefect> {
+    let out: Vec<LintDefect> = Vec.with_capacity(findings.len())
+    for f in findings {
+        out.push(LintDefect { frame: -1, time_ns: -1, kind: f.kind.clone(), detail: "${f.file}:${f.line}: ${f.detail}" })
+    }
+    out
+}
+
+/// Scans all regular `.blood` files under `<project_dir>/film` in sorted filename order.
+/// Returns a clean empty report when `film/` does not exist yet; refuses symlinks and oversize files.
+pub fn prelint_film_dir(project_dir: str) -> Result<PrelintReport, str> needs { std.sys.Fs } {
+    let film_dir = "${project_dir}/film"
+    let entries = try { std.sys.Fs.list(film_dir)? } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(PrelintReport { ok: true, files_scanned: 0, findings: Vec.new() }),
+        _ => return .Err("cannot list film directory: ${film_dir}"),
+    }
+    let names: Vec<str> = Vec.new()
+    for e in entries {
+        if e.name.ends_with(".blood") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let files: Vec<(str, str)> = Vec.with_capacity(names.len())
+    for name in names {
+        let full = "${film_dir}/${name}"
+        let src = read_regular_film_file(full)?
+        files.push(("film/${name}", src))
+    }
+    .Ok(prelint_files(files))
+}
+
+priv fn read_regular_film_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open film source file: ${path}"),
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => { std.sys.Fs.close_quiet(move fd); return .Err("cannot stat film source file: ${path}") }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("refusing non-regular film source file: ${path}")
+    }
+    if st.len > PRELINT_MAX_FILE_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("film source file exceeds ${PRELINT_MAX_FILE_BYTES} bytes: ${path}")
+    }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    let off: u64 = 0
+    let err_msg = ""
+    loop {
+        let n = std.sys.Fs.read_at(fd, off, PRELINT_MAX_FILE_BYTES - off + 1, mut buf) catch {
+            std.sys.IoError { kind: _, path: _ } => { err_msg = "failed reading film source file: ${path}"; break },
+        }
+        if n == 0 { break }
+        off += n
+        if off > PRELINT_MAX_FILE_BYTES { err_msg = "film source file exceeds ${PRELINT_MAX_FILE_BYTES} bytes: ${path}"; break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if err_msg.len() > 0 { return .Err(err_msg) }
+    try { .Ok(buf.to_str()?) } catch { _ => .Err("film source file is not valid UTF-8: ${path}") }
+}
+
+priv fn is_main_module(file_name: str) -> bool {
+    file_name == "main.blood" || file_name.ends_with("/main.blood")
+}
+
+priv fn check_cinema_grade(file_name: str, stripped: [str], mut findings: Vec<PrelintFinding>) {
+    let has_grade = false
+    let has_agx = false
+    for line in stripped {
+        if line.contains("CinemaGrade") { has_grade = true }
+        let low = ascii_lower(line)
+        if low.contains("agx") || low.contains("studio_neutral") || low.contains("apple_dark") { has_agx = true }
+    }
+    if !has_grade {
+        findings.push(PrelintFinding { file: file_name.clone(), line: 1, kind: PRELINT_MISSING_GRADE_KIND.clone(), detail: "missing CinemaGrade/AgX grade pass in main film module" })
+    } else if !has_agx {
+        findings.push(PrelintFinding { file: file_name.clone(), line: 1, kind: PRELINT_MISSING_GRADE_KIND.clone(), detail: "CinemaGrade present without AgX preset (studio_neutral/apple_dark) or agx_ocio" })
+    }
+}
+
+priv fn has_smoothstep(code: str) -> bool {
+    let low = ascii_lower(code)
+    has_ident_token(low, "smoothstep") || has_ident_token(low, "smootherstep") || low.contains("smoother(")
+}
+
+priv fn has_default_roughness(code: str) -> bool {
+    let low = ascii_lower(code)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let hit = low.find_from("roughness", pos) catch { NotFound => return false }
+        let idx = hit + 9
+        let sep = skip_spaces(low, idx)
+        if sep < low.len() && (low.byte(sep) == 58 || low.byte(sep) == 61) {
+            let val = skip_spaces(low, sep + 1)
+            if is_exact_055(low, val) { return true }
+        }
+        pos = idx
+    }
+    false
+}
+
+priv fn is_exact_055(s: str, start: u64) -> bool {
+    if start + 4 > s.len() { return false }
+    if s[start..start + 4] != "0.55" { return false }
+    let i = start + 4
+    while i < s.len() && s.byte(i) == 48 { i += 1 }
+    if i >= s.len() { return true }
+    !is_ascii_digit(s.byte(i))
+}
+
+priv fn has_raw_box_call(code: str) -> bool {
+    code.contains("Mesh3D.box(") || code.contains("Mesh3D::box(") || code.contains("Mesh3D.cube(") || code.contains("Mesh3D::cube(")
+}
+
+priv fn window_has_bevel(stripped: [str], idx: u64) -> bool {
+    let end = if idx + 3 < stripped.len() { idx + 3 } else { stripped.len() }
+    for j in idx..end {
+        let low = ascii_lower(stripped[j])
+        if low.contains("bevel") || low.contains("creased_normals") { return true }
+    }
+    false
+}
+
+priv fn has_ident_token(text: str, tok: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let hit = text.find_from(tok, pos) catch { NotFound => return false }
+        let left_ok = hit == 0 || !is_ident_byte(text.byte(hit - 1))
+        let after = hit + tok.len()
+        let right_ok = after >= text.len() || !is_ident_byte(text.byte(after))
+        if left_ok && right_ok { return true }
+        pos = after
+    }
+    false
+}
+
+priv fn strip_comment_and_strings(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_str {
+            if esc { esc = false } else if b == 92 { esc = true } else if b == 34 { in_str = false; out.push_byte(34) }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 { break }
+        if b == 34 { in_str = true; out.push_byte(34); i += 1; continue }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => line.clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+priv fn skip_spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_ident_byte(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }

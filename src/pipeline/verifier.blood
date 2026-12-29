@@ -1,41 +1,29 @@
 /// Wave 4 three-tier verifier and Parameter-First Visual Critic gate (SPEC.md §8, ADR-002).
 ///
 /// Enforces the ratchet before any operator-triggered MetalRT final render:
-///   - Tier 1: `./scripts/bloodshot verify <slug>` and `./target/<slug> --lint --json` (0 defects).
-///   - Tier 2: low-SPP keyframe stills (`--stills`), contact sheet (`./scripts/bloodshot sheet`),
-///     and 3D surface ray probes (`--pick x,y --at f<frame> --json`).
-///   - Tier 3: Parameter-First Visual Critic (`--params-json` override promoted atomically only
-///     after a verification still passes) before bounded (`<= 2`) targeted slot bounces.
+///   - Tier 1: static pre-lint (`prelint_film_dir`), `bloodshot verify`, and `--lint --json`.
+///   - Tier 2: low-SPP stills, contact sheet, image probe, CPU scout, and multi-point `--pick`.
+///   - Tier 3: Parameter-First Visual Critic override promotion and bounded (`<= 2`) slot bounces.
 /// Pure parsers and command builders take values directly so unit tests never spawn or sleep.
 namespace bdd.pipeline
 
-/// Relative path to the isolated Bloodshot 0.0.23 wrapper script inside the project workspace.
 pub const BLOODSHOT_SCRIPT: str = "./scripts/bloodshot"
-/// Directory receiving Tier 2 keyframe stills, relative to the project root.
 pub const STILLS_DIR: str = ".cutaway/stills"
-/// Scratch directory for Tier 3 candidate override verification stills.
 pub const STILLS_VERIFY_TMP_DIR: str = ".cutaway/stills-verify-tmp"
-/// Path to the assembled Tier 2 contact sheet, relative to the project root.
 pub const CONTACT_SHEET_PATH: str = ".cutaway/stills/contact_sheet.png"
-/// Path to promoted, verified Critic parameter overrides, relative to the project root.
 pub const PARAMS_OVERRIDE_PATH: str = ".cutaway/params.override.json"
-/// Staging path written and verified before atomic promotion to `PARAMS_OVERRIDE_PATH`.
 pub const PARAMS_OVERRIDE_TMP_PATH: str = ".cutaway/params.override.tmp.json"
-/// Default Tier 2 keyframe sample count (ADR-002: `BLOODSHOT_SPP=8`).
 pub const DEFAULT_STILL_SPP: u64 = 8
-/// Default Tier 2 keyframe still dimensions, in pixels.
 pub const DEFAULT_STILL_WIDTH: u64 = 640
 pub const DEFAULT_STILL_HEIGHT: u64 = 360
-/// Default centre-screen coordinates for 3D `--pick` ray probes (1920x1080 space).
 pub const DEFAULT_PICK_X: u64 = 960
 pub const DEFAULT_PICK_Y: u64 = 540
-/// Maximum targeted slot bounces before a slot fails (matches `bdd.board.MAX_BOUNCES`).
+pub const PICK_OFFSET_X: u64 = 240
+pub const PICK_OFFSET_Y: u64 = 135
+pub const MAX_PROBE_CLIP_RATIO: f64 = 0.25
 pub const MAX_SLOT_BOUNCES: i64 = 2
-/// Maximum byte size accepted for `.cutaway/params.override.json` (8 KiB).
 pub const OVERRIDE_MAX_BYTES: u64 = 8192
-/// Output capture ceiling for verifier subprocess calls (64 KiB).
 pub const VERIFIER_MAX_OUTPUT_BYTES: u64 = 65536
-/// Subprocess timeouts in nanoseconds (verify/stills 120 s, lint 60 s, pick 30 s).
 pub const VERIFY_TIMEOUT_NS: u64 = 120000000000
 pub const LINT_TIMEOUT_NS: u64 = 60000000000
 pub const STILL_TIMEOUT_NS: u64 = 120000000000
@@ -43,15 +31,24 @@ pub const PICK_TIMEOUT_NS: u64 = 30000000000
 
 /// Configuration for one Wave 4 verification pass.
 pub struct VerifierConfig { pub project_dir: str, pub demo_slug: str, pub spp: u64, pub width: u64, pub height: u64, pub pick_x: u64, pub pick_y: u64 }
-/// Keyframe specification for a single shot (two stills: midpoint + hero settle frame).
+/// Keyframe specification for a single shot (midpoint + hero settle frame).
 pub struct ShotFrameSpec { pub shot_id: str, pub mid_frame: u64, pub hero_frame: u64, pub is_3d: bool }
-/// One structured defect emitted by `./target/<slug> --lint --json`.
+/// One structured defect emitted by static pre-lint or `./target/<slug> --lint --json`.
 pub struct LintDefect { pub frame: i64, pub time_ns: i64, pub kind: str, pub detail: str }
+/// Screen-space coordinates (1920x1080 space) for one `--pick` ray probe.
+@derive(Copy)
+pub struct PickPoint { pub x: u64, pub y: u64 }
 /// Parsed result of a 3D surface ray probe (`--pick x,y --at f<frame> --json`).
 pub struct PickProbe { pub shot_id: str, pub frame: u64, pub x: u64, pub y: u64, pub hit_target: str, pub normal: str, pub roughness: f64, pub key_light_share: f64 }
-/// Result of Tier 1 (`./scripts/bloodshot verify` + `--lint --json`).
+/// Parsed result of `./scripts/bloodshot scout <slug> --at f<frame> --json`.
+pub struct ScoutReport { pub ok: bool, pub subject_count: u64, pub summary: str }
+/// Parsed result of `./scripts/bloodshot probe <image> --json`.
+pub struct ImageProbe { pub ok: bool, pub path: str, pub width: u64, pub height: u64, pub mean_luma: f64, pub clip_ratio: f64 }
+/// Parsed result of `./scripts/bloodshot qa <media> --dialogue --sync --flicker --json`.
+pub struct QaChecksReport { pub ok: bool, pub dialogue_ok: bool, pub sync_ok: bool, pub flicker_ok: bool, pub detail: str }
+/// Result of Tier 1 (static pre-lint + `./scripts/bloodshot verify` + `--lint --json`).
 pub struct Tier1Report { pub ok: bool, pub defects: Vec<LintDefect>, pub bounce_slot: str }
-/// Result of Tier 2 (`--stills` + `bloodshot sheet` + 3D `--pick` probes).
+/// Result of Tier 2 (`--stills`, `sheet`, image probe, `scout`, and multi-point `--pick`).
 pub struct Tier2Report { pub ok: bool, pub stills_dir: str, pub contact_sheet: str, pub probes: Vec<PickProbe>, pub failed_probe: str }
 
 /// Parsed Tier 3 Visual Critic decision (SPEC.md §8).
@@ -73,19 +70,15 @@ pub fn default_config(project_dir: str, demo_slug: str) -> VerifierConfig {
     VerifierConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), spp: DEFAULT_STILL_SPP, width: DEFAULT_STILL_WIDTH, height: DEFAULT_STILL_HEIGHT, pick_x: DEFAULT_PICK_X, pick_y: DEFAULT_PICK_Y }
 }
 
-/// Relative path to the compiled film binary `./target/<demo_slug>` after slug validation.
+/// Relative path to `./target/<demo_slug>` after slug validation.
 pub fn target_binary_path(demo_slug: str) -> Result<str, str> {
-    if !bdd.board.valid_slug(demo_slug) {
-        return .Err("invalid demo_slug for verifier: ${demo_slug}")
-    }
+    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verifier: ${demo_slug}") }
     .Ok("./target/${demo_slug}")
 }
 
 /// Builds the Tier 1 `./scripts/bloodshot verify <slug>` command.
 pub fn bloodshot_verify_cmd(project_dir: str, demo_slug: str) -> Result<std.sys.Command, str> {
-    if !bdd.board.valid_slug(demo_slug) {
-        return .Err("invalid demo_slug for verify: ${demo_slug}")
-    }
+    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verify: ${demo_slug}") }
     .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "verify", demo_slug.clone()], VERIFY_TIMEOUT_NS))
 }
 
@@ -94,13 +87,29 @@ pub fn lint_cmd(project_dir: str, demo_slug: str) -> Result<std.sys.Command, str
     target_cmd(project_dir, demo_slug, ["--lint", "--json"], LINT_TIMEOUT_NS)
 }
 
+/// Builds `./scripts/bloodshot scout <slug> --at f<frame> --json`.
+pub fn scout_cmd(project_dir: str, demo_slug: str, frame: u64) -> Result<std.sys.Command, str> {
+    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for scout: ${demo_slug}") }
+    .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "scout", demo_slug.clone(), "--at", "f${frame}", "--json"], VERIFY_TIMEOUT_NS))
+}
+
+/// Builds `./scripts/bloodshot probe <image_path> --json`.
+pub fn image_probe_cmd(project_dir: str, image_path: str) -> Result<std.sys.Command, str> {
+    if !valid_output_path(image_path) { return .Err("invalid image path for probe: ${image_path}") }
+    .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "probe", image_path.clone(), "--json"], PICK_TIMEOUT_NS))
+}
+
+/// Builds `./scripts/bloodshot qa <media_path> --dialogue --sync --flicker --json`.
+pub fn qa_checks_cmd(project_dir: str, media_path: str) -> Result<std.sys.Command, str> {
+    if !valid_output_path(media_path) { return .Err("invalid media path for qa checks: ${media_path}") }
+    .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "qa", media_path.clone(), "--dialogue", "--sync", "--flicker", "--json"], VERIFY_TIMEOUT_NS))
+}
+
 /// Formats `shots` as a comma-separated frame list (`f30,f90,...`) for `--stills --at`.
 pub fn format_frame_list(shots: [ShotFrameSpec]) -> str {
     let out = ""
     for i in 0..shots.len() {
-        if i > 0 {
-            out.push(",")
-        }
+        if i > 0 { out.push(",") }
         out.push("f${shots[i].mid_frame},f${shots[i].hero_frame}")
     }
     out
@@ -108,17 +117,9 @@ pub fn format_frame_list(shots: [ShotFrameSpec]) -> str {
 
 /// Builds the Tier 2 `--stills` command (with optional `--params-json` override path).
 pub fn stills_cmd(config: VerifierConfig, shots: [ShotFrameSpec], out_dir: str, params_path: str) -> Result<std.sys.Command, str> {
-    if shots.len() == 0 {
-        return .Err("at least one shot is required for --stills")
-    }
-    if config.spp == 0 || config.width == 0 || config.height == 0 {
-        return .Err("still spp and dimensions must be positive")
-    }
-    let args = Vec.new()
-    args.push("--stills")
-    args.push(out_dir.clone())
-    args.push("--at")
-    args.push(format_frame_list(shots))
+    if shots.len() == 0 { return .Err("at least one shot is required for --stills") }
+    if config.spp == 0 || config.width == 0 || config.height == 0 { return .Err("still spp and dimensions must be positive") }
+    let args: Vec<str> = ["--stills", out_dir.clone(), "--at", format_frame_list(shots)]
     if params_path.len() > 0 {
         args.push("--params-json")
         args.push(params_path.clone())
@@ -132,55 +133,52 @@ pub fn sheet_cmd(project_dir: str, stills_dir: str, out_path: str) -> std.sys.Co
     make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "sheet", stills_dir.clone(), out_path.clone()], STILL_TIMEOUT_NS)
 }
 
-/// Builds a Tier 2 3D ray-probe command (`--pick x,y --at f<frame> --json`).
+/// Returns five deterministic `--pick` points: centre followed by four inset corners.
+pub fn default_pick_points(config: VerifierConfig) -> Vec<PickPoint> {
+    let lx = if config.pick_x > PICK_OFFSET_X { config.pick_x - PICK_OFFSET_X } else { 0 }
+    let ly = if config.pick_y > PICK_OFFSET_Y { config.pick_y - PICK_OFFSET_Y } else { 0 }
+    [PickPoint { x: config.pick_x, y: config.pick_y }, PickPoint { x: lx, y: ly }, PickPoint { x: config.pick_x + PICK_OFFSET_X, y: ly }, PickPoint { x: lx, y: config.pick_y + PICK_OFFSET_Y }, PickPoint { x: config.pick_x + PICK_OFFSET_X, y: config.pick_y + PICK_OFFSET_Y }]
+}
+
+/// Builds a 3D ray-probe command for one explicit screen-space point.
+pub fn pick_point_cmd(config: VerifierConfig, point: PickPoint, frame: u64) -> Result<std.sys.Command, str> {
+    target_cmd(config.project_dir, config.demo_slug, ["--pick", "${point.x},${point.y}", "--at", "f${frame}", "--json"], PICK_TIMEOUT_NS)
+}
+
+/// Builds a Tier 2 centre-point 3D ray-probe command (`--pick x,y --at f<frame> --json`).
 pub fn pick_cmd(config: VerifierConfig, frame: u64) -> Result<std.sys.Command, str> {
-    target_cmd(config.project_dir, config.demo_slug, ["--pick", "${config.pick_x},${config.pick_y}", "--at", "f${frame}", "--json"], PICK_TIMEOUT_NS)
+    pick_point_cmd(config, PickPoint { x: config.pick_x, y: config.pick_y }, frame)
 }
 
 /// Builds the Tier 3 candidate verification still command against `params_path`.
 pub fn verify_still_with_params_cmd(config: VerifierConfig, out_dir: str, frame: u64, params_path: str) -> Result<std.sys.Command, str> {
-    if params_path.len() == 0 {
-        return .Err("params_path is required for Tier 3 verification")
-    }
+    if params_path.len() == 0 { return .Err("params_path is required for Tier 3 verification") }
     target_cmd(config.project_dir, config.demo_slug, ["--stills", out_dir.clone(), "--at", "f${frame}", "--params-json", params_path.clone(), "--json"], STILL_TIMEOUT_NS)
 }
 
-/// Parses `--lint --json` output into structured defects. Fails closed on malformed JSON or a
-/// non-zero `defect_count` missing or contradicting its `defects` list.
+/// Parses `--lint --json` output into structured defects, failing closed on malformed or contradictory JSON.
 pub fn parse_lint_defects(json: str) -> Result<Vec<LintDefect>, str> {
     let root = parse_json(json, "lint output is not valid JSON")?
-    if root.is_array() {
-        return collect_defects(root)
-    }
-    if !root.is_object() {
-        return .Err("lint JSON must be an object or array")
-    }
+    if root.is_array() { return collect_defects(root) }
+    if !root.is_object() { return .Err("lint JSON must be an object or array") }
     if root.get_view("defects") is .Some(_) {
-        let arr = root.get("defects") catch {
-            _ => return .Err("lint defects field is unreadable"),
-        }
-        if !arr.is_array() {
-            return .Err("lint defects field must be an array")
-        }
+        let arr = root.get("defects") catch { _ => return .Err("lint defects field is unreadable") }
+        if !arr.is_array() { return .Err("lint defects field must be an array") }
         let defects = collect_defects(arr)?
         let reported = json_i64(root, "defect_count", defects.len().to_i64())
-        if reported > 0 && defects.len() == 0 {
-            return .Err("lint JSON reported ${reported} defects with an empty defects array")
-        }
+        if reported > 0 && defects.len() == 0 { return .Err("lint JSON reported ${reported} defects with an empty defects array") }
         return .Ok(defects)
     }
-    if json_i64(root, "defect_count", 0) > 0 {
-        return .Err("lint JSON reported defects without a defects array")
-    }
+    if json_i64(root, "defect_count", 0) > 0 { return .Err("lint JSON reported defects without a defects array") }
     .Ok(Vec.new())
 }
 
-/// Routes a Tier 1 lint defect kind to its owning whiteboard slot domain (SPEC.md §6).
+/// Routes a Tier 1 lint or pre-lint defect kind to its owning whiteboard slot domain (SPEC.md §6).
 pub fn owner_slot_for_defect(kind: str) -> str {
     if kind.contains("audio") || kind.contains("lufs") || kind.contains("loudness") || kind.contains("peak") { return "Audio" }
-    if kind.contains("geo") || kind.contains("mesh") || kind.contains("bbox") || kind.contains("occlud") { return "Geo" }
+    if kind.contains("geo") || kind.contains("mesh") || kind.contains("bbox") || kind.contains("occlud") || kind.contains("bevel") || kind.contains("box") { return "Geo" }
     if kind.contains("material") || kind.contains("roughness") || kind.contains("contrast") || kind.contains("exposure") { return "Materials" }
-    if kind.contains("camera") || kind.contains("light") || kind.contains("pop") || kind.contains("jump") || kind.contains("dof") { return "Lighting" }
+    if kind.contains("camera") || kind.contains("light") || kind.contains("pop") || kind.contains("jump") || kind.contains("dof") || kind.contains("smoothstep") { return "Lighting" }
     if kind.contains("capture") || kind.contains("video") || kind.contains("route") { return "Capture" }
     "Composite"
 }
@@ -188,9 +186,7 @@ pub fn owner_slot_for_defect(kind: str) -> str {
 /// Parses a `--pick` JSON probe reply. Fails closed on malformed or non-object JSON.
 pub fn parse_pick_json(shot_id: str, frame: u64, x: u64, y: u64, json: str) -> Result<PickProbe, str> {
     let obj = parse_json(json, "pick output is not valid JSON")?
-    if !obj.is_object() {
-        return .Err("pick JSON must be an object")
-    }
+    if !obj.is_object() { return .Err("pick JSON must be an object") }
     .Ok(PickProbe { shot_id: shot_id.clone(), frame: frame, x: x, y: y, hit_target: pick_target_of(obj), normal: json_str(obj, "normal"), roughness: json_f64(obj, "roughness", -1.0), key_light_share: json_f64(obj, "key_light_share", -1.0) })
 }
 
@@ -200,27 +196,69 @@ pub fn is_valid_pick_hit(probe: PickProbe) -> bool {
     t.len() > 0 && t != "sky" && t != "background" && t != "none" && t != "miss"
 }
 
+/// Counts probes hitting valid scene geometry in a multi-point sweep.
+pub fn count_valid_pick_hits(probes: [PickProbe]) -> u64 {
+    let hits: u64 = 0
+    for p in probes {
+        if is_valid_pick_hit(p) { hits += 1 }
+    }
+    hits
+}
+
+/// Parses `./scripts/bloodshot scout` JSON output, failing closed on malformed JSON.
+pub fn parse_scout_json(json: str) -> Result<ScoutReport, str> {
+    let obj = parse_json(json, "scout output is not valid JSON")?
+    if !obj.is_object() { return .Err("scout JSON must be an object") }
+    let count = match obj.get_view("subjects") {
+        .Some(v) if v.is_array() => v.len(),
+        _ => json_u64(obj, "subject_count", 0),
+    }
+    let status = json_str(obj, "status")
+    let ok = match obj.get_view("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => status == "OK" || status == "ok" || status == "CLEAN" || status == "clean" || count > 0,
+    }
+    .Ok(ScoutReport { ok: ok, subject_count: count, summary: json_str(obj, "summary") })
+}
+
+/// Parses `./scripts/bloodshot probe` image-probe JSON output, failing closed on invalid metrics.
+pub fn parse_image_probe_json(path: str, json: str) -> Result<ImageProbe, str> {
+    let obj = parse_json(json, "image probe output is not valid JSON")?
+    if !obj.is_object() { return .Err("image probe JSON must be an object") }
+    let w = json_u64(obj, "width", 0)
+    let h = json_u64(obj, "height", 0)
+    let luma = json_f64(obj, "mean_luma", -1.0)
+    let clip = json_f64(obj, "clip_ratio", -1.0)
+    if w == 0 || h == 0 || luma < 0.0 || luma > 1.0 || clip < 0.0 || clip > 1.0 {
+        return .Err("image probe JSON missing valid dimensions or luma/clip ratios")
+    }
+    let explicit_ok = match obj.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => true }
+    .Ok(ImageProbe { ok: explicit_ok && clip <= MAX_PROBE_CLIP_RATIO, path: path.clone(), width: w, height: h, mean_luma: luma, clip_ratio: clip })
+}
+
+/// Parses `./scripts/bloodshot qa --dialogue --sync --flicker --json`, failing closed if any check is missing.
+pub fn parse_qa_checks_json(json: str) -> Result<QaChecksReport, str> {
+    let obj = parse_json(json, "qa checks output is not valid JSON")?
+    if !obj.is_object() { return .Err("qa checks JSON must be an object") }
+    let d_ok = required_check_bool(obj, "dialogue_ok", "dialogue")?
+    let s_ok = required_check_bool(obj, "sync_ok", "sync")?
+    let f_ok = required_check_bool(obj, "flicker_ok", "flicker")?
+    .Ok(QaChecksReport { ok: d_ok && s_ok && f_ok, dialogue_ok: d_ok, sync_ok: s_ok, flicker_ok: f_ok, detail: json_str(obj, "detail") })
+}
+
 /// Validates a candidate `.cutaway/params.override.json` payload: bounded JSON object.
 pub fn validate_override_json(json: str) -> Result<(), str> {
-    if json.len() == 0 || json.len() > OVERRIDE_MAX_BYTES {
-        return .Err("params override JSON must be 1..=${OVERRIDE_MAX_BYTES} bytes")
-    }
-    if !parse_json(json, "params override is not valid JSON")?.is_object() {
-        return .Err("params override must be a JSON object")
-    }
+    if json.len() == 0 || json.len() > OVERRIDE_MAX_BYTES { return .Err("params override JSON must be 1..=${OVERRIDE_MAX_BYTES} bytes") }
+    if !parse_json(json, "params override is not valid JSON")?.is_object() { return .Err("params override must be a JSON object") }
     .Ok(())
 }
 
 /// Parses a Tier 3 Visual Critic decision JSON object (SPEC.md §8).
 pub fn parse_critic_action(json: str) -> Result<CriticAction, str> {
     let obj = parse_json(json, "critic output is not valid JSON")?
-    if !obj.is_object() {
-        return .Err("critic JSON must be an object")
-    }
+    if !obj.is_object() { return .Err("critic JSON must be an object") }
     let verdict = json_str(obj, "verdict")
-    if verdict == "Clean" {
-        return .Ok(CriticAction.Clean)
-    }
+    if verdict == "Clean" { return .Ok(CriticAction.Clean) }
     if verdict == "ParamTuned" {
         let ovr = extract_override_json(obj)?
         validate_override_json(ovr)?
@@ -229,39 +267,34 @@ pub fn parse_critic_action(json: str) -> Result<CriticAction, str> {
     if verdict == "BounceSlot" {
         let slot_id = json_str(obj, "slot_id")
         let reason = json_str(obj, "reason")
-        if !bdd.board.valid_slot_id(slot_id) || reason.trim().len() == 0 {
-            return .Err("BounceSlot requires a valid slot_id and non-empty reason")
-        }
+        if !bdd.board.valid_slot_id(slot_id) || reason.trim().len() == 0 { return .Err("BounceSlot requires a valid slot_id and non-empty reason") }
         return .Ok(CriticAction.BounceSlot { slot_id: slot_id, reason: reason })
     }
     .Err("unknown critic verdict: ${verdict}")
 }
 
 /// True when a slot may still be bounced without exceeding `MAX_SLOT_BOUNCES` (2).
-pub fn can_bounce_slot(current_bounces: i64) -> bool {
-    current_bounces >= 0 && current_bounces < MAX_SLOT_BOUNCES
-}
+pub fn can_bounce_slot(current_bounces: i64) -> bool { current_bounces >= 0 && current_bounces < MAX_SLOT_BOUNCES }
 
 /// Fail-closed Tier 3 override promotion using an injectable verification callback.
-/// Stages `candidate_json` at `PARAMS_OVERRIDE_TMP_PATH`, runs `verify_still(temp_path)`, and
-/// atomically renames to `PARAMS_OVERRIDE_PATH` only on success; removes the temp file on failure.
 pub fn apply_tier3_override_with(project_dir: str, candidate_json: str, verify_still: (str) -> Result<(), str>) -> Result<str, str> needs { std.sys.Fs } {
     validate_override_json(candidate_json)?
     let temp_path = stage_candidate_override(project_dir, candidate_json)?
     promote_or_cleanup(temp_path, "${project_dir}/${PARAMS_OVERRIDE_PATH}", verify_still(temp_path))
 }
 
-/// Fail-closed Tier 3 override promotion: stages `candidate_json` at `PARAMS_OVERRIDE_TMP_PATH`,
-/// runs `--params-json <temp_path>` verification still, and atomically renames to
-/// `PARAMS_OVERRIDE_PATH` only after the still passes; removes the temp file on failure.
+/// Fail-closed Tier 3 override promotion running `--params-json` verification still before rename.
 pub fn apply_tier3_override(config: VerifierConfig, candidate_json: str, frame: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
-    apply_tier3_override_with(config.project_dir, candidate_json) { temp_path =>
-        verify_candidate_still(config, frame, temp_path)
-    }
+    apply_tier3_override_with(config.project_dir, candidate_json) { temp_path => verify_candidate_still(config, frame, temp_path) }
 }
 
-/// Runs Tier 1: `./scripts/bloodshot verify <slug>` followed by `./target/<slug> --lint --json`.
-pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std.sys.Process } {
+/// Runs Tier 1: static pre-lint on `film/*.blood`, `./scripts/bloodshot verify`, and `--lint --json`.
+pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std.sys.Fs, std.sys.Process } {
+    let pre = prelint_film_dir(config.project_dir)?
+    if !pre.ok {
+        let pre_defects = prelint_to_lint_defects(pre.findings)
+        return .Ok(Tier1Report { ok: false, defects: pre_defects, bounce_slot: owner_slot_for_defect(pre_defects[0].kind) })
+    }
     let _ = run_checked(bloodshot_verify_cmd(config.project_dir, config.demo_slug)?, "bloodshot verify")?
     let defects = parse_lint_defects(run_checked(lint_cmd(config.project_dir, config.demo_slug)?, "lint")?)?
     if defects.len() > 0 {
@@ -270,27 +303,35 @@ pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std
     .Ok(Tier1Report { ok: true, defects: defects, bounce_slot: "" })
 }
 
-/// Runs Tier 2: `--stills`, `./scripts/bloodshot sheet`, and `--pick` ray probes on 3D shots.
+/// Runs Tier 2: `--stills`, `sheet`, image probe, and per-3D-shot `scout` + multi-point `--pick`.
 pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2Report, str> needs { std.sys.Fs, std.sys.Process } {
     let stills_dir = "${config.project_dir}/${STILLS_DIR}"
     let sheet_path = "${config.project_dir}/${CONTACT_SHEET_PATH}"
     ensure_dir(stills_dir)?
     let _ = run_checked(stills_cmd(config, shots, stills_dir, "")?, "stills")?
     let _ = run_checked(sheet_cmd(config.project_dir, stills_dir, sheet_path), "sheet")?
+    let img_probe = parse_image_probe_json(CONTACT_SHEET_PATH, run_checked(image_probe_cmd(config.project_dir, CONTACT_SHEET_PATH)?, "image probe")?)?
+    let failed = if !img_probe.ok { "contact_sheet" } else { "" }
     let probes = Vec.new()
-    let failed = ""
+    let points = default_pick_points(config)
     for i in 0..shots.len() {
-        if !shots[i].is_3d {
-            continue
+        if !shots[i].is_3d { continue }
+        let scout = parse_scout_json(run_checked(scout_cmd(config.project_dir, config.demo_slug, shots[i].hero_frame)?, "scout")?)?
+        if failed.len() == 0 && !scout.ok { failed = shots[i].shot_id.clone() }
+        for j in 0..points.len() {
+            let raw = run_checked(pick_point_cmd(config, points[j], shots[i].hero_frame)?, "pick")?
+            let probe = parse_pick_json(shots[i].shot_id, shots[i].hero_frame, points[j].x, points[j].y, raw)?
+            if failed.len() == 0 && j == 0 && !is_valid_pick_hit(probe) { failed = shots[i].shot_id.clone() }
+            probes.push(probe)
         }
-        let raw = run_checked(pick_cmd(config, shots[i].hero_frame)?, "pick")?
-        let probe = parse_pick_json(shots[i].shot_id, shots[i].hero_frame, config.pick_x, config.pick_y, raw)?
-        if failed.len() == 0 && !is_valid_pick_hit(probe) {
-            failed = shots[i].shot_id.clone()
-        }
-        probes.push(probe)
     }
+    if failed.len() == 0 && probes.len() > 0 && count_valid_pick_hits(probes) == 0 { failed = probes[0].shot_id.clone() }
     .Ok(Tier2Report { ok: failed.len() == 0, stills_dir: stills_dir, contact_sheet: sheet_path, probes: probes, failed_probe: failed })
+}
+
+/// Runs `./scripts/bloodshot qa <media_path> --dialogue --sync --flicker --json`.
+pub fn run_qa_checks(project_dir: str, media_path: str) -> Result<QaChecksReport, str> needs { std.sys.Process } {
+    parse_qa_checks_json(run_checked(qa_checks_cmd(project_dir, media_path)?, "qa checks")?)
 }
 
 /// Evaluates one Tier 3 Visual Critic action under the parameter-first and `<= 2` bounce rules.
@@ -302,45 +343,33 @@ pub fn evaluate_tier3(config: VerifierConfig, action: CriticAction, current_boun
             let _ = apply_tier3_override(config, override_json, verify_frame)?
             .Ok(VerifyOutcome.Verified { contact_sheet: sheet, params_applied: true })
         }
-        .BounceSlot { slot_id, reason } => {
-            if can_bounce_slot(current_bounces) {
-                .Ok(VerifyOutcome.Bounced { tier: 3, slot_id: slot_id.clone(), reason: reason.clone() })
-            } else {
-                .Ok(VerifyOutcome.Failed { tier: 3, reason: "bounce limit (${MAX_SLOT_BOUNCES}) exceeded for ${slot_id}: ${reason}" })
-            }
-        }
+        .BounceSlot { slot_id, reason } => if can_bounce_slot(current_bounces) {
+            .Ok(VerifyOutcome.Bounced { tier: 3, slot_id: slot_id.clone(), reason: reason.clone() })
+        } else {
+            .Ok(VerifyOutcome.Failed { tier: 3, reason: "bounce limit (${MAX_SLOT_BOUNCES}) exceeded for ${slot_id}: ${reason}" })
+        },
     }
 }
 
-/// Builds a timed command for `./target/<demo_slug>` with `extra` arguments.
 priv fn target_cmd(project_dir: str, demo_slug: str, extra: [str], timeout_ns: u64) -> Result<std.sys.Command, str> {
-    let argv = Vec.new()
-    argv.push(target_binary_path(demo_slug)?)
-    for a in extra {
-        argv.push(a.clone())
-    }
+    let argv: Vec<str> = [target_binary_path(demo_slug)?]
+    for a in extra { argv.push(a.clone()) }
     .Ok(make_cmd(project_dir, argv, timeout_ns))
 }
 
-/// Builds a bounded, timed command running inside `cwd` with captured stdout/stderr.
 priv fn make_cmd(cwd: str, args: [str], timeout_ns: u64) -> std.sys.Command {
     let program = if args.len() > 0 { args[0].clone() } else { "" }
     let tail = Vec.with_capacity(if args.len() > 1 { args.len() - 1 } else { 0 })
-    for i in 1..args.len() {
-        tail.push(args[i].clone())
-    }
+    for i in 1..args.len() { tail.push(args[i].clone()) }
     std.sys.Command { program: program, args: tail, cwd: cwd.clone(), env: .None, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: timeout_ns, raw_win_args: .None }
 }
 
-/// Runs `cmd` with output cap and timeout, returning stdout text only on exit code 0.
 priv fn run_checked(cmd: std.sys.Command, label: str) -> Result<str, str> needs { std.sys.Process } {
     let out = std.sys.run_bytes(cmd, VERIFIER_MAX_OUTPUT_BYTES) catch {
         std.sys.IoError { kind: .TimedOut, path: _ } => return .Err("${label} timed out"),
         _ => return .Err("cannot run ${label}"),
     }
-    if out.timed_out || out.truncated {
-        return .Err("${label} timed out or exceeded ${VERIFIER_MAX_OUTPUT_BYTES} bytes")
-    }
+    if out.timed_out || out.truncated { return .Err("${label} timed out or exceeded ${VERIFIER_MAX_OUTPUT_BYTES} bytes") }
     match out.status {
         .Code { code } => if code.to_u64() == 0 {
             .Ok(bdd.board.bytes_to_capped_str(out.stdout, VERIFIER_MAX_OUTPUT_BYTES))
@@ -351,23 +380,15 @@ priv fn run_checked(cmd: std.sys.Command, label: str) -> Result<str, str> needs 
     }
 }
 
-/// Writes `candidate_json` atomically to the staging override path after clearing any stale file.
 priv fn stage_candidate_override(project_dir: str, candidate_json: str) -> Result<str, str> needs { std.sys.Fs } {
     ensure_dir("${project_dir}/.cutaway")?
     let temp_path = "${project_dir}/${PARAMS_OVERRIDE_TMP_PATH}"
     remove_if_exists(temp_path)?
-    try {
-        std.sys.Fs.write_atomic(temp_path, std.bytes.of_str(candidate_json))?
-        .Ok(temp_path)
-    } catch {
-        _ => {
-            let _ = remove_if_exists(temp_path)
-            .Err("failed to write candidate override temp file")
-        }
+    try { std.sys.Fs.write_atomic(temp_path, std.bytes.of_str(candidate_json))?; .Ok(temp_path) } catch {
+        _ => { let _ = remove_if_exists(temp_path); .Err("failed to write candidate override temp file") }
     }
 }
 
-/// Runs the Tier 3 verification still against `temp_path` into a scratch directory.
 priv fn verify_candidate_still(config: VerifierConfig, frame: u64, temp_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let scratch_dir = "${config.project_dir}/${STILLS_VERIFY_TMP_DIR}"
     ensure_dir(scratch_dir)?
@@ -375,19 +396,13 @@ priv fn verify_candidate_still(config: VerifierConfig, frame: u64, temp_path: st
     .Ok(())
 }
 
-/// Atomically promotes `temp_path` to `final_path` when `result` is `.Ok`, else removes `temp_path`.
 priv fn promote_or_cleanup(temp_path: str, final_path: str, result: Result<(), str>) -> Result<str, str> needs { std.sys.Fs } {
     match result {
-        .Err(why) => {
-            match remove_if_exists(temp_path) {
-                .Ok(_) => .Err(why.clone()),
-                .Err(rm_err) => .Err("${why} (cleanup failed: ${rm_err})"),
-            }
-        }
-        .Ok(_) => try {
-            std.sys.Fs.rename(temp_path, final_path)?
-            .Ok(final_path.clone())
-        } catch {
+        .Err(why) => match remove_if_exists(temp_path) {
+            .Ok(_) => .Err(why.clone()),
+            .Err(rm_err) => .Err("${why} (cleanup failed: ${rm_err})"),
+        },
+        .Ok(_) => try { std.sys.Fs.rename(temp_path, final_path)?; .Ok(final_path.clone()) } catch {
             _ => match remove_if_exists(temp_path) {
                 .Ok(_) => .Err("failed to promote verified override to ${PARAMS_OVERRIDE_PATH}"),
                 .Err(rm_err) => .Err("failed to promote verified override to ${PARAMS_OVERRIDE_PATH} (cleanup failed: ${rm_err})"),
@@ -403,36 +418,26 @@ pub fn ensure_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
 
 /// Removes `path` if present, succeeding on `.NotFound` and reporting other IO failures.
 pub fn remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove(path)?
-        .Ok(())
-    } catch {
+    try { std.sys.Fs.remove(path)?; .Ok(()) } catch {
         std.sys.IoError { kind: .NotFound, path: _ } => .Ok(()),
         std.sys.IoError { kind: _, path: bad } => .Err("cannot remove ${bad}"),
     }
 }
 
-/// Parses JSON text into `std.json.Value` with a caller-supplied error message.
 priv fn parse_json(text: str, err_msg: str) -> Result<std.json.Value, str> {
     try { .Ok(std.json.Value.parse(text)?) } catch { _ => .Err(err_msg.clone()) }
 }
 
-/// Extracts `LintDefect` records from a JSON array value.
 priv fn collect_defects(arr: std.json.Value) -> Result<Vec<LintDefect>, str> {
     let out = Vec.new()
     for i in 0..arr.len() {
-        let item = arr.at(i) catch {
-            _ => return .Err("lint defect entry unreadable"),
-        }
-        if !item.is_object() {
-            return .Err("lint defect entry must be an object")
-        }
+        let item = arr.at(i) catch { _ => return .Err("lint defect entry unreadable") }
+        if !item.is_object() { return .Err("lint defect entry must be an object") }
         out.push(LintDefect { frame: json_i64(item, "frame", -1), time_ns: json_i64(item, "time_ns", -1), kind: json_str(item, "kind"), detail: json_str(item, "detail") })
     }
     .Ok(out)
 }
 
-/// Reads the struck target name from `hit`, `target`, or `mesh`.
 priv fn pick_target_of(obj: std.json.Value) -> str {
     let primary = json_str(obj, "hit")
     if primary.len() > 0 { return primary }
@@ -441,7 +446,6 @@ priv fn pick_target_of(obj: std.json.Value) -> str {
     json_str(obj, "mesh")
 }
 
-/// Reads the candidate override JSON string from either `override_json` or `params_override`.
 priv fn extract_override_json(obj: std.json.Value) -> Result<str, str> {
     let key = if obj.get_view("override_json") is .Some(_) { "override_json" } else if obj.get_view("params_override") is .Some(_) { "params_override" } else { return .Err("ParamTuned requires override_json or params_override") }
     let val = obj.get(key) catch { _ => return .Err("cannot read ${key}") }
@@ -450,16 +454,26 @@ priv fn extract_override_json(obj: std.json.Value) -> Result<str, str> {
     .Err("${key} must be a JSON object or string")
 }
 
-/// Reads typed members with defaults when missing or mismatched.
-priv fn json_str(obj: std.json.Value, key: str) -> str {
-    match obj.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+priv fn required_check_bool(obj: std.json.Value, flat_key: str, nested_key: str) -> Result<bool, str> {
+    match obj.get_view(flat_key) {
+        .Some(v) => match v.as_bool() { .Some(b) => return .Ok(b), .None => return .Err("qa field '${flat_key}' must be a boolean") },
+        .None => {},
+    }
+    match obj.get_view(nested_key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => if v.is_object() {
+                match v.get_view("ok") {
+                    .Some(okv) => match okv.as_bool() { .Some(b) => .Ok(b), .None => .Err("qa field '${nested_key}.ok' must be a boolean") },
+                    .None => .Err("qa object '${nested_key}' missing boolean 'ok'"),
+                }
+            } else { .Err("qa field '${nested_key}' must be a boolean or object") },
+        },
+        .None => .Err("qa checks JSON missing '${flat_key}' / '${nested_key}'"),
+    }
 }
-priv fn json_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
-    match obj.get_view(key) { .Some(v) => v.as_i64() ?? fallback, .None => fallback }
-}
-priv fn json_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
-    match obj.get_view(key) { .Some(v) => v.as_u64() ?? fallback, .None => fallback }
-}
-priv fn json_f64(obj: std.json.Value, key: str, fallback: f64) -> f64 {
-    match obj.get_view(key) { .Some(v) => v.as_f64() ?? fallback, .None => fallback }
-}
+
+priv fn json_str(obj: std.json.Value, key: str) -> str { match obj.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" } }
+priv fn json_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 { match obj.get_view(key) { .Some(v) => v.as_i64() ?? fallback, .None => fallback } }
+priv fn json_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 { match obj.get_view(key) { .Some(v) => v.as_u64() ?? fallback, .None => fallback } }
+priv fn json_f64(obj: std.json.Value, key: str, fallback: f64) -> f64 { match obj.get_view(key) { .Some(v) => v.as_f64() ?? fallback, .None => fallback } }

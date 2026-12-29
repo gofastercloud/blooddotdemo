@@ -1,0 +1,171 @@
+/// Deterministic unit tests for the static Bloodshot pre-lint (`src/pipeline/prelint.blood`).
+///
+/// Every test block includes direct top-level `assert` checks verifying real behaviour without
+/// wall-clock sleeps, external processes, or `pub` definitions.
+namespace bdd.pipeline
+
+priv fn path_has_kind(findings: [PrelintFinding], kind: str) -> bool {
+    for f in findings {
+        if f.kind == kind { return true }
+    }
+    false
+}
+
+test "prelint catches Smoothstep camera moves and ignores comments and strings" {
+    let bad = "fn pose_camera(u: f64) -> f64 {\n    ease_at(Ease.Smoothstep, u)\n}\n"
+    let found = prelint_source("film/lighting.blood", bad)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_SMOOTHSTEP_KIND
+    assert found[0].line == 2
+    assert owner_slot_for_defect(found[0].kind) == "Lighting"
+
+    let smoother = "let k = smoother(u)\n"
+    let sf = prelint_source("film/lighting.blood", smoother)
+    assert sf.len() == 1
+    assert sf[0].kind == PRELINT_SMOOTHSTEP_KIND
+
+    let clean = "// zero Smoothstep allowed\nlet label = \"Smoothstep forbidden\"\nlet v = ease_at(Ease.Bezier, u)\n"
+    assert prelint_source("film/lighting.blood", clean).len() == 0
+}
+
+test "prelint catches default roughness 0.55 and accepts explicit values" {
+    let bad = "let m = Material3D { roughness: 0.55, metallic: 0.0 }\n"
+    let found = prelint_source("film/materials.blood", bad)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_ROUGHNESS_KIND
+    assert found[0].line == 1
+    assert owner_slot_for_defect(found[0].kind) == "Materials"
+
+    let eq_zero = "let roughness = 0.550\n"
+    assert path_has_kind(prelint_source("film/materials.blood", eq_zero), PRELINT_ROUGHNESS_KIND)
+
+    let clean = "let a = Material3D { roughness: 0.551 }\nlet b = Material3D { roughness: 0.24 }\n"
+    assert prelint_source("film/materials.blood", clean).len() == 0
+}
+
+test "prelint requires CinemaGrade and AgX only on main.blood" {
+    let missing = "fn main() {\n    render_scene()\n}\n"
+    let f1 = prelint_source("film/main.blood", missing)
+    assert f1.len() == 1
+    assert f1[0].kind == PRELINT_MISSING_GRADE_KIND
+    assert owner_slot_for_defect(f1[0].kind) == "Composite"
+
+    let no_agx = "let grade = CinemaGrade { exposure: 1.0 }\n"
+    let f2 = prelint_source("film/main.blood", no_agx)
+    assert f2.len() == 1
+    assert f2[0].kind == PRELINT_MISSING_GRADE_KIND
+    assert f2[0].detail.contains("AgX")
+
+    let clean_preset = "let grade = CinemaGrade.apple_dark()\n"
+    assert prelint_source("film/main.blood", clean_preset).len() == 0
+
+    let clean_ocio = "let grade = CinemaGrade { agx_ocio: true }\n"
+    assert prelint_source("film/main.blood", clean_ocio).len() == 0
+
+    assert prelint_source("film/geo.blood", "fn build() {}\n").len() == 0
+}
+
+test "prelint catches raw un-beveled Mesh3D boxes and accepts beveled or creased meshes" {
+    let bad = "fn build() {\n    let m = Mesh3D.box(1.0, 0.2, 0.8)\n}\n"
+    let found = prelint_source("film/geo.blood", bad)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_UNBEVELED_BOX_KIND
+    assert found[0].line == 2
+    assert owner_slot_for_defect(found[0].kind) == "Geo"
+
+    let cube = "let c = Mesh3D::cube(0.5)\n"
+    assert path_has_kind(prelint_source("film/geo.blood", cube), PRELINT_UNBEVELED_BOX_KIND)
+
+    let ok_chain = "let m = Mesh3D.box(1.0, 0.2, 0.8)\n    .beveled(BevelOptions { width: 0.01 })\n"
+    assert prelint_source("film/geo.blood", ok_chain).len() == 0
+
+    let ok_crease = "let m = Mesh3D.cube(0.4).creased_normals(35.0)\n"
+    assert prelint_source("film/geo.blood", ok_crease).len() == 0
+}
+
+test "prelint_to_lint_defects sets frame to -1 and puts file and line in detail" {
+    let src = "fn pose() {\n    let a = Ease.Smoothstep\n}\n"
+    let findings = prelint_source("film/lighting.blood", src)
+    let defects = prelint_to_lint_defects(findings)
+    assert defects.len() == 1
+    assert defects[0].frame == -1
+    assert defects[0].time_ns == -1
+    assert defects[0].kind == PRELINT_SMOOTHSTEP_KIND
+    assert defects[0].detail.contains("film/lighting.blood:2:")
+    assert defects[0].detail.contains("Smoothstep")
+}
+
+test "prelint_files aggregates findings deterministically across modules" {
+    let files = [
+        ("film/geo.blood", "let b = Mesh3D.box(1.0, 1.0, 1.0)\n"),
+        ("film/materials.blood", "let m = Material3D { roughness: 0.55 }\n"),
+        ("film/main.blood", "let g = CinemaGrade.studio_neutral()\n"),
+    ]
+    let report = prelint_files(files)
+    assert !report.ok
+    assert report.files_scanned == 3
+    assert report.findings.len() == 2
+    assert report.findings[0].file == "film/geo.blood"
+    assert report.findings[1].file == "film/materials.blood"
+}
+
+test "prelint_film_dir scans sorted film files and handles missing directory cleanly" {
+    let missing_ok = false
+    let missing_count: u64 = 99
+    let dirty_ok = true
+    let dirty_count: u64 = 0
+    let first_file = ""
+    let first_frame: i64 = 0
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("prelint-dir")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+
+        match prelint_film_dir(project) {
+            .Ok(empty) => {
+                missing_ok = empty.ok
+                missing_count = empty.files_scanned
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+
+        std.sys.Fs.make_dir_all("${project}/film")?
+        std.sys.write_text("${project}/film/materials.blood", "let m = Material3D { roughness: 0.55 }\n")?
+        std.sys.write_text("${project}/film/geo.blood", "let b = Mesh3D.box(1.0, 1.0, 1.0)\n")?
+        std.sys.write_text("${project}/film/main.blood", "let g = CinemaGrade.studio_neutral()\n")?
+        std.sys.write_text("${project}/film/notes.md", "roughness: 0.55\n")?
+
+        match prelint_film_dir(project) {
+            .Ok(dirty) => {
+                dirty_ok = dirty.ok
+                dirty_count = dirty.files_scanned
+                if dirty.findings.len() > 0 {
+                    first_file = dirty.findings[0].file.clone()
+                    first_frame = prelint_to_lint_defects(dirty.findings)[0].frame
+                }
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+    }
+    assert missing_ok
+    assert missing_count == 0
+    assert !dirty_ok
+    assert dirty_count == 3
+    assert first_file == "film/geo.blood"
+    assert first_frame == -1
+}
+
+test "prelint_film_dir refuses symlinked film source files" {
+    let refused = false
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("prelint-symlink")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        std.sys.Fs.make_dir_all("${project}/film")?
+        let target = "${project}/real.blood"
+        std.sys.write_text(target, "let g = CinemaGrade.studio_neutral()\n")?
+        std.sys.Fs.symlink(target, "${project}/film/main.blood")?
+        refused = prelint_film_dir(project).is_err()
+    }
+    assert refused
+}

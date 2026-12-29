@@ -308,3 +308,140 @@ test "verify_still_with_params_cmd requires params_path and passes it via --para
     assert cmd.args[4] == "--params-json"
     assert cmd.args[5] == "/proj/.cutaway/params.override.tmp.json"
 }
+
+test "scout_cmd and parse_scout_json validate slugs and fail closed" {
+    assert scout_cmd("/proj", "../evil", 90).is_err()
+    let cmd = match scout_cmd("/proj", "demo_one", 90) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.program == "./scripts/bloodshot"
+    assert cmd.args.len() == 5
+    assert cmd.args[0] == "scout"
+    assert cmd.args[1] == "demo_one"
+    assert cmd.args[2] == "--at"
+    assert cmd.args[3] == "f90"
+    assert cmd.args[4] == "--json"
+
+    let ok_res = parse_scout_json("{\"ok\":true,\"subjects\":[\"laptop\",\"screen\"],\"summary\":\"framed\"}")
+    assert ok_res is .Ok(ScoutReport { ok: true, subject_count: 2, summary: "framed" })
+    assert parse_scout_json("{\"ok\":false,\"subject_count\":0}") is .Ok(ScoutReport { ok: false, subject_count: 0, summary: "" })
+    assert parse_scout_json("broken").is_err()
+}
+
+test "image_probe_cmd and parse_image_probe_json enforce clip ratio and valid bounds" {
+    assert image_probe_cmd("/proj", "../escape.png").is_err()
+    assert image_probe_cmd("/proj", "-bad.png").is_err()
+    let cmd = match image_probe_cmd("/proj", CONTACT_SHEET_PATH) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.program == "./scripts/bloodshot"
+    assert cmd.args[0] == "probe"
+    assert cmd.args[1] == CONTACT_SHEET_PATH
+    assert cmd.args[2] == "--json"
+
+    let good = parse_image_probe_json(CONTACT_SHEET_PATH, "{\"width\":640,\"height\":360,\"mean_luma\":0.42,\"clip_ratio\":0.05}")
+    assert good is .Ok(ImageProbe { ok: true, path: _, width: 640, height: 360, mean_luma: _, clip_ratio: _ })
+    let clipped = parse_image_probe_json(CONTACT_SHEET_PATH, "{\"width\":640,\"height\":360,\"mean_luma\":0.91,\"clip_ratio\":0.40}")
+    assert clipped is .Ok(ImageProbe { ok: false, path: _, width: 640, height: 360, mean_luma: _, clip_ratio: _ })
+    assert parse_image_probe_json(CONTACT_SHEET_PATH, "{\"width\":0,\"height\":360,\"mean_luma\":0.4,\"clip_ratio\":0.0}").is_err()
+    assert parse_image_probe_json(CONTACT_SHEET_PATH, "not json").is_err()
+}
+
+test "default_pick_points builds five deterministic points and counts valid hits" {
+    let cfg = default_config("/proj", "demo_one")
+    let pts = default_pick_points(cfg)
+    assert pts.len() == 5
+    assert pts[0].x == 960
+    assert pts[0].y == 540
+    assert pts[1].x == 720
+    assert pts[1].y == 405
+    assert pts[4].x == 1200
+    assert pts[4].y == 675
+
+    let cmd = match pick_point_cmd(cfg, pts[1], 90) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.args[0] == "--pick"
+    assert cmd.args[1] == "720,405"
+
+    let probes: Vec<PickProbe> = Vec.new()
+    probes.push(PickProbe { shot_id: "S01", frame: 90, x: 960, y: 540, hit_target: "screen", normal: "0,0,1", roughness: 0.1, key_light_share: 0.7 })
+    probes.push(PickProbe { shot_id: "S01", frame: 90, x: 720, y: 405, hit_target: "sky", normal: "", roughness: -1.0, key_light_share: -1.0 })
+    assert count_valid_pick_hits(probes) == 1
+}
+
+test "qa_checks_cmd and parse_qa_checks_json enforce dialogue, sync and flicker flags" {
+    assert qa_checks_cmd("/proj", "../evil.mp4").is_err()
+    let cmd = match qa_checks_cmd("/proj", "dist/demo_one.mp4") {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.program == "./scripts/bloodshot"
+    assert cmd.args.len() == 6
+    assert cmd.args[0] == "qa"
+    assert cmd.args[1] == "dist/demo_one.mp4"
+    assert cmd.args[2] == "--dialogue"
+    assert cmd.args[3] == "--sync"
+    assert cmd.args[4] == "--flicker"
+    assert cmd.args[5] == "--json"
+
+    let flat = parse_qa_checks_json("{\"dialogue_ok\":true,\"sync_ok\":true,\"flicker_ok\":false,\"detail\":\"flash spike\"}")
+    assert flat is .Ok(QaChecksReport { ok: false, dialogue_ok: true, sync_ok: true, flicker_ok: false, detail: "flash spike" })
+    let nested = parse_qa_checks_json("{\"dialogue\":{\"ok\":true},\"sync\":{\"ok\":true},\"flicker\":{\"ok\":true}}")
+    assert nested is .Ok(QaChecksReport { ok: true, dialogue_ok: true, sync_ok: true, flicker_ok: true, detail: "" })
+    assert parse_qa_checks_json("{\"dialogue_ok\":true,\"sync_ok\":true}").is_err()
+    assert parse_qa_checks_json("broken").is_err()
+
+    let missing_qa_err = false
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-qa-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        missing_qa_err = run_qa_checks(dir.path(), "dist/demo_one.mp4").is_err()
+    }
+    assert missing_qa_err
+}
+
+test "run_tier1 short-circuits on static pre-lint defects with frame -1" {
+    let ok = true
+    let count: u64 = 0
+    let frame: i64 = 0
+    let slot = ""
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verifier-prelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        std.sys.Fs.make_dir_all("${project}/film")?
+        std.sys.write_text("${project}/film/lighting.blood", "fn pose(u: f64) { ease_at(Ease.Smoothstep, u) }\n")?
+        let cfg = default_config(project, "missing_demo_bin")
+        match run_tier1(cfg) {
+            .Ok(report) => {
+                ok = report.ok
+                count = report.defects.len()
+                if count > 0 {
+                    frame = report.defects[0].frame
+                }
+                slot = report.bounce_slot.clone()
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+    }
+    assert !ok
+    assert count == 1
+    assert frame == -1
+    assert slot == "Lighting"
+}
