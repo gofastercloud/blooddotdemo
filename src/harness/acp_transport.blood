@@ -11,11 +11,11 @@ pub const ACP_MAX_STDERR_BYTES: u64 = 65536
 /// Maximum stdout/transcript bytes buffered per worker into `.cutaway/logs/<slot_id>.stdout.log` (256 KiB).
 pub const ACP_MAX_STDOUT_LOG_BYTES: u64 = 262144
 priv const MAX_SYMLINK_HOPS: u64 = 8
-/// Per-read stdout wait timeout while pumping an ACP session (60 s).
+/// Per-read stdout wait timeout while pumping an ACP session (180 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-pub const ACP_READ_TIMEOUT_NS: u64 = 60000000000
-/// Total wall-clock timeout for one ACP worker session (300 s).
-pub const ACP_SESSION_TIMEOUT_NS: u64 = 300000000000
+pub const ACP_READ_TIMEOUT_NS: u64 = 180000000000
+/// Total wall-clock timeout for one ACP worker session (900 s).
+pub const ACP_SESSION_TIMEOUT_NS: u64 = 900000000000
 /// Bounded wait for a child to exit cleanly after `.Finished` before `abort_live` (5 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by finish_live until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_EXIT_WAIT_NS: u64 = 5000000000
