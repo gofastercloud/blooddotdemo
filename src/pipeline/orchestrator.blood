@@ -146,6 +146,7 @@ pub fn link_verified_binary(project_dir: str, demo_slug: str) -> Result<str, str
 pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfig, SlotPlan, str, u64) -> SlotResult, verify_step: (u64) -> Result<CriticAction, str>, verify_override: (str) -> Result<(), str>, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Fs, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
     bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
+    bdd.harness.ensure_work_dir(cfg.work_dir)?
     let plan = build_wave_plan(cfg.shots)?
     let state = new_state(plan, on_progress)
     if run_initial_waves(cfg, plan, mut state, run_slot, on_progress) is .Some(fail_out) { return .Ok(fail_out) }
@@ -156,6 +157,7 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
     bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
+    bdd.harness.ensure_work_dir(cfg.work_dir)?
     let plan = build_wave_plan(cfg.shots)?
     let ver_cfg = default_config(cfg.project_dir, cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })
@@ -428,6 +430,7 @@ priv fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move 
 }
 
 priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if bdd.harness.ensure_work_dir(cfg.work_dir) is .Err(why) { return slot_fail(p.slot_id, why) }
     let driver = match bdd.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
     let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
     let res = match cfg.harness {

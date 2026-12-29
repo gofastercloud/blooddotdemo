@@ -189,6 +189,36 @@ pub fn acp_spawn_options() -> std.sys.SpawnOptions {
     }
 }
 
+/// Ensures `work_dir` exists as a real directory (not a symlink or regular file).
+/// Creates missing directories cleanly; fails closed on empty, control-byte, or non-directory paths.
+pub fn ensure_work_dir(work_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if work_dir.len() == 0 || has_ctrl_byte(work_dir) {
+        return .Err("unsafe worker directory path")
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(work_dir)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect work directory: ${work_dir}"),
+    }
+    if st is .Some(existing) {
+        if existing.kind != std.sys.FileKind.Dir {
+            return .Err("work directory is not a real directory: ${work_dir}")
+        }
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        let created = std.sys.Fs.lstat(work_dir)?
+        if created.kind != std.sys.FileKind.Dir {
+            return .Err("work directory is not a real directory: ${work_dir}")
+        }
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create work directory: ${work_dir}"),
+    }
+}
+
 /// Builds the bounded, timed command for `agy acp` inside `work_dir`.
 pub fn acp_command(work_dir: str, argv: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.argv_command(argv)

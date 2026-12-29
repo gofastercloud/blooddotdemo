@@ -430,3 +430,47 @@ test "run_pipeline_with creates missing film directory on fresh workspace and re
         ) is .Err(_)
     }
 }
+
+test "ensure_work_dir creates missing .cutaway/work cleanly and refuses unsafe paths" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let project = "/fresh_work"
+        seed_target_bin(project, "demo_work")?
+        let work_dir = "${project}/.cutaway/work"
+        assert orch_path_absent(work_dir)?
+        assert bdd.harness.ensure_work_dir("") is .Err(_)
+        assert bdd.harness.ensure_work_dir("/bad\nwork") is .Err(_)
+
+        let cfg = default_orchestrator_config(project, "demo_work", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        assert out is .Ok(.Clean { .. })
+        assert std.sys.Fs.lstat(work_dir)?.kind == std.sys.FileKind.Dir
+        assert bdd.harness.ensure_work_dir(work_dir) is .Ok(())
+
+        // Symlinked .cutaway/work fails closed in both ensure_work_dir and run_pipeline_with.
+        let sym_proj = "/symwork"
+        std.sys.Fs.make_dir_all("/outside_work")?
+        std.sys.Fs.make_dir_all("${sym_proj}/.cutaway")?
+        std.sys.Fs.symlink("/outside_work", "${sym_proj}/.cutaway/work")?
+        assert bdd.harness.ensure_work_dir("${sym_proj}/.cutaway/work") is .Err(_)
+        let sym_cfg = default_orchestrator_config(sym_proj, "demo_symwork", .Claude, "/usr/local/bin/cutaway", orch_sample_shots())
+        assert run_pipeline_with(
+            sym_cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        ) is .Err(_)
+
+        // Regular file at .cutaway/work fails closed.
+        let file_proj = "/filework"
+        std.sys.Fs.make_dir_all("${file_proj}/.cutaway")?
+        std.sys.Fs.write_atomic("${file_proj}/.cutaway/work", std.bytes.of_str("not a dir"))?
+        assert bdd.harness.ensure_work_dir("${file_proj}/.cutaway/work") is .Err(_)
+    }
+}
