@@ -239,6 +239,79 @@ test "build_prompt refuses a prompt over 8 KiB" {
     assert build_prompt(.Compositor, "Compositor", "S02", few) is .Ok(_)
 }
 
+/// Builds a prompt for a role and slot, failing the test with the reason if it was refused.
+priv fn prompt_or_fail(role: Role, slot_id: str, shot_id: str) -> str needs { std.test.Asserts } {
+    match build_prompt(role, slot_id, shot_id, Vec.new()) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+}
+
+test "enriched Wave 1-4 prompts carry verified Bloodshot reference idioms under 8 KiB" {
+    let prod = prompt_or_fail(.Producer, "Producer", "S01")
+    assert prod.contains("SI metres (1.0 = 1 m)")
+    assert prod.contains("BeatGrid.new(BPM)")
+    assert prod.contains("zero Smoothstep on spatial camera moves")
+    assert prod.contains("960x540 pt")
+    assert prod.contains("celadon")
+    assert prod.contains("copper_relay")
+    assert prod.contains("cyborg_squirrel")
+    assert prod.len() <= PROMPT_MAX_BYTES
+
+    let geo = prompt_or_fail(.Geo, "Geo", "S01")
+    assert geo.contains("Mesh3D.beveled")
+    assert geo.contains("Mesh3D.creased_normals")
+    assert geo.contains("Mesh3D.decimated")
+    assert geo.contains("SI metres (1.0 = 1 m)")
+    assert geo.len() <= PROMPT_MAX_BYTES
+
+    let mat = prompt_or_fail(.Materials, "Materials", "S01")
+    assert mat.contains("0.55")
+    assert mat.contains("OpenPBR Material3D")
+    assert mat.contains("Weathering")
+    assert mat.contains("MaterialMasks3D")
+    assert mat.contains("specular_aa")
+    assert mat.len() <= PROMPT_MAX_BYTES
+
+    let aud = prompt_or_fail(.Audio, "Audio", "")
+    assert aud.contains("BeatGrid")
+    assert aud.contains("-16.5 LUFS")
+    assert aud.contains("-1.6 dBTP")
+    assert aud.contains("bounce_loop")
+    assert aud.contains("Silence stays silent")
+    assert aud.len() <= PROMPT_MAX_BYTES
+
+    let lit = prompt_or_fail(.Lighting, "Lighting", "S01")
+    assert lit.contains("3-point rig")
+    assert lit.contains("area_light")
+    assert lit.contains("bounce_card")
+    assert lit.contains("Camera3D.photograph")
+    assert lit.contains("Zero Smoothstep")
+    assert lit.contains("Ease.Bezier")
+    assert lit.contains("stage.scouting")
+    assert lit.len() <= PROMPT_MAX_BYTES
+
+    let comp = prompt_or_fail(.Compositor, "Compositor", "S01")
+    assert comp.contains("deep: true")
+    assert comp.contains("AgX CinemaGrade")
+    assert comp.contains("studio_neutral()")
+    assert comp.contains("begin_shutter")
+    assert comp.contains("moving_instance_trs")
+    assert comp.contains("4,096")
+    assert comp.contains("FilmHost")
+    assert comp.len() <= PROMPT_MAX_BYTES
+
+    let critic = prompt_or_fail(.Critic, "Critic", "S01")
+    assert critic.contains("choose by the shadow")
+    assert critic.contains("0.55")
+    assert critic.contains("Smoothstep")
+    assert critic.contains("--dump-layout")
+    assert critic.len() <= PROMPT_MAX_BYTES
+}
+
 test "open_driver accepts a valid film/-prefixed lease and a read-only lease" {
     assert open_driver(DriverKind.Agy, "Audio", "film/audio.blood", "/p/film", "/p/.cutaway/cas") is .Ok(_)
     assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.cutaway/cas") is .Ok(_)
