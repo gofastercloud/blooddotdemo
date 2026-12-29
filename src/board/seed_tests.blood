@@ -1,6 +1,6 @@
 /// Deterministic unit tests for `ensure_whiteboard_seeded` and `canonical_slot_seeds`.
 /// Uses temporary on-disk WAL databases; zero wall-clock sleeps and zero `pub` items.
-namespace bdd.board
+namespace cutaway.board
 
 /// Reads the single text cell from `(row, col)`, or `""`.
 priv fn seed_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {

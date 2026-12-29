@@ -1,6 +1,6 @@
 /// Deterministic unit tests for ACP transport stdout log buffering limits (SPEC.md §5.1).
 /// Uses `std.sys.MemFs` only; spawns no subprocesses and performs no wall-clock sleeps.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// Builds an ASCII string of exactly `len` bytes using 64-byte chunks to keep allocation linear.
 priv fn make_filler_bytes(len: u64, fill: str) -> str fails { std.Malformed } {

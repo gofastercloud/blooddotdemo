@@ -4,7 +4,7 @@
 /// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions verifying exact
 /// sub-step invariance, weighted target blending, smooth velocity continuity, loop closure, and
 /// zero `Smoothstep` discontinuities in generated `film/lighting.blood` snippets.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// True when `a` and `b` agree within `tol`.
 priv fn approx(a: f64, b: f64, tol: f64) -> bool {

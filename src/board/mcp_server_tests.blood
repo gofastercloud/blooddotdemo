@@ -1,7 +1,7 @@
 /// Deterministic tests for `cutaway mcp-board` (SPEC.md §4.3): argument wiring, validators, the tool
 /// catalogue, the `register_asset` symlink refusal and the `expected_rev` receipt path.
 /// Uses real temporary directories and a temporary WAL database; no wall-clock sleeps.
-namespace bdd.board
+namespace cutaway.board
 
 /// Creates `<root>/film`, `<root>/.cutaway/cas` and a fresh, migrated whiteboard with one slot.
 priv fn mt_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
@@ -291,10 +291,10 @@ test "serve answers initialize, refuses a traversal path and rejects unknown met
 
 test "route drives mcp-board and fails closed on unbuilt subcommands" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Unix.Live } {
-        assert bdd.route(["mcp-board", "--project", "/proj"]) == 0u8
-        assert bdd.route(["build"]) == 2u8
-        assert bdd.route(["render", "--spp", "4"]) == 2u8
-        assert bdd.route(["nonsense"]) == 2u8
+        assert cutaway.route(["mcp-board", "--project", "/proj"]) == 0u8
+        assert cutaway.route(["build"]) == 2u8
+        assert cutaway.route(["render", "--spp", "4"]) == 2u8
+        assert cutaway.route(["nonsense"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_bytes().len() > 0
     }
 }

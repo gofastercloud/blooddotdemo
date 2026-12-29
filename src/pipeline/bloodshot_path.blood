@@ -7,10 +7,10 @@
 ///   2. `$CUTAWAY_BLOODSHOT_DIR/scripts/bloodshot` -> absolute normalised path when present.
 ///   3. `$HOME/.cache/cutaway/bloodshot/scripts/bloodshot` -> absolute normalised path when present.
 ///   4. Fallback default `"./scripts/bloodshot"`.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Resolves the `scripts/bloodshot` executable path to invoke with `cwd = project_dir`.
-/// Delegates to `bdd.board.resolve_bloodshot_script` to avoid a `bdd.board -> bdd.pipeline` cycle.
+/// Delegates to `cutaway.board.resolve_bloodshot_script` to avoid a `cutaway.board -> cutaway.pipeline` cycle.
 pub fn resolve_bloodshot_script(project_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    bdd.board.resolve_bloodshot_script(project_dir)
+    cutaway.board.resolve_bloodshot_script(project_dir)
 }

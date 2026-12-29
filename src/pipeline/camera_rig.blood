@@ -4,7 +4,7 @@
 /// Every solver is purely functional, SI-metre denominated (`1.0 = 1 m`), and uses the exact
 /// closed-form solution of the damped harmonic oscillator so stepping `dt` once matches sub-stepping
 /// `dt / N` `N` times to machine precision with zero drift and zero `Smoothstep` discontinuities.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Threshold separating the critically damped branch from underdamped / overdamped branches.
 priv const CRITICAL_ZETA_EPS: f64 = 1e-6
@@ -433,7 +433,7 @@ priv fn matches_bytes_at(haystack: str, pos: u64, needle: str) -> bool {
 /// Generates deterministic Bloodshot `0.0.23` `film/lighting.blood` spring-damped camera rig
 /// helpers using SI metres and zero `Smoothstep` calls.
 pub fn render_lighting_rig_blood(slug: str, config: CameraRigConfig, initial: WeightedTarget) -> Result<str, str> {
-    if !bdd.board.valid_slug(slug) {
+    if !cutaway.board.valid_slug(slug) {
         return .Err("invalid namespace slug for lighting rig: ${slug}")
     }
     let c = validate_rig_config(config)?

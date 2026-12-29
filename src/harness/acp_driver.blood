@@ -1,7 +1,7 @@
 /// Google Antigravity (`agy`) ACP v1 JSON-RPC 2.0 session protocol and permission gate (SPEC.md §5.1).
 /// Pure `initialize` -> `session/new` (`cutaway_whiteboard` MCP) -> `session/prompt` state machine and
 /// fail-closed `session/request_permission` handler. All I/O lives in `acp_transport.blood`.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// ACP protocol version requested during `initialize` (SPEC.md §5.1).
 pub const ACP_PROTOCOL_VERSION: u64 = 1
@@ -11,7 +11,7 @@ pub const ACP_MCP_SERVER_NAME: str = "cutaway_whiteboard"
 pub const ACP_PROMPT_MAX_BYTES: u64 = 65536
 
 /// Validated configuration for one `agy acp` worker session.
-pub struct AcpConfig { work_dir: str, project_dir: str, bdd_bin: str, slot_id: str, owned_file: str, prompt: str, skill_refs: Vec<str> }
+pub struct AcpConfig { work_dir: str, project_dir: str, cutaway_bin: str, slot_id: str, owned_file: str, prompt: str, skill_refs: Vec<str> }
 /// Lifecycle phase of an ACP v1 session.
 pub enum AcpPhase { InitSent, SessionSent, PromptSent, Done }
 /// Terminal result of a completed ACP worker prompt.
@@ -25,11 +25,11 @@ pub struct AcpSession { phase: AcpPhase, pending_id: u64, next_id: u64, session_
 
 /// Validates all paths, identifiers, and prompt bounds before spawning `agy`.
 pub fn validate_acp_config(cfg: AcpConfig) -> Result<(), str> {
-    if !safe_abs_path(cfg.work_dir) || !safe_abs_path(cfg.project_dir) || !safe_abs_path(cfg.bdd_bin) { return .Err("work_dir, project_dir, and bdd_bin must be safe absolute paths") }
-    if !bdd.board.valid_slot_id(cfg.slot_id) { return .Err("invalid slot_id for ACP session") }
+    if !safe_abs_path(cfg.work_dir) || !safe_abs_path(cfg.project_dir) || !safe_abs_path(cfg.cutaway_bin) { return .Err("work_dir, project_dir, and cutaway_bin must be safe absolute paths") }
+    if !cutaway.board.valid_slot_id(cfg.slot_id) { return .Err("invalid slot_id for ACP session") }
     if cfg.owned_file.len() > 0 && !owned_file_ok(cfg.owned_file) { return .Err("owned_file must be a film/-prefixed relative .blood, .json, .toml or .md path") }
     if cfg.prompt.len() == 0 || cfg.prompt.len() > ACP_PROMPT_MAX_BYTES { return .Err("ACP prompt must be 1..65536 bytes") }
-    for rel in cfg.skill_refs { if !bdd.board.valid_rel_path(rel) { return .Err("invalid skill reference path") } }
+    for rel in cfg.skill_refs { if !cutaway.board.valid_rel_path(rel) { return .Err("invalid skill reference path") } }
     .Ok(())
 }
 
@@ -48,14 +48,14 @@ pub fn initialize_request(id: u64) -> str {
         caps.field_object("fs") { fs => fs.field_bool("readTextFile", true); fs.field_bool("writeTextFile", true); fs.field_bool("absolutePaths", true); fs.field_bool("oneBasedLines", true) }
         caps.field_bool("terminal", true); caps.field_object("mcpCapabilities") { mc => mc.field_bool("stdio", true) }
     }
-    p.field_object("clientInfo") { info => info.field_str("name", "cutaway"); info.field_str("version", bdd.version()) }
+    p.field_object("clientInfo") { info => info.field_str("name", "cutaway"); info.field_str("version", cutaway.version()) }
     p.end_object(); encode_rpc_request(id, "initialize", p.finish())
 }
 /// Builds the JSON-RPC 2.0 `session/new` request passing `project_dir` as `cwd` and the `cutaway_whiteboard` MCP server.
 pub fn session_new_request(id: u64, cfg: AcpConfig) -> str {
     let p = std.json.Writer.new(); p.begin_object(); p.field_str("cwd", cfg.project_dir)
     p.field_array("mcpServers") { servers => servers.object { s =>
-        s.field_str("name", ACP_MCP_SERVER_NAME); s.field_str("command", cfg.bdd_bin)
+        s.field_str("name", ACP_MCP_SERVER_NAME); s.field_str("command", cfg.cutaway_bin)
         s.field_array("args") { args => args.str("mcp-board"); args.str("--project"); args.str(cfg.project_dir) }
         s.field_array("env") { _ => () }
     } }
@@ -132,7 +132,7 @@ pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOut
     if kind_name(d.kind) != "agy" { return .Err("run_acp_worker needs an agy lease") }
     if cfg.slot_id != d.slot_id || cfg.owned_file != d.owned_file { return .Err("ACP config does not match driver lease") }
     let log_path = stderr_log_path(cfg.project_dir, cfg.slot_id)?; let work_dir = cfg.work_dir.clone(); let project_dir = cfg.project_dir.clone()
-    cfg.bdd_bin = resolve_bdd_bin_path(cfg.bdd_bin, project_dir)?
+    cfg.cutaway_bin = resolve_cutaway_bin_path(cfg.cutaway_bin, project_dir)?
     let (session, init_line) = start_acp_session(move cfg)?
     stage_skills_from(project_dir, work_dir.clone())?
     let snap = guard_begin(AgentDriver { kind: DriverKind.Agy, slot_id: d.slot_id.clone(), owned_file: d.owned_file.clone(), film_dir: d.film_dir.clone(), cas_dir: d.cas_dir.clone() })?
@@ -242,9 +242,9 @@ priv fn match_cutaway_tool(raw: str) -> Option<str> {
 priv fn mcp_raw_input_ok(tool: str, raw: std.json.Value) -> bool {
     let .Object { keys, values: _ } = raw else { return false }
     for i in 0..keys.len() { if !is_allowed_mcp_arg(tool, keys[i]) { return false } }
-    if tool == "board_register_asset" { return bdd.board.valid_rel_path(opt_str(raw, "local_path")) && opt_str(raw, "kind").len() > 0 }
+    if tool == "board_register_asset" { return cutaway.board.valid_rel_path(opt_str(raw, "local_path")) && opt_str(raw, "kind").len() > 0 }
     if tool == "board_bloodshot_catalog" { return opt_str(raw, "query").len() > 0 }
-    bdd.board.valid_slot_id(opt_str(raw, "slot_id"))
+    cutaway.board.valid_slot_id(opt_str(raw, "slot_id"))
 }
 priv fn is_allowed_mcp_arg(tool: str, k: str) -> bool {
     if tool == "board_get_lease" || tool == "board_check_module" { return k == "slot_id" }
@@ -283,7 +283,7 @@ priv fn execute_locations_safe(cfg: AcpConfig, tc: std.json.Value) -> bool needs
     for i in 2..argv.len() {
         let val = operand_value(argv[i])
         if val.starts_with("/") { if !root_no_symlink(cfg, val) { return false } }
-        else if val.contains("/") && bdd.board.valid_rel_path(val) {
+        else if val.contains("/") && cutaway.board.valid_rel_path(val) {
             if !has_no_symlink_below(cfg.work_dir, join_abs(cfg.work_dir, val), false) || !has_no_symlink_below(cfg.project_dir, join_abs(cfg.project_dir, val), false) { return false }
         }
     }
@@ -374,7 +374,7 @@ priv fn argv_paths_ok(cfg: AcpConfig, argv: Vec<str>) -> bool {
         let val = operand_value(arg)
         if val.starts_with("~") || val.contains("\\") { return false }
         if val.starts_with("/") { if !is_read_path_allowed(cfg, val) { return false } }
-        else if (val == "." || val == ".." || val.contains("/")) && !bdd.board.valid_rel_path(val) { return false }
+        else if (val == "." || val == ".." || val.contains("/")) && !cutaway.board.valid_rel_path(val) { return false }
     }
     true
 }

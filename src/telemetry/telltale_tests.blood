@@ -2,7 +2,7 @@
 ///
 /// Uses pure helpers, `std.sys.Env.Empty` and `std.sys.MemFs`: zero wall-clock sleeps, zero
 /// timing assertions, zero external daemons and zero `pub` items.
-namespace bdd.telemetry
+namespace cutaway.telemetry
 
 test "resolve_socket_path honours --no-telltale, --telltale-uds, TELLTALE_UDS and defaults" {
     let candidates = ["/run/user/1000/telltale.sock", "/tmp/telltale.sock"]

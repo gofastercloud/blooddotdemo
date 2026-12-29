@@ -3,7 +3,7 @@
 /// All SQLite mutations are serialised through `drain`, the only code that touches the
 /// `bsqlite.Database` handle. Producers hold only a `Channel<WriteCmd>` and submit through
 /// `submit`, which fails with `BoardError.Backpressure` when the bounded queue is full.
-namespace bdd.board
+namespace cutaway.board
 
 /// Maximum size of a receipt's `metrics_json` payload (SPEC.md §4.2).
 pub const METRICS_MAX_BYTES: u64 = 1024

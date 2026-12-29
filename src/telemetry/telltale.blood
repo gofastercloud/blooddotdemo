@@ -4,7 +4,7 @@
 /// locations, and posts RFC 8259 JSON batches to `POST /v1/ingest` over `std.sys.Unix` and
 /// `std.sys.Net`. When disabled (`--no-telltale`), absent, unreachable, or given non-finite
 /// values, emission degrades silently to a no-op without failing the calling pipeline stage.
-namespace bdd.telemetry
+namespace cutaway.telemetry
 
 /// Environment variable overriding the default `telltale.sock` endpoint path.
 pub const ENV_TELLTALE_UDS: str = "TELLTALE_UDS"

@@ -1,5 +1,5 @@
 /// Cutaway (`cutaway`) CLI entry point and subcommand wiring (SPEC.md §9).
-namespace bdd
+namespace cutaway
 
 /// Returns the semantic version of the `cutaway` CLI.
 pub fn version() -> str {
@@ -10,8 +10,8 @@ pub fn version() -> str {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let project_dir = resolve_project_dir()
-        let bdd_bin = resolve_bdd_bin(project_dir)
-        route_in(project_dir, bdd_bin, std.os.args())
+        let cutaway_bin = resolve_cutaway_bin(project_dir)
+        route_in(project_dir, cutaway_bin, std.os.args())
     }
 }
 
@@ -19,13 +19,13 @@ pub fn main() -> u8 {
 /// Public with the non-`Tasks` `needs` row (including `std.sys.Net` / `std.sys.Unix` for
 /// `mcp-board` Telltale emission) so MCP and routing tests drive it directly; `build` validates
 /// config and defers live scheduling to `route_in` (called by `main`).
-// bandage-ignore-next-line test-only-definition -- retained for src/board/mcp_server_tests.blood which drives bdd.route without std.tasks.Tasks.
+// bandage-ignore-next-line test-only-definition -- retained for src/board/mcp_server_tests.blood which drives cutaway.route without std.tasks.Tasks.
 pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     if argv.len() > 0 && argv[0] == "mcp-board" {
-        return bdd.board.run_mcp_board(argv)
+        return cutaway.board.run_mcp_board(argv)
     }
-    match bdd.cli.parse_result(argv.clone()) {
-        .Err(e) => fail_msg("cutaway", bdd.cli.message(e), 2),
+    match cutaway.cli.parse_result(argv.clone()) {
+        .Err(e) => fail_msg("cutaway", cutaway.cli.message(e), 2),
         .Ok(inv) => match inv.command {
             .Build => match build_orchestrator_config(".", "cutaway", inv) {
                 .Err(why) => fail_msg("cutaway build", why, 2),
@@ -35,34 +35,34 @@ pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.F
                 .Err(why) => fail_msg("cutaway render", why, 2),
                 .Ok(_) => fail_msg("cutaway render", "network/unix capability required (use route_in)", 2),
             },
-            .Doctor => bdd.cli.run(),
-            .McpBoard => bdd.board.run_mcp_board(argv),
+            .Doctor => cutaway.cli.run(),
+            .McpBoard => cutaway.board.run_mcp_board(argv),
             .Preview => run_preview_cmd(".", inv),
         },
     }
 }
 
-/// Routes one parsed argv against explicit `project_dir` and `bdd_bin` paths with live task
+/// Routes one parsed argv against explicit `project_dir` and `cutaway_bin` paths with live task
 /// scheduling enabled for `cutaway build`.
-pub fn route_in(project_dir: str, bdd_bin: str, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+pub fn route_in(project_dir: str, cutaway_bin: str, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     // `mcp-board` owns its own `--project` option, so it is routed before the strict CLI parser.
     if argv.len() > 0 && argv[0] == "mcp-board" {
-        return bdd.board.run_mcp_board(argv)
+        return cutaway.board.run_mcp_board(argv)
     }
-    match bdd.cli.parse_result(argv.clone()) {
-        .Err(e) => fail_msg("cutaway", bdd.cli.message(e), 2),
+    match cutaway.cli.parse_result(argv.clone()) {
+        .Err(e) => fail_msg("cutaway", cutaway.cli.message(e), 2),
         .Ok(inv) => match inv.command {
-            .Build => run_build(project_dir, bdd_bin, inv),
+            .Build => run_build(project_dir, cutaway_bin, inv),
             _ => route_non_build(project_dir, inv, argv),
         },
     }
 }
 
 /// Dispatches subcommands that do not require the `std.tasks.Tasks` scheduler.
-priv fn route_non_build(project_dir: str, inv: bdd.cli.Invocation, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+priv fn route_non_build(project_dir: str, inv: cutaway.cli.Invocation, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     match inv.command {
-        .Doctor => bdd.cli.run(),
-        .McpBoard => bdd.board.run_mcp_board(argv),
+        .Doctor => cutaway.cli.run(),
+        .McpBoard => cutaway.board.run_mcp_board(argv),
         .Preview => run_preview_cmd(project_dir, inv),
         .Render => run_render_cmd(project_dir, inv),
         .Build => fail_msg("cutaway build", "internal routing error", 2),
@@ -71,12 +71,12 @@ priv fn route_non_build(project_dir: str, inv: bdd.cli.Invocation, argv: Vec<str
 
 /// Runs `cutaway build`: resolves slug/harness/shots, invokes the 4-wave orchestrator, and prints
 /// the verified binary, contact sheet, and follow-up `cutaway preview` / `cutaway render` commands.
-priv fn run_build(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
-    let cfg = match build_orchestrator_config(project_dir, bdd_bin, inv) {
+priv fn run_build(project_dir: str, cutaway_bin: str, inv: cutaway.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    let cfg = match build_orchestrator_config(project_dir, cutaway_bin, inv) {
         .Ok(c) => c,
         .Err(why) => return fail_msg("cutaway build", why, 2),
     }
-    match bdd.pipeline.run_pipeline(cfg) {
+    match cutaway.pipeline.run_pipeline(cfg) {
         .Err(why) => fail_msg("cutaway build", why, 2),
         .Ok(.Failed { wave, slot_id, reason, events: _ }) => {
             fail_msg("cutaway build", "failed at wave ${wave} slot ${slot_id}: ${reason}", 1)
@@ -90,30 +90,30 @@ priv fn run_build(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> u8
 }
 
 /// Builds a validated `OrchestratorConfig` from CLI args, optional `demo.toml`, and board shots.
-pub fn build_orchestrator_config(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> Result<bdd.pipeline.OrchestratorConfig, str> needs { std.sys.Fs } {
+pub fn build_orchestrator_config(project_dir: str, cutaway_bin: str, inv: cutaway.cli.Invocation) -> Result<cutaway.pipeline.OrchestratorConfig, str> needs { std.sys.Fs } {
     let slug = resolve_demo_slug(project_dir, inv.name)?
     let harness = parse_driver_kind(inv.harness)?
     let duration_frames = duration_frames_for(inv.duration_s)?
     let board_shots = load_shots_from_board(project_dir)?
     let shots = if board_shots.len() > 0 { board_shots } else { default_shot_for_duration(duration_frames) }
-    let cfg = bdd.pipeline.default_orchestrator_config(project_dir, slug, harness, bdd_bin, move shots)
+    let cfg = cutaway.pipeline.default_orchestrator_config(project_dir, slug, harness, cutaway_bin, move shots)
     cfg.prompt = inv.prompt.clone()
     cfg.webapp_url = inv.url.clone()
     cfg.duration_frames = duration_frames
     cfg.concurrency = inv.concurrency
     cfg.telltale_uds = inv.telltale_uds.clone()
     cfg.no_telltale = inv.no_telltale
-    let _ = bdd.pipeline.validate_orchestrator_config(cfg)?
+    let _ = cutaway.pipeline.validate_orchestrator_config(cfg)?
     .Ok(cfg)
 }
 
 /// Runs `cutaway preview` (interactive Metal scrubber, low-SPP keyframes, draft MP4, or sheet).
-priv fn run_preview_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run_preview_cmd(project_dir: str, inv: cutaway.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let cfg = match build_preview_config(project_dir, inv) {
         .Ok(c) => c,
         .Err(why) => return fail_msg("cutaway preview", why, 2),
     }
-    match bdd.pipeline.run_preview(cfg, true) {
+    match cutaway.pipeline.run_preview(cfg, true) {
         .Err(why) => fail_msg("cutaway preview", why, 1),
         .Ok(res) => {
             if res.output_path.len() > 0 {
@@ -125,11 +125,11 @@ priv fn run_preview_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs {
 }
 
 /// Builds a validated `PreviewConfig` from CLI args, optional `demo.toml`, and board shots.
-pub fn build_preview_config(project_dir: str, inv: bdd.cli.Invocation) -> Result<bdd.pipeline.PreviewConfig, str> needs { std.sys.Fs } {
-    let mode = bdd.pipeline.parse_preview_mode(inv.mode)?
+pub fn build_preview_config(project_dir: str, inv: cutaway.cli.Invocation) -> Result<cutaway.pipeline.PreviewConfig, str> needs { std.sys.Fs } {
+    let mode = cutaway.pipeline.parse_preview_mode(inv.mode)?
     let slug = resolve_demo_slug(project_dir, inv.name)?
     let shots = load_shots_from_board(project_dir)?
-    let cfg = bdd.pipeline.PreviewConfig {
+    let cfg = cutaway.pipeline.PreviewConfig {
         project_dir: project_dir.clone(),
         demo_slug: slug,
         mode: mode,
@@ -140,20 +140,20 @@ pub fn build_preview_config(project_dir: str, inv: bdd.cli.Invocation) -> Result
         save_params: inv.save_params,
         shots: shots,
     }
-    let _ = bdd.pipeline.validate_preview_config(cfg)?
+    let _ = cutaway.pipeline.validate_preview_config(cfg)?
     .Ok(cfg)
 }
 
 /// Runs `cutaway render` (MetalRT + OIDN + deep AgX + AVAssetWriter + mandatory `bloodshot qa` gate).
-priv fn run_render_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+priv fn run_render_cmd(project_dir: str, inv: cutaway.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let cfg = match build_render_config(project_dir, inv) {
         .Ok(c) => c,
         .Err(why) => return fail_msg("cutaway render", why, 2),
     }
-    match bdd.pipeline.run_render(cfg) {
+    match cutaway.pipeline.run_render(cfg) {
         .Err(why) => fail_msg("cutaway render", why, 1),
         .Ok(receipt) => {
-            let msg = "cutaway render: ${receipt.output_path}\n  sha256:  ${receipt.output_sha256}\n  receipt: ${bdd.pipeline.RENDER_RECEIPT_PATH}\n"
+            let msg = "cutaway render: ${receipt.output_path}\n  sha256:  ${receipt.output_sha256}\n  receipt: ${cutaway.pipeline.RENDER_RECEIPT_PATH}\n"
             write_out(msg)
             0
         }
@@ -161,12 +161,12 @@ priv fn run_render_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs { 
 }
 
 /// Builds a validated `RenderConfig` from CLI args and optional `demo.toml` / board metadata.
-pub fn build_render_config(project_dir: str, inv: bdd.cli.Invocation) -> Result<bdd.pipeline.RenderConfig, str> needs { std.sys.Fs } {
-    let preset = bdd.pipeline.parse_render_preset(inv.preset)?
-    let denoise = bdd.pipeline.parse_denoise_backend(inv.denoise)?
+pub fn build_render_config(project_dir: str, inv: cutaway.cli.Invocation) -> Result<cutaway.pipeline.RenderConfig, str> needs { std.sys.Fs } {
+    let preset = cutaway.pipeline.parse_render_preset(inv.preset)?
+    let denoise = cutaway.pipeline.parse_denoise_backend(inv.denoise)?
     let slug = resolve_demo_slug(project_dir, inv.name)?
-    let output_path = if inv.output.len() > 0 { inv.output.clone() } else { bdd.pipeline.default_render_output(slug, preset)? }
-    let cfg = bdd.pipeline.default_render_config(project_dir, slug, output_path)
+    let output_path = if inv.output.len() > 0 { inv.output.clone() } else { cutaway.pipeline.default_render_output(slug, preset)? }
+    let cfg = cutaway.pipeline.default_render_config(project_dir, slug, output_path)
     cfg.preset = preset
     cfg.spp = inv.spp
     cfg.bounces = inv.bounces
@@ -176,17 +176,17 @@ pub fn build_render_config(project_dir: str, inv: bdd.cli.Invocation) -> Result<
     cfg.to_given = inv.to_given
     cfg.telltale_uds = inv.telltale_uds.clone()
     cfg.no_telltale = inv.no_telltale
-    let _ = bdd.pipeline.validate_render_config(cfg)?
+    let _ = cutaway.pipeline.validate_render_config(cfg)?
     .Ok(cfg)
 }
 
 /// Parses a harness driver name (`"agy"` or `"claude"`).
-priv fn parse_driver_kind(name: str) -> Result<bdd.harness.DriverKind, str> {
+priv fn parse_driver_kind(name: str) -> Result<cutaway.harness.DriverKind, str> {
     if name == "agy" {
-        return .Ok(bdd.harness.DriverKind.Agy)
+        return .Ok(cutaway.harness.DriverKind.Agy)
     }
     if name == "claude" {
-        return .Ok(bdd.harness.DriverKind.Claude)
+        return .Ok(cutaway.harness.DriverKind.Claude)
     }
     .Err("unknown harness '${name}': expected agy or claude")
 }
@@ -208,7 +208,7 @@ priv fn resolve_demo_slug(project_dir: str, cli_name: str) -> Result<str, str> n
 }
 
 priv fn validate_slug_value(slug: str) -> Result<str, str> {
-    if !bdd.board.valid_slug(slug) {
+    if !cutaway.board.valid_slug(slug) {
         return .Err("invalid demo name '${slug}'")
     }
     .Ok(slug.clone())
@@ -223,9 +223,9 @@ priv fn read_slug_from_demo_toml(project_dir: str) -> Result<str, str> needs { s
         std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(""),
         _ => return .Err("cannot read ${path}"),
     }
-    match bdd.cli.parse_demo_toml_result(text) {
+    match cutaway.cli.parse_demo_toml_result(text) {
         .Ok(inv) => .Ok(inv.name),
-        .Err(e) => .Err(bdd.cli.message(e)),
+        .Err(e) => .Err(cutaway.cli.message(e)),
     }
 }
 
@@ -240,7 +240,7 @@ priv fn query_board_opt(project_dir: str, sql: str, what: str) -> Result<Option<
         return .Err("whiteboard path is not a regular file: ${path}")
     }
     let db = try {
-        bdd.board.open_board_ro(path)?
+        cutaway.board.open_board_ro(path)?
     } catch {
         _ => return .Err("cannot open whiteboard read-only: ${path}"),
     }
@@ -263,11 +263,11 @@ priv fn read_slug_from_board(project_dir: str) -> Result<str, str> needs { std.s
 }
 
 /// Reads ordered shot frame specs from the whiteboard DB when present; returns empty otherwise.
-priv fn load_shots_from_board(project_dir: str) -> Result<Vec<bdd.pipeline.ShotFrameSpec>, str> needs { std.sys.Fs } {
+priv fn load_shots_from_board(project_dir: str) -> Result<Vec<cutaway.pipeline.ShotFrameSpec>, str> needs { std.sys.Fs } {
     let .Some(rows) = query_board_opt(project_dir, "SELECT shot_id, start_frame, end_frame, shot_kind FROM shots ORDER BY ordinal ASC", "shots")? else {
         return .Ok(Vec.new())
     }
-    let out: Vec<bdd.pipeline.ShotFrameSpec> = Vec.with_capacity(rows.len())
+    let out: Vec<cutaway.pipeline.ShotFrameSpec> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
         let shot_id = match rows.cell(i, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
         let kind = match rows.cell(i, 3) { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -275,7 +275,7 @@ priv fn load_shots_from_board(project_dir: str) -> Result<Vec<bdd.pipeline.ShotF
         let end_f = row_u64(rows, i, 2)
         let mid_f = if end_f > start_f { start_f + (end_f - start_f) / 2 } else { start_f }
         let hero_f = if end_f > start_f { end_f - 1 } else { start_f }
-        out.push(bdd.pipeline.ShotFrameSpec {
+        out.push(cutaway.pipeline.ShotFrameSpec {
             shot_id: shot_id,
             mid_frame: mid_f,
             hero_frame: hero_f,
@@ -288,7 +288,7 @@ priv fn load_shots_from_board(project_dir: str) -> Result<Vec<bdd.pipeline.ShotF
 /// Converts `duration_s` seconds to 60 fps frame count (falling back to `DEFAULT_DURATION_FRAMES` when zero).
 priv fn duration_frames_for(duration_s: u64) -> Result<u64, str> {
     if duration_s == 0 {
-        return .Ok(bdd.pipeline.DEFAULT_DURATION_FRAMES)
+        return .Ok(cutaway.pipeline.DEFAULT_DURATION_FRAMES)
     }
     if duration_s > std.i64.MAX.to_u64() / 60 {
         return .Err("duration_s exceeds supported frame range")
@@ -298,10 +298,10 @@ priv fn duration_frames_for(duration_s: u64) -> Result<u64, str> {
 
 /// Synthesises a default single-shot spec covering `total_frames` when a fresh
 /// `cutaway build` has not yet populated `.cutaway/whiteboard.db`.
-priv fn default_shot_for_duration(total_frames: u64) -> Vec<bdd.pipeline.ShotFrameSpec> {
+priv fn default_shot_for_duration(total_frames: u64) -> Vec<cutaway.pipeline.ShotFrameSpec> {
     let hero_f: u64 = if total_frames > 0 { total_frames - 1 } else { 0 }
-    let out: Vec<bdd.pipeline.ShotFrameSpec> = Vec.new()
-    out.push(bdd.pipeline.ShotFrameSpec {
+    let out: Vec<cutaway.pipeline.ShotFrameSpec> = Vec.new()
+    out.push(cutaway.pipeline.ShotFrameSpec {
         shot_id: "S01",
         mid_frame: total_frames / 2,
         hero_frame: hero_f,
@@ -318,7 +318,7 @@ priv fn row_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
 }
 
 /// Resolves the project directory from `$PWD` when absolute, otherwise `"."`.
-priv fn resolve_project_dir() -> str needs { std.sys.Env } {
+pub fn resolve_project_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("PWD") {
         .Some(p) => if p.starts_with("/") { std.path.normalize(p) } else { "." },
         .None => ".",
@@ -326,7 +326,7 @@ priv fn resolve_project_dir() -> str needs { std.sys.Env } {
 }
 
 /// Resolves `cutaway`'s executable path from `argv[0]` when available, otherwise `"cutaway"`.
-priv fn resolve_bdd_bin(project_dir: str) -> str needs { std.sys.Env } {
+pub fn resolve_cutaway_bin(project_dir: str) -> str needs { std.sys.Env } {
     let .Some(raw) = std.os.argv0_bytes() else {
         return "cutaway"
     }

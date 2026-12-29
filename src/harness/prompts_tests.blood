@@ -1,6 +1,6 @@
 /// Deterministic tests for the role prompts, receipt formatters and the driver lease & confinement guard
 /// (SPEC.md §4.1, §5, §6). Real temporary directories and planted symlinks; no Process spawn, no sleeps.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// A 64-digit lowercase hex digest for receipts.
 priv const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -48,12 +48,12 @@ priv fn dr_lease(owned: str, film: str, cas: str) -> AgentDriver needs { std.tes
 }
 
 /// Takes the pre-worker snapshot, failing the test with the reason if `film/` was refused.
-priv fn dr_snap(move d: AgentDriver) -> bdd.board.Snapshot needs { std.sys.Fs, std.test.Asserts } {
+priv fn dr_snap(move d: AgentDriver) -> cutaway.board.Snapshot needs { std.sys.Fs, std.test.Asserts } {
     match guard_begin(d) {
         .Ok(s) => s,
         .Err(why) => {
             std.test.fail_msg(why)
-            bdd.board.Snapshot { entries: Vec.new() }
+            cutaway.board.Snapshot { entries: Vec.new() }
         }
     }
 }
@@ -425,8 +425,8 @@ priv fn perm_decision_fs(cfg: AcpConfig, tc_json: str) -> bool needs { std.sys.F
 }
 
 test "ACP session/new uses project_dir cwd and permission gate allows MCP tools and scoped film writes" {
-    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
-    let ro = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "review", skill_refs: Vec.new() }
+    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
+    let ro = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "review", skill_refs: Vec.new() }
     let sn = std.json.Value.parse(session_new_request(2, cfg))?
     assert sn.get("params")?.get("cwd")?.as_str() == .Some("/proj")
     assert perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
@@ -469,7 +469,7 @@ test "ACP session/new uses project_dir cwd and permission gate allows MCP tools 
         std.sys.Fs.make_dir_all(work)?
         std.sys.write_text("${dir.path()}/outside.blood", "secret")?
         std.sys.Fs.symlink("${dir.path()}/outside.blood", "${proj}/film/spec.blood")?
-        let lcfg = AcpConfig { work_dir: work, project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
+        let lcfg = AcpConfig { work_dir: work, project_dir: proj.clone(), cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
         assert perm_decision_fs(lcfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
         assert perm_decision_fs(lcfg, "{\"kind\":\"read\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
         assert !perm_decision_fs(lcfg, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"${proj}/film/spec.blood\"}}")

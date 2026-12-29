@@ -5,27 +5,27 @@
 /// `proportional_cues` spreads draft captions over a known duration by character length, for
 /// engines such as Kokoro that return no timestamps. Nothing here reads the clock, the filesystem
 /// or the network, so every function is deterministic.
-namespace bdd.media
+namespace cutaway.media
 
 /// Sample rate of every WAV the pipeline writes, in hertz.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const WAV_RATE: u64 = 48000
 
 /// Bytes in the canonical PCM header written by `wav_header`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const WAV_HEADER_BYTES: u64 = 44
 
 /// Largest PCM payload whose RIFF size field (`36 + data_len`) still fits in 32 bits.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const WAV_MAX_DATA_BYTES: u64 = 4294967259
 
 /// One word of narration on the film timeline, with its span in whole milliseconds.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub struct WordCue { pub text: str, pub start_ms: u64, pub end_ms: u64 }
 
 /// The canonical 44-byte header for `data_len` bytes of 16-bit PCM at `WAV_RATE` with `channels` channels.
 /// Fails unless `channels` is 1 or 2, the payload holds whole 16-bit frames and its RIFF size fits 32 bits.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn wav_header(data_len: u64, channels: u64) -> Result<Vec<u8>, str> {
     if channels != 1 && channels != 2 {
         return .Err("WAV channels must be 1 or 2")
@@ -54,7 +54,7 @@ pub fn wav_header(data_len: u64, channels: u64) -> Result<Vec<u8>, str> {
 }
 
 /// Returns `pcm` (16-bit little-endian, `channels` channels, `WAV_RATE`) as a complete WAV file.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn wrap_pcm16(pcm: [u8], channels: u64) -> Result<Vec<u8>, str> {
     let header = wav_header(pcm.len(), channels)?
     let out = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + pcm.len())
@@ -64,7 +64,7 @@ pub fn wrap_pcm16(pcm: [u8], channels: u64) -> Result<Vec<u8>, str> {
 }
 
 /// Number of characters in `s`: UTF-8 lead bytes only, so a multi-byte character counts once.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn char_len(s: str) -> u64 {
     let n: u64 = 0
     for i in 0..s.len() {
@@ -76,7 +76,7 @@ pub fn char_len(s: str) -> u64 {
 }
 
 /// Splits `text` on single spaces, dropping the empty runs that repeated spaces leave behind.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn words_of(text: str) -> Vec<str> {
     let out = Vec.new()
     for w in text.split(" ") {
@@ -92,7 +92,7 @@ pub fn words_of(text: str) -> Vec<str> {
 /// Each word weighs its character count plus one for the space that follows it, so a sentence's
 /// share of the duration is the sum of its words' shares. Cues are contiguous, start at 0 and end
 /// exactly at `total_ms`. Returns no cues when there are no words or `total_ms` is 0.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn proportional_cues(sentences: Vec<str>, total_ms: u64) -> Vec<WordCue> {
     let words = Vec.new()
     for s in sentences {

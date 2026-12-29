@@ -2,7 +2,7 @@
 /// `--mcp-config .cutaway/mcp.json`, scoped `--allowedTools`), stages `.claude/skills` -> `.agents/skills` inside the
 /// work directory, runs the worker under the `owned_files` guard from `driver.blood`, and reads the terminal
 /// stream-json `result` event. Only `spawn_claude` and the staging calls touch the process or filesystem.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// The MCP config every headless worker loads, relative to its work directory (SPEC §5.2).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood

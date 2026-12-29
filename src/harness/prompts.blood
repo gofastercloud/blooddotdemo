@@ -4,7 +4,7 @@
 /// receive only the 5-field receipts (`shot_id`, `domain`, `artifact_sha256`, `metrics_json`,
 /// `verdict`) of their upstream slots, never upstream chat logs. A whole prompt must fit in
 /// `PROMPT_MAX_BYTES` (8 KiB) or it is refused.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// Largest prompt handed to a worker, in bytes (SPEC §4.1 item 3).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
@@ -18,65 +18,110 @@ pub enum Role { Producer, Capture, Geo, Materials, Audio, Lighting, Compositor, 
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub struct Receipt { shot_id: str, domain: str, artifact_sha256: str, metrics_json: str, verdict: str }
 
-/// Stable lowercase name of a role, used in prompts and logs.
-// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn role_name(role: Role) -> str {
+/// Single source of truth for static per-role metadata, prompt brief and director guide.
+priv struct RoleMeta {
+    name: str
+    wave: u64
+    owned_file: str
+    slot_domain: str
+    domain: str
+    brief: str
+    director: str
+}
+
+/// Returns the canonical metadata record for `role` (SPEC §3.2, §6, §8).
+priv fn role_meta(role: Role) -> RoleMeta {
     match role {
-        .Producer => "producer",
-        .Capture => "capture",
-        .Geo => "geo",
-        .Materials => "materials",
-        .Audio => "audio",
-        .Lighting => "lighting",
-        .Compositor => "compositor",
-        .Critic => "critic",
+        .Producer => RoleMeta {
+            name: "producer",
+            wave: 1,
+            owned_file: "film/spec.blood",
+            slot_domain: "Spec",
+            domain: "Edit",
+            brief: "You are the Producer (Wave 1). Write film/spec.blood: DemoParams, bind_controls (FilmParams time_ms/float with .Edit/.Look/.Camera domains), beat_grid (BeatGrid.new(BPM) as single clock for motion, light, and audio — moving a Seq.beat label moves neither), cuts/whips/holds, the ShotId enum, 960x540 pt HD layout (2x -> 1920x1080 px), and 3D screen quad sizes in SI metres (1.0 = 1 m).",
+            director: "Director guide: pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Follow verified Bloodshot idioms (first-film.md, celadon, copper_relay, cyborg_squirrel): SI metres (1.0 = 1 m), shared BeatGrid driving motion/light/audio, zero Smoothstep on spatial camera moves (use Ease.Bezier or cyclic trig orbits), non-default OpenPBR roughness, 3-point lighting, and AgX CinemaGrade with deep: true. Iterate keyframe-first: verify CLEAN, CPU scout (stage.scouting + stage.subject), BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
+        },
+        .Capture => RoleMeta {
+            name: "capture",
+            wave: 2,
+            owned_file: "film/captures.blood",
+            slot_domain: "Capture",
+            domain: "Edit",
+            brief: "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding native AVFoundation MP4/MOV VideoSource handles and static 1920x1080 PNG keyframes captured via ahmedh01/bloodcap MCP (list_screens, record_start with lead_mouse=true, mouse_to, record_pause/resume/stop, record_status, export_video, export_status; static PNGs go into Geometry3D, video plates stream on Stage.video_clipped), plus cursor/click timestamps (t_ns, u, v) aligned to the BeatGrid contact frames. Read .agents/skills/bloodcap-capture/SKILL.md.",
+            director: "",
+        },
+        .Geo => RoleMeta {
+            name: "geo",
+            wave: 2,
+            owned_file: "film/geo.blood",
+            slot_domain: "Geo",
+            domain: "Geo",
+            brief: "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry in SI metres (1.0 = 1 m) so lights, ao_radius, and lens units agree. Break razor edges with Mesh3D.beveled(BevelOptions { width, segments, angle_deg }) and Mesh3D.creased_normals(crease_deg); use lathe, slab, ring, cylinder, icosphere, cyclorama, or panel as in celadon and cyborg_squirrel. Pass per-triangle part_ids to Mesh3D.decimated(spec, part_ids) to lock seams. Upload static PNG screen textures into Geometry3D (never video plates).",
+            director: "",
+        },
+        .Materials => RoleMeta {
+            name: "materials",
+            wave: 2,
+            owned_file: "film/materials.blood",
+            slot_domain: "Materials",
+            domain: "Look",
+            brief: "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55 (looks like flat plastic). Set explicit roughness, metallic, base_ior, clearcoat/coat_roughness/coat_ior (e.g. clearcoat: 0.3, coat_roughness: 0.08 on display glass), emission where lit, and surface breakup via roughness_map/normal_map/ao_map, UV-free weathering/Weathering, triplanar_scale, MaterialMasks3D, or specular_aa.",
+            director: "",
+        },
+        .Audio => RoleMeta {
+            name: "audio",
+            wave: 2,
+            owned_file: "film/audio.blood",
+            slot_domain: "Audio",
+            domain: "Audio",
+            brief: "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues, and build_mix over 48 kHz Fal.ai stems (write_wav_i16, AudioClip.single). Drive UI clicks and harmonic ticks from the same BeatGrid and capture click timestamps as the picture (as in copper_relay). Master once to -16.5 LUFS and -1.6 dBTP (score.master_target and bounce_loop for seamless loops, verified doubled with qa --audio --loop). Silence stays silent — no hiss or room bed unless requested.",
+            director: "",
+        },
+        .Lighting => RoleMeta {
+            name: "lighting",
+            wave: 3,
+            owned_file: "film/lighting.blood",
+            slot_domain: "Lighting",
+            domain: "Camera",
+            brief: "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene, and project_screen_quad. Build a 3-point rig (key area_light/aimed_silk/softbox, fill or negative bounce_card, rim silk) plus Trace3D.hdri (Environment3D { studio: true }), exposure (2.0 = +1 stop), firefly_limit: 18.0, and filter_glossy. Frame in SI metres via Camera3D.photograph(eye, aim, focus, sensor_h, focal, stop) focusing on the hero near edge (e.g. 0.024 m sensor, 0.050-0.085 m focal, stop > 0.0). Zero Smoothstep or smoother on spatial camera moves: use ease_at(Ease.Bezier { .. }, u) or cyclic trig orbits. Emit stage.subject inside if stage.scouting.",
+            director: "",
+        },
+        .Compositor => RoleMeta {
+            name: "compositor",
+            wave: 3,
+            owned_file: "film/main.blood",
+            slot_domain: "Composite",
+            domain: "All",
+            brief: "You are the Compositor agent (Wave 3). Write film/main.blood: Rig implementing Painter, CanvasSpec { deep: true, ..CanvasSpec.hd1080p60() } (16-bit linear grading; SubSamples(8u8) for 2D, 1 outer tap + in-path Scene3D.begin_shutter and moving_instance_trs for 3D), Stage.video_clipped on project_screen_quad, TextReveal captions from word_cues, AgX CinemaGrade (studio_neutral(), apple_dark(), or explicit log_contrast/bloom/vignette; optional agx_ocio: true), <= 4,096 UI tris/quads/strokes, <= 256 shader rects/pass, <= 2 flashes/s, and run_parametric_cli inside provide { bloodshot.FilmHost }.",
+            director: "",
+        },
+        .Critic => RoleMeta {
+            name: "critic",
+            wave: 4,
+            owned_file: "",
+            slot_domain: "Verify",
+            domain: "All",
+            brief: "You are the Visual Critic (Wave 4), read-only. Inspect .cutaway/stills/contact_sheet.png, --pick x,y --at fN --json, --dump-layout fN --json, and --params --json. Check framing, contact shadow, key-width vs coat-roughness spread, razor edges, flat 0.55 roughness, Smoothstep glides, AgX clipping, and flash safety. Prefer a ParamTuned verdict carrying override_json, shot_id, and verify_frame (never write .cutaway/params.override.json or .cutaway/params.override.tmp.json directly); verifier.blood verifies --params-json before promoting.",
+            director: "",
+        },
     }
 }
 
+/// Stable lowercase name of a role, used in prompts and logs.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+pub fn role_name(role: Role) -> str { role_meta(role).name }
+
 /// The wave a role runs in: 1 Producer, 2 fan-out (Capture, Geo, Materials, Audio), 3 scene wiring, 4 verification.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn wave_of(role: Role) -> u64 {
-    match role {
-        .Producer => 1,
-        .Capture => 2,
-        .Geo => 2,
-        .Materials => 2,
-        .Audio => 2,
-        .Lighting => 3,
-        .Compositor => 3,
-        .Critic => 4,
-    }
-}
+pub fn wave_of(role: Role) -> u64 { role_meta(role).wave }
 
 /// The single canonical `film/`-prefixed file a role may change (SPEC §6). The Critic returns `""`:
 /// it is read-only on `film/`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn owned_file_of(role: Role) -> str {
-    match role {
-        .Producer => "film/spec.blood",
-        .Capture => "film/captures.blood",
-        .Geo => "film/geo.blood",
-        .Materials => "film/materials.blood",
-        .Audio => "film/audio.blood",
-        .Lighting => "film/lighting.blood",
-        .Compositor => "film/main.blood",
-        .Critic => "",
-    }
-}
+pub fn owned_file_of(role: Role) -> str { role_meta(role).owned_file }
 
 /// The whiteboard `slots.domain` pipeline stage name for a role (SPEC §6).
-pub fn slot_domain_of(role: Role) -> str {
-    match role {
-        .Producer => "Spec",
-        .Capture => "Capture",
-        .Geo => "Geo",
-        .Materials => "Materials",
-        .Audio => "Audio",
-        .Lighting => "Lighting",
-        .Compositor => "Composite",
-        .Critic => "Verify",
-    }
-}
+pub fn slot_domain_of(role: Role) -> str { role_meta(role).slot_domain }
 
 /// Maps a whiteboard `slots.domain` stage name to its canonical receipt `ParamDomain` (SPEC §6).
 pub fn param_domain_of_slot(slot_domain: str) -> Result<str, str> {
@@ -91,36 +136,25 @@ pub fn param_domain_of_slot(slot_domain: str) -> Result<str, str> {
 
 /// The `ParamDomain` a role's receipts are filed under (SPEC §6).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn domain_of(role: Role) -> str {
-    match role {
-        .Producer => "Edit",
-        .Capture => "Edit",
-        .Geo => "Geo",
-        .Materials => "Look",
-        .Audio => "Audio",
-        .Lighting => "Camera",
-        .Compositor => "All",
-        .Critic => "All",
-    }
-}
+pub fn domain_of(role: Role) -> str { role_meta(role).domain }
 
 /// Renders one receipt as compact single-line JSON with exactly the five SPEC §4.1 fields.
 /// Fails closed: every field is validated, and `metrics_json` must be a JSON object within
-/// `bdd.board.METRICS_MAX_BYTES`. Empty `shot_id` is accepted for film-wide (SQL `NULL`) receipts,
+/// `cutaway.board.METRICS_MAX_BYTES`. Empty `shot_id` is accepted for film-wide (SQL `NULL`) receipts,
 /// and board `slots.domain` values are canonicalised to their SPEC §6 `ParamDomain`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn format_receipt(r: Receipt) -> Result<str, str> {
-    if r.shot_id.len() > 0 && !bdd.board.valid_slot_id(r.shot_id) {
+    if r.shot_id.len() > 0 && !cutaway.board.valid_slot_id(r.shot_id) {
         return .Err("receipt shot_id is invalid")
     }
     let domain = normalize_receipt_domain(r.domain)?
-    if !bdd.board.valid_sha256(r.artifact_sha256) {
+    if !cutaway.board.valid_sha256(r.artifact_sha256) {
         return .Err("receipt artifact_sha256 is not 64 lowercase hex digits")
     }
     if !metrics_ok(r.metrics_json) {
         return .Err("receipt metrics_json must be a JSON object of at most 1024 bytes")
     }
-    if !bdd.board.valid_verdict(r.verdict) {
+    if !cutaway.board.valid_verdict(r.verdict) {
         return .Err("receipt verdict is invalid: ${r.verdict}")
     }
     let metrics = json_escape(r.metrics_json)?
@@ -133,14 +167,14 @@ pub fn format_receipt(r: Receipt) -> Result<str, str> {
 /// Fails if an identifier or receipt is invalid, or if the result exceeds `PROMPT_MAX_BYTES`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn build_prompt(role: Role, slot_id: str, shot_id: str, receipts: Vec<Receipt>) -> Result<str, str> {
-    if !bdd.board.valid_slot_id(slot_id) {
+    if !cutaway.board.valid_slot_id(slot_id) {
         return .Err("prompt slot id is invalid")
     }
     if shot_id.len() == 0 {
         if !is_film_wide_role(role) {
             return .Err("prompt shot id is required for shot-scoped role")
         }
-    } else if !bdd.board.valid_slot_id(shot_id) {
+    } else if !cutaway.board.valid_slot_id(shot_id) {
         return .Err("prompt shot id is invalid")
     }
     let text = render_template(role, slot_id, shot_id)
@@ -159,7 +193,8 @@ pub fn build_prompt(role: Role, slot_id: str, shot_id: str, receipts: Vec<Receip
 /// so the prompt prefix stays byte-stable for KV-cache reuse (SPEC.md §4.1).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
-    let owned = owned_file_of(role)
+    let meta = role_meta(role)
+    let owned = meta.owned_file
     let scope = if owned.len() == 0 {
         "You are READ-ONLY on film/: do not modify any file under film/, .cutaway/params.override.json, or .cutaway/params.override.tmp.json. Return parameter overrides inside the ParamTuned verdict's override_json field."
     } else {
@@ -168,28 +203,12 @@ priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
     let shot_label = if shot_id.len() == 0 { "none" } else { shot_id }
     let text = RULES.clone()
     text.push("\n")
-    text.push(role_brief(role))
+    text.push(meta.brief)
     text.push("\nScope: ${scope}\n")
-    text.push(director_note(role))
+    text.push(meta.director)
     text.push(critic_note(role))
-    text.push("\nSlot: ${slot_id}   Shot: ${shot_label}   Wave: ${wave_of(role)}   Domain: ${domain_of(role)}   Stage: ${slot_domain_of(role)}\n")
+    text.push("\nSlot: ${slot_id}   Shot: ${shot_label}   Wave: ${meta.wave}   Domain: ${meta.domain}   Stage: ${meta.slot_domain}\n")
     text
-}
-
-/// Self-contained director brief for the Wave 1 Producer, empty for every other role. Works in
-/// any fresh project directory without requiring a local skill file, staying within `PROMPT_MAX_BYTES`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-priv fn director_note(role: Role) -> str {
-    match role {
-        .Producer => "Director guide: pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Follow verified Bloodshot idioms (first-film.md, celadon, copper_relay, cyborg_squirrel): SI metres (1.0 = 1 m), shared BeatGrid driving motion/light/audio, zero Smoothstep on spatial camera moves (use Ease.Bezier or cyclic trig orbits), non-default OpenPBR roughness, 3-point lighting, and AgX CinemaGrade with deep: true. Iterate keyframe-first: verify CLEAN, CPU scout (stage.scouting + stage.subject), BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
-        .Capture => "",
-        .Geo => "",
-        .Materials => "",
-        .Audio => "",
-        .Lighting => "",
-        .Compositor => "",
-        .Critic => "",
-    }
 }
 
 /// Parameter-first fail-closed rules appended strictly to the Wave 4 Visual Critic prompt.
@@ -197,21 +216,6 @@ priv fn critic_note(role: Role) -> str {
     match role {
         .Critic => "Critic rules:\n- Rule 1 (Parameter-first): tune exposure, camera distance, DOF stop, roughness/clearcoat, or key-light angle/width by returning verdict \"ParamTuned\" with shot_id, verify_frame, and override_json (JSON object; verifier.blood also accepts params_override). To widen a glaze/glass highlight, remember celadon's rule: wider key softens the shadow at fixed flux; rougher coat spreads the reflection while the shadow stays put — choose by the shadow. verifier.blood stages .cutaway/params.override.tmp.json, verifies --params-json, and promotes to .cutaway/params.override.json only after passing. Never write .cutaway/params.override.json or .cutaway/params.override.tmp.json directly.\n- Rule 2 (Targeted bounce): return BounceSlot only for structural defects (wrong UI capture state, clipped/razor un-bevelled 3D mesh, default 0.55 plastic roughness, Smoothstep camera glide, overlapping callout, or flash-rate breach), capped at 2 bounces per slot.\n",
         _ => "",
-    }
-}
-
-/// The role-specific brief (SPEC §3.2, §6, §8) grounded in verified Bloodshot reference idioms.
-// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-priv fn role_brief(role: Role) -> str {
-    match role {
-        .Producer => "You are the Producer (Wave 1). Write film/spec.blood: DemoParams, bind_controls (FilmParams time_ms/float with .Edit/.Look/.Camera domains), beat_grid (BeatGrid.new(BPM) as single clock for motion, light, and audio — moving a Seq.beat label moves neither), cuts/whips/holds, the ShotId enum, 960x540 pt HD layout (2x -> 1920x1080 px), and 3D screen quad sizes in SI metres (1.0 = 1 m).",
-        .Capture => "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding native AVFoundation MP4/MOV VideoSource handles and static 1920x1080 PNG keyframes captured via ahmedh01/bloodcap MCP (list_screens, record_start with lead_mouse=true, mouse_to, record_pause/resume/stop, record_status, export_video, export_status; static PNGs go into Geometry3D, video plates stream on Stage.video_clipped), plus cursor/click timestamps (t_ns, u, v) aligned to the BeatGrid contact frames. Read .agents/skills/bloodcap-capture/SKILL.md.",
-        .Geo => "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry in SI metres (1.0 = 1 m) so lights, ao_radius, and lens units agree. Break razor edges with Mesh3D.beveled(BevelOptions { width, segments, angle_deg }) and Mesh3D.creased_normals(crease_deg); use lathe, slab, ring, cylinder, icosphere, cyclorama, or panel as in celadon and cyborg_squirrel. Pass per-triangle part_ids to Mesh3D.decimated(spec, part_ids) to lock seams. Upload static PNG screen textures into Geometry3D (never video plates).",
-        .Materials => "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55 (looks like flat plastic). Set explicit roughness, metallic, base_ior, clearcoat/coat_roughness/coat_ior (e.g. clearcoat: 0.3, coat_roughness: 0.08 on display glass), emission where lit, and surface breakup via roughness_map/normal_map/ao_map, UV-free weathering/Weathering, triplanar_scale, MaterialMasks3D, or specular_aa.",
-        .Audio => "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues, and build_mix over 48 kHz Fal.ai stems (write_wav_i16, AudioClip.single). Drive UI clicks and harmonic ticks from the same BeatGrid and capture click timestamps as the picture (as in copper_relay). Master once to -16.5 LUFS and -1.6 dBTP (score.master_target and bounce_loop for seamless loops, verified doubled with qa --audio --loop). Silence stays silent — no hiss or room bed unless requested.",
-        .Lighting => "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene, and project_screen_quad. Build a 3-point rig (key area_light/aimed_silk/softbox, fill or negative bounce_card, rim silk) plus Trace3D.hdri (Environment3D { studio: true }), exposure (2.0 = +1 stop), firefly_limit: 18.0, and filter_glossy. Frame in SI metres via Camera3D.photograph(eye, aim, focus, sensor_h, focal, stop) focusing on the hero near edge (e.g. 0.024 m sensor, 0.050-0.085 m focal, stop > 0.0). Zero Smoothstep or smoother on spatial camera moves: use ease_at(Ease.Bezier { .. }, u) or cyclic trig orbits. Emit stage.subject inside if stage.scouting.",
-        .Compositor => "You are the Compositor agent (Wave 3). Write film/main.blood: Rig implementing Painter, CanvasSpec { deep: true, ..CanvasSpec.hd1080p60() } (16-bit linear grading; SubSamples(8u8) for 2D, 1 outer tap + in-path Scene3D.begin_shutter and moving_instance_trs for 3D), Stage.video_clipped on project_screen_quad, TextReveal captions from word_cues, AgX CinemaGrade (studio_neutral(), apple_dark(), or explicit log_contrast/bloom/vignette; optional agx_ocio: true), <= 4,096 UI tris/quads/strokes, <= 256 shader rects/pass, <= 2 flashes/s, and run_parametric_cli inside provide { bloodshot.FilmHost }.",
-        .Critic => "You are the Visual Critic (Wave 4), read-only. Inspect .cutaway/stills/contact_sheet.png, --pick x,y --at fN --json, --dump-layout fN --json, and --params --json. Check framing, contact shadow, key-width vs coat-roughness spread, razor edges, flat 0.55 roughness, Smoothstep glides, AgX clipping, and flash safety. Prefer a ParamTuned verdict carrying override_json, shot_id, and verify_frame (never write .cutaway/params.override.json or .cutaway/params.override.tmp.json directly); verifier.blood verifies --params-json before promoting.",
     }
 }
 
@@ -246,7 +250,7 @@ priv fn is_domain(d: str) -> bool {
 /// True when `m` is a JSON object of at most `METRICS_MAX_BYTES` bytes.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn metrics_ok(m: str) -> bool {
-    if m.len() == 0 || m.len() > bdd.board.METRICS_MAX_BYTES || !m.starts_with("{") || !m.ends_with("}") {
+    if m.len() == 0 || m.len() > cutaway.board.METRICS_MAX_BYTES || !m.starts_with("{") || !m.ends_with("}") {
         return false
     }
     try {

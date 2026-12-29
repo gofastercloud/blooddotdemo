@@ -5,7 +5,7 @@
 /// returns `Result<str, str>`; `dispatch` turns the text into a successful tool result and the
 /// message into an error result. Writes go through the single-writer `store.submit` / `store.drain`
 /// pair (SPEC.md §4.1).
-namespace bdd.board
+namespace cutaway.board
 
 /// The MCP catalogue of the five whiteboard tools, or an error if a schema is malformed.
 pub fn build_catalog() -> Result<mcp.Catalog, str> {
@@ -280,8 +280,8 @@ pub fn check_module_with(project: str, obj: std.json.Value, exec: (std.sys.Comma
     }
     let script = resolve_bloodshot_script(project)
     let out = run_in_with(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS, CMD_OUTPUT_MAX_BYTES, exec)?
-    let tt_cfg = bdd.telemetry.config_from_cli("", false)
-    let _ = bdd.telemetry.emit_check_module_ms(tt_cfg, slug, slot_id, out.elapsed_ms)
+    let tt_cfg = cutaway.telemetry.config_from_cli("", false)
+    let _ = cutaway.telemetry.emit_check_module_ms(tt_cfg, slug, slot_id, out.elapsed_ms)
     let code = exit_code(out.status)
     let stdout = bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)
     let stderr = bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)

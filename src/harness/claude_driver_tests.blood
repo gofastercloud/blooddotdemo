@@ -1,7 +1,7 @@
 /// Deterministic tests for the headless `claude -p` driver (SPEC.md §5.2): argv, tool scoping, skills staging,
 /// stream-json outcome parsing and the refusal paths of `run_worker`. Real temporary directories and planted
 /// symlinks only. Nothing spawns `claude`, and there are no wall-clock sleeps.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// The argv a default-scoped run must produce, in order (SPEC §5.2).
 priv const WANT_TOOLS: str = "Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*"

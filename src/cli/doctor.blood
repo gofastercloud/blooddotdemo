@@ -3,7 +3,7 @@
 ///
 /// Two layers keep the checks testable. `probe` is the only code that touches the host (env, files,
 /// child processes). `evaluate` is pure: it judges a `HostFacts` record, so `blood test` never spawns.
-namespace bdd.cli
+namespace cutaway.cli
 
 /// What the host looks like. Empty strings and `false` mean "not found".
 pub struct HostFacts {
@@ -39,7 +39,7 @@ pub const PROBE_TIMEOUT_NS: u64 = 10000000000
 pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? ""
     let path_var = std.sys.Env.var("PATH") ?? ""
-    let bloodcap = match bdd.media.resolve_bloodcap_bin(std.sys.Env.var(bdd.media.BLOODCAP_ENV_VAR)) {
+    let bloodcap = match cutaway.media.resolve_bloodcap_bin(std.sys.Env.var(cutaway.media.BLOODCAP_ENV_VAR)) {
         .Ok(candidate) => if exists_at(candidate) { candidate } else { "" },
         .Err(_) => "",
     }
@@ -67,7 +67,7 @@ pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
     out.push(DoctorCheck { name: "clang -std=c23", ok: clang_ok(f.clang_version), detail: found_text(f.clang_version, "clang ${f.clang_version} (need 16+)", "clang not found on PATH") })
     out.push(DoctorCheck { name: "Bloodshot 0.0.23 workspace", ok: f.bloodshot_ws, detail: found(f.bloodshot_ws, BLOODSHOT_TOOLCHAIN_DIR, "missing ~/.cache/cutaway/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}") })
     out.push(DoctorCheck { name: "OIDN 2.5.1", ok: f.oidn_present, detail: found(f.oidn_present, "~/.local/opt/oidn", "missing ~/.local/opt/oidn") })
-    out.push(DoctorCheck { name: "BloodCap", ok: f.bloodcap_path != "", detail: found_text(f.bloodcap_path, f.bloodcap_path, "missing ${bdd.media.DEFAULT_BLOODCAP_BIN} (or set ${bdd.media.BLOODCAP_ENV_VAR})") })
+    out.push(DoctorCheck { name: "BloodCap", ok: f.bloodcap_path != "", detail: found_text(f.bloodcap_path, f.bloodcap_path, "missing ${cutaway.media.DEFAULT_BLOODCAP_BIN} (or set ${cutaway.media.BLOODCAP_ENV_VAR})") })
     out.push(DoctorCheck { name: "ffmpeg", ok: f.ffmpeg, detail: found(f.ffmpeg, "on PATH", "not on PATH") })
     out.push(DoctorCheck { name: "afconvert", ok: f.afconvert, detail: found(f.afconvert, "/usr/bin/afconvert", "/usr/bin/afconvert missing") })
     out.push(DoctorCheck { name: "FAL_KEY", ok: f.fal_key, detail: found(f.fal_key, "set (value hidden)", "not set") })

@@ -7,7 +7,7 @@
 ///   - `draft`: fast `960x540 @ 30fps` MP4 preview (`.cutaway/preview-draft.mp4`)
 ///   - `sheet`: clears stale stills/sheet, re-renders low-SPP keyframes with `--set` overrides and
 ///     opens `.cutaway/stills/contact_sheet.png` (persisting overrides when `--save-params` is set)
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Preview execution modes accepted by `cutaway preview --mode`.
 pub enum PreviewMode { Interactive, Keyframes, Draft, Sheet }
@@ -62,7 +62,7 @@ pub fn default_preview_config(project_dir: str, demo_slug: str) -> PreviewConfig
 
 /// Validates slug, dimensions, SPP and `--set` pairs before launching any preview subprocess.
 pub fn validate_preview_config(cfg: PreviewConfig) -> Result<(), str> {
-    if !bdd.board.valid_slug(cfg.demo_slug) {
+    if !cutaway.board.valid_slug(cfg.demo_slug) {
         return .Err("invalid demo_slug for preview: ${cfg.demo_slug}")
     }
     if cfg.project_dir.len() == 0 || !valid_safe_arg(cfg.project_dir) {
@@ -72,7 +72,7 @@ pub fn validate_preview_config(cfg: PreviewConfig) -> Result<(), str> {
         return .Err("preview --spp must be positive")
     }
     let _ = parse_size_px(cfg.size)?
-    if cfg.shot.len() > 0 && !bdd.board.valid_slot_id(cfg.shot) {
+    if cfg.shot.len() > 0 && !cutaway.board.valid_slot_id(cfg.shot) {
         return .Err("invalid --shot filter: ${cfg.shot}")
     }
     for entry in cfg.sets {

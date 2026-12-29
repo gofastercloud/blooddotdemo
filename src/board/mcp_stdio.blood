@@ -1,7 +1,7 @@
 /// Stdio transport for `cutaway mcp-board` (SPEC.md §4.3). `pkg/mcp` is sans-I/O: `mcp.stdio.Runner`
 /// owns the stdin/stdout framing (newline-delimited JSON-RPC) and this module routes each event
 /// from `mcp.Session` to `mcp_tools.dispatch` and the JSON-RPC error replies.
-namespace bdd.board
+namespace cutaway.board
 
 /// Server name and version advertised in `initialize`.
 priv const SERVER_NAME: str = "cutaway"
@@ -20,7 +20,7 @@ pub fn serve(project: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
 /// Opens the MCP session over `catalog` and pumps stdio until the transport stops.
 priv fn start(project: str, move catalog: mcp.Catalog) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     try {
-        let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), bdd.version()), move catalog)?
+        let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), cutaway.version()), move catalog)?
         let runner = mcp.stdio.Runner.new()
         pump(project, mut runner, mut session)
         0

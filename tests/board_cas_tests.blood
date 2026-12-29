@@ -1,6 +1,6 @@
 /// Deterministic tests for the whiteboard schema, bounded writer queue and `expected_rev` CAS.
 /// Uses a temporary on-disk WAL database; no Process spawn and no wall-clock sleeps.
-namespace bdd.board
+namespace cutaway.board
 
 priv fn cas_test_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query(sql)?

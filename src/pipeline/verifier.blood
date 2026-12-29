@@ -5,7 +5,7 @@
 ///   - Tier 2: low-SPP stills, contact sheet, image probe, CPU scout, and multi-point `--pick`.
 ///   - Tier 3: Parameter-First Visual Critic override promotion and bounded (`<= 2`) slot bounces.
 /// Pure parsers and command builders take values directly so unit tests never spawn or sleep.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 pub const BLOODSHOT_SCRIPT: str = "./scripts/bloodshot"
 pub const STILLS_DIR: str = ".cutaway/stills"
@@ -72,13 +72,13 @@ pub fn default_config(project_dir: str, demo_slug: str) -> VerifierConfig {
 
 /// Relative path to `./target/<demo_slug>` after slug validation.
 pub fn target_binary_path(demo_slug: str) -> Result<str, str> {
-    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verifier: ${demo_slug}") }
+    if !cutaway.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verifier: ${demo_slug}") }
     .Ok("./target/${demo_slug}")
 }
 
 /// Builds the Tier 1 `./scripts/bloodshot verify <slug>` command.
 pub fn bloodshot_verify_cmd(project_dir: str, demo_slug: str) -> Result<std.sys.Command, str> {
-    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verify: ${demo_slug}") }
+    if !cutaway.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for verify: ${demo_slug}") }
     .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "verify", demo_slug.clone()], VERIFY_TIMEOUT_NS))
 }
 
@@ -89,7 +89,7 @@ pub fn lint_cmd(project_dir: str, demo_slug: str) -> Result<std.sys.Command, str
 
 /// Builds `./scripts/bloodshot scout <slug> --at f<frame> --json`.
 pub fn scout_cmd(project_dir: str, demo_slug: str, frame: u64) -> Result<std.sys.Command, str> {
-    if !bdd.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for scout: ${demo_slug}") }
+    if !cutaway.board.valid_slug(demo_slug) { return .Err("invalid demo_slug for scout: ${demo_slug}") }
     .Ok(make_cmd(project_dir, [BLOODSHOT_SCRIPT.clone(), "scout", demo_slug.clone(), "--at", "f${frame}", "--json"], VERIFY_TIMEOUT_NS))
 }
 
@@ -267,7 +267,7 @@ pub fn parse_critic_action(json: str) -> Result<CriticAction, str> {
     if verdict == "BounceSlot" {
         let slot_id = json_str(obj, "slot_id")
         let reason = json_str(obj, "reason")
-        if !bdd.board.valid_slot_id(slot_id) || reason.trim().len() == 0 { return .Err("BounceSlot requires a valid slot_id and non-empty reason") }
+        if !cutaway.board.valid_slot_id(slot_id) || reason.trim().len() == 0 { return .Err("BounceSlot requires a valid slot_id and non-empty reason") }
         return .Ok(CriticAction.BounceSlot { slot_id: slot_id, reason: reason })
     }
     .Err("unknown critic verdict: ${verdict}")
@@ -380,9 +380,9 @@ priv fn run_checked(cmd: std.sys.Command, label: str) -> Result<str, str> needs 
     if out.timed_out || out.truncated { return .Err("${label} timed out or exceeded ${VERIFIER_MAX_OUTPUT_BYTES} bytes") }
     match out.status {
         .Code { code } => if code.to_u64() == 0 {
-            .Ok(bdd.board.bytes_to_capped_str(out.stdout, VERIFIER_MAX_OUTPUT_BYTES))
+            .Ok(cutaway.board.bytes_to_capped_str(out.stdout, VERIFIER_MAX_OUTPUT_BYTES))
         } else {
-            .Err("${label} failed (exit ${code}): ${bdd.board.bytes_to_capped_str(out.stderr, 512)}")
+            .Err("${label} failed (exit ${code}): ${cutaway.board.bytes_to_capped_str(out.stderr, 512)}")
         },
         _ => .Err("${label} terminated by signal"),
     }

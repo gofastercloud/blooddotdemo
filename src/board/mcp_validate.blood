@@ -2,7 +2,7 @@
 ///
 /// Every function takes plain values and returns a verdict, so the MCP boundary can reject bad
 /// input before any filesystem, SQLite or process call is made.
-namespace bdd.board
+namespace cutaway.board
 
 /// Longest slot identifier accepted from a tool call, in bytes.
 priv const SLOT_ID_MAX_BYTES: u64 = 255

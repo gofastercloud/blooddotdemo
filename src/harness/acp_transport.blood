@@ -1,7 +1,7 @@
 /// Stdio framing, bounded line reader, and live subprocess lifecycle for ACP v1 (SPEC.md §5.1).
 /// Frames UTF-8 JSON-RPC 2.0 messages as `\n`-delimited lines, captures `stderr` boundedly to
 /// `.cutaway/logs/<slot_id>.stderr.log`, and calls `abort_live` (kill + reap) on every failure path.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// Maximum byte size accepted for one JSON-RPC 2.0 frame on stdin or stdout (1 MiB).
 pub const ACP_MAX_LINE_BYTES: u64 = 1048576
@@ -111,7 +111,7 @@ pub fn stdout_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
 
 priv fn slot_log_path(project_dir: str, slot_id: str, stream: str) -> Result<str, str> {
     if !safe_abs_path(project_dir) { return .Err("project_dir must be a safe absolute path") }
-    if !bdd.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for ${stream} log") }
+    if !cutaway.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for ${stream} log") }
     let base = if project_dir == "/" { "" } else { project_dir.clone() }
     .Ok("${base}/.cutaway/logs/${slot_id}.${stream}.log")
 }
@@ -124,18 +124,18 @@ pub fn write_slot_stdout_log(project_dir: str, slot_id: str, text: str) -> () ne
     write_log_file(log_path, buf)
 }
 
-/// Resolves `raw` (such as `cfg.bdd_bin`) to a safe absolute executable path suitable for ACP
+/// Resolves `raw` (such as `cfg.cutaway_bin`) to a safe absolute executable path suitable for ACP
 /// `session/new` `mcpServers[].command`. Explicit paths containing `/` are normalised and verified
 /// in place (fail-closed); empty or bare names check `argv[0]` first and then `PATH`.
-pub fn resolve_bdd_bin_path(raw: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
-    resolve_bdd_bin_with(raw, read_argv0_str(), project_dir)
+pub fn resolve_cutaway_bin_path(raw: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_cutaway_bin_with(raw, read_argv0_str(), project_dir)
 }
 
-/// Pure-input variant of `resolve_bdd_bin_path` accepting an explicit `arg0` for deterministic testing.
-pub fn resolve_bdd_bin_with(raw: str, arg0: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+/// Pure-input variant of `resolve_cutaway_bin_path` accepting an explicit `arg0` for deterministic testing.
+pub fn resolve_cutaway_bin_with(raw: str, arg0: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     if raw.contains("/") {
-        let .Some(norm) = normalize_exec_candidate(raw, project_dir) else { return .Err("bdd_bin is not a safe executable path: ${raw}") }
-        return if is_executable_file(norm) { .Ok(norm) } else { .Err("bdd_bin is not an executable file: ${norm}") }
+        let .Some(norm) = normalize_exec_candidate(raw, project_dir) else { return .Err("cutaway_bin is not a safe executable path: ${raw}") }
+        return if is_executable_file(norm) { .Ok(norm) } else { .Err("cutaway_bin is not an executable file: ${norm}") }
     }
     if arg0.len() > 0 {
         if arg0.contains("/") {
@@ -146,7 +146,7 @@ pub fn resolve_bdd_bin_with(raw: str, arg0: str, project_dir: str) -> Result<str
     if target != arg0 {
         if find_exec_on_path(target) is .Some(found) { return .Ok(found) }
     }
-    .Err("cannot resolve bdd_bin '${target}' to an absolute executable path (checked argv[0] and PATH)")
+    .Err("cannot resolve cutaway_bin '${target}' to an absolute executable path (checked argv[0] and PATH)")
 }
 
 priv fn read_argv0_str() -> str needs { std.sys.Env } {

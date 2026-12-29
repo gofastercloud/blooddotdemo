@@ -5,85 +5,85 @@
 /// Every HTTP call goes through `http.Client`, so tests run on `http.Client.Stub` with no network.
 /// Builders and parsers are pure. The key is sent only in the `Authorization` header and is never
 /// copied into an error message.
-namespace bdd.media
+namespace cutaway.media
 
 /// Queue root for every Fal endpoint.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_QUEUE_BASE: str = "https://queue.fal.run"
 
 /// Timeout for each Fal request, in milliseconds. Music can take minutes, so this is generous.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_TIMEOUT_MS: u64 = 900000
 
 /// Cap on a status-stream body, in bytes.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_STATUS_BYTES: u64 = 1048576
 
 /// Cap on a downloaded audio file, in bytes (128 MiB).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_AUDIO_BYTES: u64 = 134217728
 
 /// Maximum allowed length of a Fal `request_id` (`[A-Za-z0-9_-]{1,128}`).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_REQUEST_ID_BYTES: u64 = 128
 
 /// Status-stream reads before giving up on a request that never reports `COMPLETED`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const FAL_MAX_STREAM_READS: u64 = 5
 
 /// The Fal models the audio bus calls (SPEC.md §7.2).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub enum FalModel { ElevenTts, Kokoro, MusicV25, SfxV3 }
 
 /// One word or phrase with its engine-reported start and end, in seconds.
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub struct WordStamp { text: str, start: f64, end: f64 }
 
 /// The audio file to fetch and the word timestamps that came with it (empty when the engine gives none).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub struct FalResult { url: str, stamps: Vec<WordStamp> }
 
 /// Decoded audio: the file bytes as Fal returned them, plus any word timestamps. TTS bytes are raw
 /// 16-bit PCM at 48 kHz, so pass them through `wrap_pcm16`. Kokoro returns WAV (SPEC §7.2); music
 /// and SFX formats are not checked here, so decode them on ingest.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub struct FalAudio { bytes: Vec<u8>, stamps: Vec<WordStamp> }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct TtsInput { text: str, output_format: str, timestamps: bool }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct PromptInput { prompt: str }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct MusicInput { prompt: str, music_length_ms: u64, force_instrumental: bool }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct SfxInput { text: str, duration_seconds: f64 }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct SubmitReply { request_id: str }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct StatusFrame { status: str }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct AudioRef { url: str }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct AudioOnlyReply { audio: AudioRef }
 
 @derive(std.Json)
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 struct TtsReply { audio: AudioRef, timestamps: Vec<WordStamp> }
 
 /// The Fal endpoint path for `m`, relative to `FAL_QUEUE_BASE`.
@@ -98,7 +98,7 @@ pub fn FalModel.endpoint(m: FalModel) -> str {
 
 /// The JSON request body for `m`. `text` is the narration, caption or prompt; `duration_ms` sets
 /// the length of music and sound effects and is ignored by the speech models.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn request_body(m: FalModel, text: str, duration_ms: u64) -> str {
     match m {
         .ElevenTts => std.json.encode(TtsInput { text: text.clone(), output_format: "pcm_48000", timestamps: true }),
@@ -109,7 +109,7 @@ pub fn request_body(m: FalModel, text: str, duration_ms: u64) -> str {
 }
 
 /// Runs one generation end to end and returns its audio. Fails before any request when `key` is empty.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn generate(key: str, m: FalModel, text: str, duration_ms: u64) -> Result<FalAudio, str> needs { http.Client } {
     if key.len() == 0 {
         return .Err("FAL_KEY is empty")
@@ -124,7 +124,7 @@ pub fn generate(key: str, m: FalModel, text: str, duration_ms: u64) -> Result<Fa
 }
 
 /// Queues `body` for `m` and returns the Fal request id.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn submit(key: str, m: FalModel, body: str) -> Result<str, str> needs { http.Client } {
     let url = "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}"
     let req = fal_request(http.Method.Post, url, key, "submit")?.with_json_body(body)
@@ -133,7 +133,7 @@ pub fn submit(key: str, m: FalModel, body: str) -> Result<str, str> needs { http
 }
 
 /// Validates that `id` matches `[A-Za-z0-9_-]{1,128}` before interpolating it into a queue URL.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn validate_request_id(id: str) -> Result<(), str> {
     if id.len() == 0 || id.len() > FAL_MAX_REQUEST_ID_BYTES {
         return .Err("Fal request_id must be 1..=${FAL_MAX_REQUEST_ID_BYTES} characters")
@@ -150,7 +150,7 @@ pub fn validate_request_id(id: str) -> Result<(), str> {
 /// Validates a Fal audio download URL fail-closed: HTTPS only, no userinfo/control/backslash bytes,
 /// optional port 443 only, valid DNS labels (blocking IP literals), and host matching `fal.media`,
 /// `*.fal.media`, `fal.run` or `*.fal.run` (SDR-002).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn validate_download_url(url: str) -> Result<(), str> {
     if !is_safe_url_text(url) {
         return .Err("Fal download URL is empty or contains forbidden characters")
@@ -174,7 +174,7 @@ pub fn validate_download_url(url: str) -> Result<(), str> {
 }
 
 /// Reads the status stream until it reports `COMPLETED`, re-opening it at most `FAL_MAX_STREAM_READS` times.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn await_completed(key: str, m: FalModel, id: str) -> Result<(), str> needs { http.Client } {
     validate_request_id(id)?
     let url = "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}/requests/${id}/status/stream"
@@ -189,7 +189,7 @@ pub fn await_completed(key: str, m: FalModel, id: str) -> Result<(), str> needs 
 }
 
 /// Fetches the finished result document for request `id`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn fetch_result(key: str, m: FalModel, id: str) -> Result<str, str> needs { http.Client } {
     validate_request_id(id)?
     let url = "${FAL_QUEUE_BASE}/${FalModel.endpoint(m)}/requests/${id}"
@@ -200,7 +200,7 @@ pub fn fetch_result(key: str, m: FalModel, id: str) -> Result<str, str> needs { 
 /// Downloads the audio file behind a validated Fal CDN URL without forwarding `Authorization` or
 /// following redirects (non-2xx responses fail closed). These URLs are temporary, so callers should
 /// cache immediately.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn download(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
     validate_download_url(url)?
     let req = http.ClientRequest.get(url)
@@ -211,7 +211,7 @@ pub fn download(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
 }
 
 /// Reads and validates the request id from a submit reply.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn parse_submit(json: str) -> Result<str, str> {
     let id: Result<str, str> = try {
         .Ok(std.json.decode<SubmitReply>(json)?.request_id)
@@ -224,7 +224,7 @@ pub fn parse_submit(json: str) -> Result<str, str> {
 }
 
 /// True when any SSE event in `stream` reports `COMPLETED`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn stream_completed(stream: str) -> bool {
     for status in status_frames(stream) {
         if status == "COMPLETED" {
@@ -235,7 +235,7 @@ pub fn stream_completed(stream: str) -> bool {
 }
 
 /// The `status` of every decodable SSE event in `stream`, parsed with 1P `http.SseParser`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn status_frames(stream: str) -> Vec<str> {
     let out = Vec.new()
     let parser = http.SseParser.new()
@@ -256,7 +256,7 @@ pub fn status_frames(stream: str) -> Vec<str> {
 }
 
 /// True when `url` is non-empty and contains no control bytes, ASCII spaces or backslashes.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn is_safe_url_text(url: str) -> bool {
     if url.len() == 0 {
         return false
@@ -273,7 +273,7 @@ priv fn is_safe_url_text(url: str) -> bool {
 /// True when the authority in `url` either omits the port or specifies exactly `:443`.
 /// Accepts both `.None` (WHATWG normalisation in `std.url.parse` strips default HTTPS port 443)
 /// and `.Some(443)`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn has_valid_https_port(url: str, port: Option<u16>) -> bool {
     let sep = url.find("://") catch {
         _ => return false,
@@ -289,7 +289,7 @@ priv fn has_valid_https_port(url: str, port: Option<u16>) -> bool {
 }
 
 /// Byte offset where the URL authority ends (before `/`, `?` or `#`).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn authority_end(rest: str) -> u64 {
     for i in 0..rest.len() {
         let b = rest.byte(i)
@@ -301,7 +301,7 @@ priv fn authority_end(rest: str) -> u64 {
 }
 
 /// True when lowercased `host` consists solely of valid DNS labels (rejecting IPs and empty labels).
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn is_valid_dns_host(host: str) -> bool {
     if host.len() == 0 || host.len() > 253 {
         return false
@@ -315,7 +315,7 @@ priv fn is_valid_dns_host(host: str) -> bool {
 }
 
 /// True when one DNS label is 1..=63 ASCII alnum/hyphen bytes and neither starts nor ends with `-`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn is_valid_dns_label(label: str) -> bool {
     let n = label.len()
     if n == 0 || n > 63 {
@@ -334,13 +334,13 @@ priv fn is_valid_dns_label(label: str) -> bool {
 }
 
 /// True when lowercased `host` matches `fal.media`, `*.fal.media`, `fal.run` or `*.fal.run`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn is_fal_host(host: str) -> bool {
     host == "fal.media" || host.ends_with(".fal.media") || host == "fal.run" || host.ends_with(".fal.run")
 }
 
 /// The `status` field of one SSE `data:` payload, or `None` when it is not a status frame.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn frame_status(payload: str) -> Option<str> {
     try {
         Option.Some(std.json.decode<StatusFrame>(payload)?.status)
@@ -350,7 +350,7 @@ priv fn frame_status(payload: str) -> Option<str> {
 }
 
 /// The body of a 2xx response as UTF-8 text.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn body_text(resp: http.ClientResponse) -> Result<str, str> {
     try {
         .Ok(resp.text()?)
@@ -360,7 +360,7 @@ priv fn body_text(resp: http.ClientResponse) -> Result<str, str> {
 }
 
 /// Reads the audio URL and any word timestamps from a result document for `m`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn parse_result(m: FalModel, json: str) -> Result<FalResult, str> {
     try {
         match m {
@@ -380,7 +380,7 @@ pub fn parse_result(m: FalModel, json: str) -> Result<FalResult, str> {
 
 /// Converts engine timestamps to whole-millisecond cues. Negative times clamp to 0, and an end before
 /// its start is raised to the start, so the cues never run backwards.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub fn stamps_to_cues(stamps: Vec<WordStamp>) -> Vec<WordCue> {
     let out = Vec.new()
     for s in stamps {
@@ -393,7 +393,7 @@ pub fn stamps_to_cues(stamps: Vec<WordStamp>) -> Vec<WordCue> {
 }
 
 /// Seconds to whole milliseconds, rounded half up; negative values give 0.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn seconds_to_ms(secs: f64) -> u64 {
     if secs <= 0.0 {
         return 0
@@ -402,7 +402,7 @@ priv fn seconds_to_ms(secs: f64) -> u64 {
 }
 
 /// A Fal request with the key, JSON-free headers and the queue timeout. `stage` names the step in errors.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn fal_request(method: http.Method, url: str, key: str, stage: str) -> Result<http.ClientRequest, str> {
     try {
         .Ok(http.ClientRequest.new(method, url)
@@ -414,7 +414,7 @@ priv fn fal_request(method: http.Method, url: str, key: str, stage: str) -> Resu
 }
 
 /// Sends `req` and returns the response when its status is 2xx. `stage` names the step in errors.
-// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until bdd main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 priv fn fal_send(req: http.ClientRequest, stage: str) -> Result<http.ClientResponse, str> needs { http.Client } {
     let resp: Result<http.ClientResponse, str> = try {
         .Ok(http.Client.execute(req)?)

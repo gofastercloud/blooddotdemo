@@ -5,7 +5,7 @@
 /// policy enforcement (reads, owned writes, `.cutaway/tmp/`, allowlisted commands, and fail-closed denies),
 /// unknown request handling, and malformed frame rejection. Zero subprocesses and zero sleeps.
 /// Every test function contains direct top-level `assert(...)` calls.
-namespace bdd.harness
+namespace cutaway.harness
 
 priv fn acp_test_cfg(move owned: str) -> AcpConfig {
     let skills = Vec.new()
@@ -13,7 +13,7 @@ priv fn acp_test_cfg(move owned: str) -> AcpConfig {
     AcpConfig {
         work_dir: "/proj/.cutaway/work",
         project_dir: "/proj",
-        bdd_bin: "/usr/local/bin/cutaway",
+        cutaway_bin: "/usr/local/bin/cutaway",
         slot_id: "Geo",
         owned_file: owned,
         prompt: "build bevelled laptop mesh",
@@ -52,7 +52,7 @@ test "validate_acp_config accepts valid config and rejects unsafe paths, slot, o
     trav.project_dir = "/proj/../escape"
     assert(validate_acp_config(trav) is .Err(_))
     let bad_bin = acp_test_cfg("film/geo.blood")
-    bad_bin.bdd_bin = "/bin/cutaway\n--evil"
+    bad_bin.cutaway_bin = "/bin/cutaway\n--evil"
     assert(validate_acp_config(bad_bin) is .Err(_))
     let bad_owned = acp_test_cfg("../evil.blood")
     assert(validate_acp_config(bad_owned) is .Err(_))
@@ -260,8 +260,8 @@ test "decide_permission_fs refuses symlinks on reads, owned writes, and critic s
         std.sys.write_text("${work}/film/ok.blood", "ok")?
         std.sys.Fs.symlink(outside, "${work}/film/geo.blood")?
         std.sys.Fs.symlink(outside, "${work}/.cutaway/tmp/scratch.json")?
-        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
-        let ro_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "p", skill_refs: Vec.new() }
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
+        let ro_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "p", skill_refs: Vec.new() }
         let read_ok = std.json.Value.parse(acp_perm_json(50, "read", "{\"path\":\"${work}/film/ok.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", read_ok)) == "allow:allow-1")
         let read_sym = std.json.Value.parse(acp_perm_json(51, "read", "{\"path\":\"${work}/film/geo.blood\"}", "[]"))?.get("params")?
@@ -344,7 +344,7 @@ test "decide_permission_fs refuses symlink argv operands on execute" {
         std.sys.write_text(outside, "secret")?
         std.sys.Fs.make_dir_all("${work}/film")?
         std.sys.Fs.symlink(outside, "${work}/film/geo.blood")?
-        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
         let sym_abs = std.json.Value.parse(acp_perm_json(80, "execute", "{\"command\":\"blood check ${work}/film/geo.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", sym_abs)) == "deny:deny-1")
         let sym_rel = std.json.Value.parse(acp_perm_json(81, "execute", "{\"command\":\"blood check film/geo.blood\"}", "[]"))?.get("params")?
@@ -442,9 +442,9 @@ test "stdout_log_path and write_slot_stdout_log validate paths and persist bound
     }
 }
 
-test "resolve_bdd_bin_path resolves explicit paths, relative paths, argv0, and PATH executables" {
+test "resolve_cutaway_bin_path resolves explicit paths, relative paths, argv0, and PATH executables" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("acp-bdd-bin")?
+        let dir = std.test.TempDir.with_prefix("acp-cutaway-bin")?
         defer std.test.TempDir.close_quiet(move dir)
         let proj = "${dir.path()}/proj"
         let bin_dir = "${dir.path()}/bin"
@@ -459,22 +459,22 @@ test "resolve_bdd_bin_path resolves explicit paths, relative paths, argv0, and P
         std.sys.Fs.symlink(abs_bin, sym_bin)?
         mk_exec_file(nonexec_bin, 0o644)?
         provide { std.sys.Env.Test } {
-            assert(resolve_bdd_bin_path(abs_bin.clone(), proj.clone()) == .Ok(abs_bin.clone()))
-            assert(resolve_bdd_bin_path(sym_bin.clone(), proj.clone()) == .Ok(sym_bin.clone()))
-            assert(resolve_bdd_bin_path("./target/cutaway", proj.clone()) == .Ok(rel_bin.clone()))
-            assert(resolve_bdd_bin_path(nonexec_bin, proj.clone()) is .Err(_))
-            assert(resolve_bdd_bin_path("${dir.path()}/missing", proj.clone()) is .Err(_))
+            assert(resolve_cutaway_bin_path(abs_bin.clone(), proj.clone()) == .Ok(abs_bin.clone()))
+            assert(resolve_cutaway_bin_path(sym_bin.clone(), proj.clone()) == .Ok(sym_bin.clone()))
+            assert(resolve_cutaway_bin_path("./target/cutaway", proj.clone()) == .Ok(rel_bin.clone()))
+            assert(resolve_cutaway_bin_path(nonexec_bin, proj.clone()) is .Err(_))
+            assert(resolve_cutaway_bin_path("${dir.path()}/missing", proj.clone()) is .Err(_))
             // Bare name resolves via argv[0] when executable (symlink or relative path).
             std.sys.Env.Test.set("PATH", "")
-            assert(resolve_bdd_bin_with("cutaway", sym_bin.clone(), proj.clone()) == .Ok(sym_bin))
-            assert(resolve_bdd_bin_with("cutaway", "./target/cutaway", proj.clone()) == .Ok(rel_bin))
+            assert(resolve_cutaway_bin_with("cutaway", sym_bin.clone(), proj.clone()) == .Ok(sym_bin))
+            assert(resolve_cutaway_bin_with("cutaway", "./target/cutaway", proj.clone()) == .Ok(rel_bin))
             // Bare name falls back to PATH when argv[0] is also bare.
             std.sys.Env.Test.set("PATH", bin_dir.clone())
-            assert(resolve_bdd_bin_with("cutaway", "cutaway", proj.clone()) == .Ok(abs_bin.clone()))
-            assert(resolve_bdd_bin_path("cutaway", proj.clone()) == .Ok(abs_bin))
+            assert(resolve_cutaway_bin_with("cutaway", "cutaway", proj.clone()) == .Ok(abs_bin.clone()))
+            assert(resolve_cutaway_bin_path("cutaway", proj.clone()) == .Ok(abs_bin))
             // Fails closed when neither argv[0] nor PATH yields an executable.
             std.sys.Env.Test.set("PATH", "")
-            assert(resolve_bdd_bin_path("cutaway", proj) is .Err(_))
+            assert(resolve_cutaway_bin_path("cutaway", proj) is .Err(_))
         }
     }
 }
@@ -486,13 +486,13 @@ test "run_exchange persists ACP session transcript to .cutaway/logs/<slot>.stdou
         let proj = "${dir.path()}/proj"
         let work = "${proj}/.cutaway/work"
         std.sys.Fs.make_dir_all(work)?
-        let bdd_exe = "${dir.path()}/cutaway-exe"
-        mk_exec_file(bdd_exe, 0o755)?
+        let cutaway_exe = "${dir.path()}/cutaway-exe"
+        mk_exec_file(cutaway_exe, 0o755)?
         let mock_agy = "${dir.path()}/mock-agy"
         let script = "#!/bin/sh\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-t\"}}'\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-t\"}}'\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n"
         std.sys.write_text(mock_agy, script)?
         let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", mock_agy.clone()]))?
-        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: bdd_exe.clone(), slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), cutaway_bin: cutaway_exe.clone(), slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
         let .Ok((session, init_line)) = start_acp_session(cfg) else {
             std.test.fail_msg("start_acp_session failed")
             return
@@ -506,7 +506,7 @@ test "run_exchange persists ACP session transcript to .cutaway/logs/<slot>.stdou
         assert(transcript.contains("-> "))
         assert(transcript.contains("session/new"))
         assert(transcript.contains("cutaway_whiteboard"))
-        assert(transcript.contains(bdd_exe))
+        assert(transcript.contains(cutaway_exe))
         assert(transcript.contains("<- "))
         assert(transcript.contains("session/update"))
         assert(transcript.contains("end_turn"))
@@ -514,7 +514,7 @@ test "run_exchange persists ACP session transcript to .cutaway/logs/<slot>.stdou
         let mock_trunc = "${dir.path()}/mock-trunc"
         std.sys.write_text(mock_trunc, "#!/bin/sh\nIFS= read -r _\nprintf '%s' '{\"partial\":true'\n")?
         let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", mock_trunc.clone()]))?
-        let tcfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: bdd_exe, slot_id: "Geo", owned_file: "film/geo.blood", prompt: "write geo", skill_refs: Vec.new() }
+        let tcfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), cutaway_bin: cutaway_exe, slot_id: "Geo", owned_file: "film/geo.blood", prompt: "write geo", skill_refs: Vec.new() }
         let .Ok((tsess, tinit)) = start_acp_session(tcfg) else {
             std.test.fail_msg("start_acp_session failed")
             return
@@ -536,7 +536,7 @@ test "Spec prompt and mcp-board catalog schema wire board_commit_receipt cleanly
             return
         }
     }
-    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: prompt, skill_refs: Vec.new() }
+    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: prompt, skill_refs: Vec.new() }
     let .Ok((session, _)) = start_acp_session(cfg) else {
         std.test.fail_msg("start_acp_session failed for Spec prompt")
         return
@@ -554,7 +554,7 @@ test "Spec prompt and mcp-board catalog schema wire board_commit_receipt cleanly
     assert(text.contains("artifact_sha256"))
     assert(text.contains("metrics_json"))
     assert(text.contains("verdict"))
-    let .Ok(catalog) = bdd.board.build_catalog() else {
+    let .Ok(catalog) = cutaway.board.build_catalog() else {
         std.test.fail_msg("build_catalog failed")
         return
     }
@@ -690,7 +690,7 @@ test "permission gate allows agy acp 1.6.2 call_mcp_tool with kind execute and f
         std.sys.write_text(outside, "secret")?
         std.sys.Fs.make_dir_all("${work}/film")?
         std.sys.Fs.symlink(outside, "${work}/film/link.blood")?
-        let fs_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj, bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
+        let fs_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj, cutaway_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
         assert(acp_perm_decision_tag(decide_permission_fs(fs_cfg, "sess-1", exec_mcp)) == "allow:allow-1")
         let sym_mcp = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"toolCallId\":\"tc-126\",\"name\":\"call_mcp_tool\",\"kind\":\"execute\",\"title\":\"call_mcp_tool\",\"rawInput\":${lease_env},\"locations\":[{\"path\":\"${work}/film/link.blood\"}]},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}")?
         assert(acp_perm_decision_tag(decide_permission_fs(fs_cfg, "sess-1", sym_mcp)) == "deny:deny-1")

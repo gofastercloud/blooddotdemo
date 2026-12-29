@@ -6,7 +6,7 @@
 ///   - Missing `CinemaGrade` / AgX grading in `film/main.blood`.
 ///   - Raw un-beveled `Mesh3D.box` / `Mesh3D.cube` calls lacking bevel or creased normals.
 /// Pure functions run without filesystem or clock access; `prelint_film_dir` refuses symlinks.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Maximum bytes read from a single `film/*.blood` file during pre-lint (1 MiB).
 pub const PRELINT_MAX_FILE_BYTES: u64 = 1048576

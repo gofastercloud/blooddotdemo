@@ -5,7 +5,7 @@
 /// sleep. Rendered deliverables are hashed in 1 MiB streaming chunks (never capped at 256 MiB in
 /// RAM), and long-running preview/render subprocesses drain merged output safely past 64 KiB so
 /// successful exit-0 runs are never killed or rejected for verbose progress logs.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Relative path to the draft 960x540@30fps MP4 written by `cutaway preview --mode draft`.
 pub const DRAFT_MP4_PATH: str = ".cutaway/preview-draft.mp4"
@@ -35,11 +35,17 @@ pub struct BoundedAppendResult { pub bytes: std.bytes.Bytes, pub truncated: bool
 /// Captured text and truncation flag from a subprocess run.
 pub struct RunCapture { pub output: str, pub truncated: bool }
 
+/// Validates `demo_slug` for `context`, failing closed with a descriptive error.
+pub fn require_valid_slug(demo_slug: str, context: str) -> Result<(), str> {
+    if !cutaway.board.valid_slug(demo_slug) {
+        return .Err("invalid demo_slug for ${context}: ${demo_slug}")
+    }
+    .Ok(())
+}
+
 /// Relative path to the verified film binary `.cutaway/bin/<demo_slug>` after slug validation.
 pub fn bin_path_for_slug(demo_slug: str) -> Result<str, str> {
-    if !bdd.board.valid_slug(demo_slug) {
-        return .Err("invalid demo_slug for runner: ${demo_slug}")
-    }
+    require_valid_slug(demo_slug, "runner")?
     .Ok("${BIN_DIR}/${demo_slug}")
 }
 
@@ -261,9 +267,9 @@ priv fn run_strict_checked(cmd: std.sys.Command, label: str, max_bytes: u64) -> 
     }
     match out.status {
         .Code { code } => if code.to_u64() == 0 {
-            .Ok(RunCapture { output: bdd.board.bytes_to_capped_str(out.stdout, max_bytes), truncated: false })
+            .Ok(RunCapture { output: cutaway.board.bytes_to_capped_str(out.stdout, max_bytes), truncated: false })
         } else {
-            .Err("${label} failed (exit ${code}): ${bdd.board.bytes_to_capped_str(out.stderr, 512)}")
+            .Err("${label} failed (exit ${code}): ${cutaway.board.bytes_to_capped_str(out.stderr, 512)}")
         },
         _ => .Err("${label} terminated by signal"),
     }
@@ -313,7 +319,7 @@ priv fn run_streaming_checked(cmd: std.sys.Command, label: str, max_bytes: u64) 
         _ => Result.Err("error waiting for ${label}"),
     }
     std.sys.IoChild.abort(move child)
-    let text = bdd.board.bytes_to_capped_str(kept.view_of(), max_bytes)
+    let text = cutaway.board.bytes_to_capped_str(kept.view_of(), max_bytes)
     match waited {
         .Ok(.Some(.Code { code })) => if code.to_u64() == 0 {
             .Ok(RunCapture { output: text, truncated: truncated })

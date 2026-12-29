@@ -2,7 +2,7 @@
 /// checks (SPEC.md §7.1). Readiness runs on `http.Client.Stub` and `std.sys.Clock.Fixed`, so nothing
 /// touches the network or sleeps. The cache verdict is judged on canned ffprobe replies, so no
 /// ffmpeg or ffprobe process is spawned.
-namespace bdd.media
+namespace cutaway.media
 
 /// The name of a cache verdict, so tests can compare it without a derived equality.
 priv fn action_name(a: CacheAction) -> str {

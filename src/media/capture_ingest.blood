@@ -11,38 +11,38 @@
 /// path first and is renamed into place only after it verifies, so a failed encode never leaves a
 /// file that looks like a cache hit. Pure judgements take their probe output as a value, so the
 /// tests never spawn ffprobe or touch the disk.
-namespace bdd.media
+namespace cutaway.media
 
 /// Width and height every capture must have, in pixels (SPEC §7.1: the 1920x1080 viewport).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const MOV_WIDTH: u64 = 1920
 
 /// Height every capture must have, in pixels.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const MOV_HEIGHT: u64 = 1080
 
 /// Frame rate of the normalised `.mov`, in whole frames per second.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const MOV_FPS: u64 = 60
 
 /// Lowest HTTP status that counts as a ready WebApp.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const READY_MIN_STATUS: u64 = 200
 
 /// Highest HTTP status that counts as a ready WebApp.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const READY_MAX_STATUS: u64 = 399
 
 /// Time limit for one readiness request, in milliseconds.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const READY_TIMEOUT_MS: u64 = 2000
 
 /// Time limit for one `ffprobe` invocation, in nanoseconds (30 seconds).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const FFPROBE_TIMEOUT_NS: u64 = 30000000000
 
 /// Time limit for one `ffmpeg` transcode, in nanoseconds (300 seconds).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub const FFMPEG_TIMEOUT_NS: u64 = 300000000000
 
 /// Output byte cap for one `ffprobe` reply (64 KiB).
@@ -50,19 +50,19 @@ pub const FFMPEG_TIMEOUT_NS: u64 = 300000000000
 pub const PROBE_MAX_OUTPUT_BYTES: u64 = 65536
 
 /// The fields of a `.mov` that the normaliser must get right, read back with ffprobe.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub struct MovInfo { codec: str, width: u64, height: u64, fps_num: u64, fps_den: u64 }
 
 /// The pixel size of a PNG, read from its IHDR chunk.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub struct PngSize { width: u64, height: u64 }
 
 /// What to do with a `.mov` cache path: use the file as it is, or build it (again).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub enum CacheAction { Build, Reuse, Rebuild }
 
 /// Parses one ffprobe reply made with `-show_entries stream=codec_name,width,height,r_frame_rate -of csv=p=0`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn parse_probe(csv: str) -> Result<MovInfo, str> {
     let parts = csv.trim().split(",")
     if parts.len() != 4 {
@@ -92,14 +92,14 @@ pub fn is_native_avf_codec(codec: str) -> bool {
 }
 
 /// Requires an all-intra ProRes stream, 1920x1080, at exactly `MOV_FPS` frames per second.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn verify_mov_info(info: MovInfo) -> Result<(), str> {
     if info.codec != "prores" { return .Err("mov codec is ${info.codec}, not all-intra ProRes") }
     verify_frame_spec(info)
 }
 
 /// Requires a native AVFoundation export (`h264`, `hevc`, or `prores`) at 1920x1080 and 60 fps.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
 pub fn verify_capture_info(info: MovInfo) -> Result<(), str> {
     if !is_native_avf_codec(info.codec) { return .Err("capture codec is ${info.codec}, not h264, hevc, or prores") }
     verify_frame_spec(info)
@@ -113,7 +113,7 @@ priv fn verify_frame_spec(info: MovInfo) -> Result<(), str> {
 }
 
 /// Reads the width and height from a PNG's IHDR chunk. Only the first 24 bytes are needed.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn png_size(data: [u8]) -> Result<PngSize, str> {
     if data.len() < 24 {
         return .Err("PNG is shorter than its IHDR chunk")
@@ -131,7 +131,7 @@ pub fn png_size(data: [u8]) -> Result<PngSize, str> {
 }
 
 /// Requires a PNG of exactly 1920x1080 (SPEC §7.1 hero and macro stills).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn verify_png_1080p(data: [u8]) -> Result<(), str> {
     let size = png_size(data)?
     if size.width != MOV_WIDTH || size.height != MOV_HEIGHT {
@@ -141,14 +141,14 @@ pub fn verify_png_1080p(data: [u8]) -> Result<(), str> {
 }
 
 /// True when `code` is an HTTP status that counts as a ready WebApp: 200 through 399.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn is_ready_status(code: u64) -> bool {
     code >= READY_MIN_STATUS && code <= READY_MAX_STATUS
 }
 
 /// Validates that `url` uses `http` or `https`, has a non-empty host, carries no userinfo or
 /// control/space/backslash bytes, and omits any zero port.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn validate_http_url(url: str) -> Result<(), str> {
     if url.len() == 0 {
         return .Err("WebApp URL is empty")
@@ -176,7 +176,7 @@ pub fn validate_http_url(url: str) -> Result<(), str> {
 }
 
 /// One GET of `url`. True when it answers with a ready status; invalid schemes or transport errors count as not ready.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn ready_once(url: str) -> bool needs { http.Client } {
     if validate_http_url(url).is_err() {
         return false
@@ -192,7 +192,7 @@ pub fn ready_once(url: str) -> bool needs { http.Client } {
 
 /// Asks `url` up to `attempts` times, pausing `interval_ms` between asks. Fails immediately on
 /// invalid URL schemes or once every ask is refused.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn poll_ready(url: str, attempts: u64, interval_ms: u64) -> Result<(), str> needs { http.Client, std.sys.Clock } {
     validate_http_url(url)?
     for attempt in 0..attempts {
@@ -208,7 +208,7 @@ pub fn poll_ready(url: str, attempts: u64, interval_ms: u64) -> Result<(), str> 
 
 /// Splits `start_cmd` into direct argv tokens with zero shell invocation, rejecting empty input,
 /// control bytes and shell metacharacters.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn start_argv(start_cmd: str) -> Result<Vec<str>, str> {
     if start_cmd.len() == 0 {
         return .Err("start command is empty")
@@ -231,7 +231,7 @@ pub fn start_argv(start_cmd: str) -> Result<Vec<str>, str> {
 }
 
 /// Process-group spawn options for a managed dev server: null stdio, `own_group: true`, never detached.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn start_options() -> std.sys.SpawnOptions {
     std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -244,7 +244,7 @@ pub fn start_options() -> std.sys.SpawnOptions {
 }
 
 /// Terminates and reaps a managed dev server's entire process group when one was spawned.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1)
 pub fn stop_server(move server: Option<std.sys.IoChild>) needs { std.sys.Process } {
     match server {
         .Some(child) => child.abort(),
@@ -255,7 +255,7 @@ pub fn stop_server(move server: Option<std.sys.IoChild>) needs { std.sys.Process
 /// Makes the WebApp ready: validates `url`, optionally launches `start_cmd` as a managed `own_group`
 /// `IoChild` (no `sh -c` backgrounding), and polls with `poll_ready`. Aborts and reaps the child
 /// process group if readiness fails.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1)
 pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -> Result<Option<std.sys.IoChild>, str> needs { http.Client, std.sys.Clock, std.sys.Process } {
     validate_http_url(url)?
     if start_cmd.len() == 0 || ready_once(url) {
@@ -276,13 +276,13 @@ pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -
 }
 
 /// The cache path of the `.mov` made from the capture whose SHA-256 is `sha`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn mov_cache_path(cas_dir: str, webm_sha: str) -> str {
     "${cas_dir}/${webm_sha}.mov"
 }
 
 /// The cache path for a native AVFoundation export (`.mp4` or `.mov`), keyed by SHA-256 digest.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
 pub fn capture_cache_path(cas_dir: str, sha: str, src_path: str) -> Result<str, str> {
     if src_path.ends_with(".mp4") { return .Ok("${cas_dir}/${sha}.mp4") }
     if src_path.ends_with(".mov") { return .Ok("${cas_dir}/${sha}.mov") }
@@ -290,13 +290,13 @@ pub fn capture_cache_path(cas_dir: str, sha: str, src_path: str) -> Result<str, 
 }
 
 /// Decides what to do with a ProRes `.mov` cache path based on presence and ffprobe reply.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn cache_action(present: bool, probe: Result<str, str>) -> CacheAction {
     judge_cache(present, probe, false)
 }
 
 /// Decides what to do with a native AVFoundation MP4/MOV cache path (`h264`, `hevc`, or `prores`).
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
 pub fn capture_cache_action(present: bool, probe: Result<str, str>) -> CacheAction {
     judge_cache(present, probe, true)
 }
@@ -313,7 +313,7 @@ priv fn judge_cache(present: bool, probe: Result<str, str>, allow_native: bool) 
 
 /// Returns the `.mov` for the WebM with digest `webm_sha`, under `cas_dir`. A cache hit is probed and
 /// verified first; a corrupt hit is deleted and rebuilt. Fails when the encode cannot be verified.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1)
 pub fn ingest_mov(webm: str, cas_dir: str, webm_sha: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let final_path = mov_cache_path(cas_dir, webm_sha)
     let partial = "${cas_dir}/${webm_sha}.partial.mov"
@@ -330,7 +330,7 @@ pub fn ingest_mov(webm: str, cas_dir: str, webm_sha: str) -> Result<str, str> ne
 }
 
 /// Runs bounded, timed ffprobe on `path` and returns its reply, or `Err` when ffprobe cannot read the file.
-// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1)
+// bandage-ignore-next-line unused-function -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1)
 pub fn probe_csv(path: str) -> Result<str, str> needs { std.sys.Process } {
     let out = std.sys.run_bytes(ffprobe_command(path), PROBE_MAX_OUTPUT_BYTES) catch {
         _ => return .Err("ffprobe could not read ${path}"),
@@ -353,7 +353,7 @@ pub fn probe_csv(path: str) -> Result<str, str> needs { std.sys.Process } {
 }
 
 /// Builds the timed `ffprobe` command reading the first video stream's codec, size and frame rate.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn ffprobe_command(path: str) -> std.sys.Command {
     let cmd = std.sys.argv_command(ffprobe_argv(path))
     cmd.stdout = std.sys.Stream.Capture
@@ -413,7 +413,7 @@ priv fn build_mov(webm: str, partial: str, final_path: str) -> Result<str, str> 
 }
 
 /// Builds the timed `ffmpeg` command converting `webm` into 60 fps all-intra ProRes 422 HQ at `partial`.
-// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until cutaway main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn ffmpeg_command(webm: str, partial: str) -> std.sys.Command {
     let cmd = std.sys.argv_command(["ffmpeg", "-v", "error", "-y", "-i", webm.clone(), "-an", "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-r", "60", partial.clone()])
     cmd.stdout = std.sys.Stream.Null

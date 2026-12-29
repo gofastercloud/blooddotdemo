@@ -1,6 +1,6 @@
 /// Deterministic unit tests for the `ahmedh01/bloodcap` MCP stdio client (SPEC.md §7.1).
 /// Every test uses pure encoders/parsers or an in-memory exchange closure: no subprocesses, no sleeps.
-namespace bdd.media
+namespace cutaway.media
 
 priv fn must_client() -> BloodcapClient needs { std.test.Asserts } {
     match new_client(DEFAULT_BLOODCAP_BIN) {

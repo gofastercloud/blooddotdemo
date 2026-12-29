@@ -2,7 +2,7 @@
 ///
 /// Uses `std.sys.MemFs`, `std.tasks.Tasks.Deterministic` and pure injectable callbacks: zero
 /// wall-clock sleeps, zero timing assertions, zero live agents and zero `pub` items.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Canonical valid 64-char SHA-256 digest used for synthetic slot receipts in tests.
 priv const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -16,10 +16,10 @@ priv fn orch_sample_shots() -> Vec<ShotFrameSpec> {
 }
 
 /// Builds a valid 5-field receipt for `p`.
-priv fn fake_receipt(p: SlotPlan, verdict: str) -> bdd.harness.Receipt {
-    bdd.harness.Receipt {
+priv fn fake_receipt(p: SlotPlan, verdict: str) -> cutaway.harness.Receipt {
+    cutaway.harness.Receipt {
         shot_id: p.shot_id.clone(),
-        domain: bdd.harness.domain_of(p.role),
+        domain: cutaway.harness.domain_of(p.role),
         artifact_sha256: TEST_SHA.clone(),
         metrics_json: "{\"ok\":true}",
         verdict: verdict.clone(),
@@ -320,16 +320,16 @@ priv fn orch_cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str { match r
 
 priv fn seed_live_receipt(root: str, slot_id: str, domain: str, verdict: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all("${root}/.cutaway")?
-    let db = bdd.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
+    let db = cutaway.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
     defer bsqlite.Database.close(move db)
-    let ch: std.sync.Channel<bdd.board.WriteCmd> = std.sync.Channel.new<bdd.board.WriteCmd>(bdd.board.QUEUE_CAPACITY)
+    let ch: std.sync.Channel<cutaway.board.WriteCmd> = std.sync.Channel.new<cutaway.board.WriteCmd>(cutaway.board.QUEUE_CAPACITY)
     defer std.sync.Channel.release(move ch)
-    let _ = bdd.board.submit(ch, bdd.board.WriteCmd.SeedSlot { slot_id: slot_id.clone(), domain: domain.clone(), owned_file: "film/materials.blood" })
-    let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+    let _ = cutaway.board.submit(ch, cutaway.board.WriteCmd.SeedSlot { slot_id: slot_id.clone(), domain: domain.clone(), owned_file: "film/materials.blood" })
+    let _ = cutaway.board.drain(mut db, ch, Vec.new<cutaway.board.WriteOutcome>())
     let rev_rows = db.query_params("SELECT rev FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
     let rev = match rev_rows.cell(0, 0) { .Some(bsqlite.OwnedVal.Int(n)) => n, _ => 1 }
-    let _ = bdd.board.submit(ch, bdd.board.WriteCmd.CommitReceipt { slot_id: slot_id.clone(), expected_rev: rev, artifact_sha256: TEST_SHA.clone(), metrics_json: "{\"ok\":true}", verdict: verdict.clone(), created_at_ms: 1 })
-    let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+    let _ = cutaway.board.submit(ch, cutaway.board.WriteCmd.CommitReceipt { slot_id: slot_id.clone(), expected_rev: rev, artifact_sha256: TEST_SHA.clone(), metrics_json: "{\"ok\":true}", verdict: verdict.clone(), created_at_ms: 1 })
+    let _ = cutaway.board.drain(mut db, ch, Vec.new<cutaway.board.WriteOutcome>())
 }
 
 test "attach_live_receipt hydrates fresh whiteboard receipts and fails closed otherwise" {
@@ -358,7 +358,7 @@ test "attach_live_receipt hydrates fresh whiteboard receipts and fails closed ot
                 assert r.domain == "Look"
                 assert r.artifact_sha256 == TEST_SHA
                 assert r.verdict == "Ready"
-                assert bdd.harness.format_receipt(r) is .Ok(_)
+                assert cutaway.harness.format_receipt(r) is .Ok(_)
             }
             .None => std.test.fail_msg("expected hydrated receipt from whiteboard.db"),
         }
@@ -389,7 +389,7 @@ test "run_pipeline_with creates missing film directory on fresh workspace and re
         let out = run_pipeline_with(cfg, { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) }, { _ => .Ok(CriticAction.Clean) }, { _ => .Ok(()) }, { _ => () })
         assert out is .Ok(.Clean { .. })
         assert std.sys.Fs.lstat("${project}/film")?.kind == std.sys.FileKind.Dir
-        assert bdd.board.snapshot("${project}/film", "${project}/.cutaway/cas") is .Ok(_)
+        assert cutaway.board.snapshot("${project}/film", "${project}/.cutaway/cas") is .Ok(_)
 
         // Symlinked film/ path fails closed before any wave runs.
         let sym_proj = "/symproj"
@@ -407,21 +407,21 @@ test "ensure_work_dir creates missing .cutaway/work cleanly and refuses unsafe p
         seed_target_bin(project, "demo_work")?
         let work_dir = "${project}/.cutaway/work"
         assert orch_path_absent(work_dir)?
-        assert bdd.harness.ensure_work_dir("") is .Err(_)
-        assert bdd.harness.ensure_work_dir("/bad\nwork") is .Err(_)
+        assert cutaway.harness.ensure_work_dir("") is .Err(_)
+        assert cutaway.harness.ensure_work_dir("/bad\nwork") is .Err(_)
 
         let cfg = default_orchestrator_config(project, "demo_work", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(cfg, { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) }, { _ => .Ok(CriticAction.Clean) }, { _ => .Ok(()) }, { _ => () })
         assert out is .Ok(.Clean { .. })
         assert std.sys.Fs.lstat(work_dir)?.kind == std.sys.FileKind.Dir
-        assert bdd.harness.ensure_work_dir(work_dir) is .Ok(())
+        assert cutaway.harness.ensure_work_dir(work_dir) is .Ok(())
 
         // Symlinked .cutaway/work fails closed in both ensure_work_dir and run_pipeline_with.
         let sym_proj = "/symwork"
         std.sys.Fs.make_dir_all("/outside_work")?
         std.sys.Fs.make_dir_all("${sym_proj}/.cutaway")?
         std.sys.Fs.symlink("/outside_work", "${sym_proj}/.cutaway/work")?
-        assert bdd.harness.ensure_work_dir("${sym_proj}/.cutaway/work") is .Err(_)
+        assert cutaway.harness.ensure_work_dir("${sym_proj}/.cutaway/work") is .Err(_)
         let sym_cfg = default_orchestrator_config(sym_proj, "demo_symwork", .Claude, "/usr/local/bin/cutaway", orch_sample_shots())
         assert run_pipeline_with(sym_cfg, { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) }, { _ => .Ok(CriticAction.Clean) }, { _ => .Ok(()) }, { _ => () }) is .Err(_)
 
@@ -429,7 +429,7 @@ test "ensure_work_dir creates missing .cutaway/work cleanly and refuses unsafe p
         let file_proj = "/filework"
         std.sys.Fs.make_dir_all("${file_proj}/.cutaway")?
         std.sys.Fs.write_atomic("${file_proj}/.cutaway/work", std.bytes.of_str("not a dir"))?
-        assert bdd.harness.ensure_work_dir("${file_proj}/.cutaway/work") is .Err(_)
+        assert cutaway.harness.ensure_work_dir("${file_proj}/.cutaway/work") is .Err(_)
     }
 }
 
@@ -440,10 +440,10 @@ test "no_receipt_reason and attach_live_receipt reference stdout log when a slot
         let root = dir.join("proj")?
         let spec_plan = orch_slot_plan("Spec", "")
         // Without a stdout log, the base reason is returned without a broken path hint.
-        let bare = bdd.harness.no_receipt_reason(root, "Spec")
+        let bare = cutaway.harness.no_receipt_reason(root, "Spec")
         assert bare == "completed slot Spec committed no receipt"
         // Once a stdout log exists, attach_live_receipt surfaces its path on missing receipt.
-        bdd.harness.write_slot_stdout_log(root, "Spec", "-> init\n<- end_turn\n")
+        cutaway.harness.write_slot_stdout_log(root, "Spec", "-> init\n<- end_turn\n")
         let expected_log = "${root}/.cutaway/logs/Spec.stdout.log"
         assert std.sys.Fs.read_text(expected_log)?.contains("end_turn")
         let failed = attach_live_receipt(root, spec_plan, 0, SlotResult { slot_id: "Spec", outcome: .Completed, receipt: .None, critic_json: "" })
@@ -465,20 +465,20 @@ test "Spec board_register_asset and board_commit_receipt wire cleanly into attac
         std.sys.Fs.make_dir_all("${root}/film")?
         std.sys.Fs.make_dir_all("${root}/.cutaway/cas")?
         {
-            let db = bdd.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
+            let db = cutaway.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
             defer bsqlite.Database.close(move db)
-            let ch: std.sync.Channel<bdd.board.WriteCmd> = std.sync.Channel.new<bdd.board.WriteCmd>(bdd.board.QUEUE_CAPACITY)
+            let ch: std.sync.Channel<cutaway.board.WriteCmd> = std.sync.Channel.new<cutaway.board.WriteCmd>(cutaway.board.QUEUE_CAPACITY)
             defer std.sync.Channel.release(move ch)
-            let _ = bdd.board.submit(ch, bdd.board.WriteCmd.SeedSlot { slot_id: "Spec", domain: "Spec", owned_file: "film/spec.blood" })
-            let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+            let _ = cutaway.board.submit(ch, cutaway.board.WriteCmd.SeedSlot { slot_id: "Spec", domain: "Spec", owned_file: "film/spec.blood" })
+            let _ = cutaway.board.drain(mut db, ch, Vec.new<cutaway.board.WriteOutcome>())
         }
         std.sys.write_text("${root}/film/spec.blood", "namespace film\n")?
         std.sys.write_text("${root}/film/still.png", "pixels")?
-        let reg = bdd.board.dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}")
+        let reg = cutaway.board.dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}")
         assert !mcp.Tool.Result.is_error(reg)
-        let sha = match bdd.board.sha256_hex(std.bytes.of_str("pixels")) { .Ok(h) => h, .Err(_) => "" }
+        let sha = match cutaway.board.sha256_hex(std.bytes.of_str("pixels")) { .Ok(h) => h, .Err(_) => "" }
         let commit_args = "{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"${sha}\",\"metrics_json\":\"{\\\"shots\\\":1}\",\"verdict\":\"Ready\"}"
-        let committed = bdd.board.dispatch(root, "board_commit_receipt", commit_args)
+        let committed = cutaway.board.dispatch(root, "board_commit_receipt", commit_args)
         assert !mcp.Tool.Result.is_error(committed)
         let spec_plan = orch_slot_plan("Spec", "")
         let hydrated = attach_live_receipt(root, spec_plan, 0, SlotResult { slot_id: "Spec", outcome: .Completed, receipt: .None, critic_json: "" })
@@ -488,7 +488,7 @@ test "Spec board_register_asset and board_commit_receipt wire cleanly into attac
                 assert r.domain == "Edit"
                 assert r.artifact_sha256 == sha
                 assert r.verdict == "Ready"
-                assert bdd.harness.format_receipt(r) is .Ok(_)
+                assert cutaway.harness.format_receipt(r) is .Ok(_)
             }
             .None => std.test.fail_msg("expected hydrated Spec receipt from board_commit_receipt"),
         }
@@ -510,14 +510,14 @@ test "seeded whiteboard in fresh project dir preserves OrchestratorConfig metada
         assert cloned.webapp_url == "http://127.0.0.1:4173"
         assert cloned.duration_frames == 2700
         assert validate_orchestrator_config(cloned) is .Ok(())
-        assert bdd.board.ensure_whiteboard_seeded(cloned.project_dir, cloned.demo_slug, cloned.prompt, cloned.webapp_url, cloned.duration_frames, bdd.board.canonical_slot_seeds()) is .Ok(())
-        let db = bdd.board.open_board_ro("${root}/.cutaway/whiteboard.db")?
+        assert cutaway.board.ensure_whiteboard_seeded(cloned.project_dir, cloned.demo_slug, cloned.prompt, cloned.webapp_url, cloned.duration_frames, cutaway.board.canonical_slot_seeds()) is .Ok(())
+        let db = cutaway.board.open_board_ro("${root}/.cutaway/whiteboard.db")?
         defer bsqlite.Database.close(move db)
         let meta = db.query("SELECT prompt, webapp_url, duration_frames FROM project_meta WHERE demo_slug = 'fresh_demo'")?
         assert orch_cell_str(meta, 0, 0) == "Create a 45-second launch film"
         assert orch_cell_str(meta, 0, 1) == "http://127.0.0.1:4173"
         assert match meta.cell(0, 2) { .Some(bsqlite.OwnedVal.Int(n)) => n, _ => -1 } == 2700
-        let lease = bdd.board.dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
+        let lease = cutaway.board.dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
         assert !mcp.Tool.Result.is_error(lease)
         let text = match lease.content[0] { .Text { text } => text.clone(), _ => "" }
         assert text.contains("\"slot_id\":\"Spec\"")

@@ -1,6 +1,6 @@
 /// Deterministic tests for the `cutaway` argument and `demo.toml` parser. Pure: no `std.sys.Env`,
 /// no filesystem and no process spawn.
-namespace bdd.cli
+namespace cutaway.cli
 
 /// Parses `argv` and returns the rendered error text, or "" when it parsed.
 priv fn args_error(argv: [str]) -> str {

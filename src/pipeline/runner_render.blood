@@ -3,7 +3,7 @@
 ///
 /// Renders use streaming output capture so verbose exit-0 progress logs past 64 KiB never fail
 /// the render, and streaming chunked SHA-256 so deliverables larger than 256 MiB hash cleanly.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Delivery presets supported by `cutaway render --preset`.
 pub enum RenderPreset { Print, Master, SocialX, Prores }
@@ -105,9 +105,7 @@ pub fn denoise_label(denoise: DenoiseBackend) -> str {
 
 /// Default deliverable path `dist/<demo_slug>.<ext>` for `preset`.
 pub fn default_render_output(demo_slug: str, preset: RenderPreset) -> Result<str, str> {
-    if !bdd.board.valid_slug(demo_slug) {
-        return .Err("invalid demo_slug for render output: ${demo_slug}")
-    }
+    require_valid_slug(demo_slug, "render output")?
     .Ok("dist/${demo_slug}.${preset_extension(preset)}")
 }
 
@@ -136,7 +134,7 @@ pub fn default_render_config(project_dir: str, demo_slug: str, output_path: str)
 
 /// Validates render config bounds before spawning MetalRT.
 pub fn validate_render_config(cfg: RenderConfig) -> Result<(), str> {
-    if !bdd.board.valid_slug(cfg.demo_slug) {
+    if !cutaway.board.valid_slug(cfg.demo_slug) {
         return .Err("invalid demo_slug for render: ${cfg.demo_slug}")
     }
     if cfg.project_dir.len() == 0 || !valid_safe_arg(cfg.project_dir) {
@@ -302,9 +300,9 @@ pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.s
     let qa_cap = runner_run_checked(qa_cmd(cfg.project_dir, cfg.output_path)?, "bloodshot qa", RUNNER_MAX_OUTPUT_BYTES, false)?
     let qa = parse_and_check_qa(qa_cap.output, cfg)?
     let gpu_info = extract_gpu_info(cap.output)
-    let phases = bdd.telemetry.parse_render_phases(cap.output)
-    let tt_cfg = bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale)
-    let _ = bdd.telemetry.emit_render_metrics(tt_cfg, cfg.demo_slug, preset_label(cfg.preset), cfg.spp, gpu_info, qa.integrated_lufs, qa.flashes_per_s, phases)
+    let phases = cutaway.telemetry.parse_render_phases(cap.output)
+    let tt_cfg = cutaway.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale)
+    let _ = cutaway.telemetry.emit_render_metrics(tt_cfg, cfg.demo_slug, preset_label(cfg.preset), cfg.spp, gpu_info, qa.integrated_lufs, qa.flashes_per_s, phases)
     if !qa.ok {
         return .Err("post-render QA gate failed: ${qa.failures[0]}")
     }

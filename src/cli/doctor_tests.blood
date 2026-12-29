@@ -1,6 +1,6 @@
 /// Deterministic tests for `cutaway doctor`. They judge synthetic `HostFacts` only: no `probe`, no
 /// child process, no filesystem access and no wall-clock time.
-namespace bdd.cli
+namespace cutaway.cli
 
 /// A host that satisfies every SPEC §9.1 requirement. Tests break one field at a time.
 priv fn healthy_facts() -> HostFacts {
@@ -11,7 +11,7 @@ priv fn healthy_facts() -> HostFacts {
         clang_version: "17.0.0",
         bloodshot_ws: true,
         oidn_present: true,
-        bloodcap_path: bdd.media.DEFAULT_BLOODCAP_BIN,
+        bloodcap_path: cutaway.media.DEFAULT_BLOODCAP_BIN,
         ffmpeg: true,
         afconvert: true,
         fal_key: true,

@@ -7,7 +7,7 @@
 ///
 /// Encoders, parsers, validators, and `exchange_action` are pure (injected transport closure),
 /// so unit tests run deterministically with zero subprocesses, sleeps, or disk I/O.
-namespace bdd.media
+namespace cutaway.media
 
 /// Default macOS application binary path for `ahmedh01/bloodcap`.
 pub const DEFAULT_BLOODCAP_BIN: str = "/Applications/BloodCap.app/Contents/MacOS/bloodcap"
@@ -76,7 +76,7 @@ pub fn tool_name(action: BloodcapAction) -> str {
 }
 
 /// True when `p` is a clean absolute `/`-separated path without control bytes, `\`, `.`, or `..`.
-pub fn is_safe_abs_path(p: str) -> bool { bdd.harness.safe_abs_path(p) }
+pub fn is_safe_abs_path(p: str) -> bool { cutaway.harness.safe_abs_path(p) }
 
 /// True when `fmt` is a native AVFoundation export format (`mp4` or `mov`).
 // bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
@@ -89,7 +89,7 @@ pub fn is_native_export_path(p: str) -> bool { p.ends_with(".mp4") || p.ends_wit
 /// Rejects control bytes before trimming so trailing `\n`/`\r`/`\0` fail closed.
 pub fn resolve_bloodcap_bin(env_override: Option<str>) -> Result<str, str> {
     let .Some(v) = env_override else { return .Ok(DEFAULT_BLOODCAP_BIN) }
-    if bdd.harness.has_ctrl_byte(v) { return .Err("${BLOODCAP_ENV_VAR} contains forbidden control bytes") }
+    if cutaway.harness.has_ctrl_byte(v) { return .Err("${BLOODCAP_ENV_VAR} contains forbidden control bytes") }
     let raw = v.trim()
     if raw.len() == 0 { return .Ok(DEFAULT_BLOODCAP_BIN) }
     if !is_safe_abs_path(raw) { return .Err("${BLOODCAP_ENV_VAR} must be a safe absolute path") }
@@ -123,7 +123,7 @@ pub fn bloodcap_command(bin_path: str) -> Result<std.sys.Command, str> {
 /// Spawn options for `bloodcap mcp`: piped stdio, non-detached, and its own process group.
 // bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
 pub fn bloodcap_spawn_options() -> std.sys.SpawnOptions {
-    bdd.harness.acp_spawn_options()
+    cutaway.harness.acp_spawn_options()
 }
 
 /// Encodes the MCP `initialize` JSON-RPC 2.0 request and advances `c.next_id`.
@@ -259,7 +259,7 @@ pub fn stop_bloodcap(move child: std.sys.IoChild) needs { std.sys.Process } { st
 /// Writes one JSON-RPC line to `bloodcap mcp` and reads one `\n`-terminated reply within `timeout_ns`.
 // bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
 pub fn stdio_exchange(mut child: std.sys.IoChild, req_line: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Clock } {
-    if req_line.len() == 0 || req_line.len() > BLOODCAP_MAX_LINE_BYTES || bdd.harness.has_ctrl_byte(req_line) { return .Err("invalid outbound JSON-RPC frame") }
+    if req_line.len() == 0 || req_line.len() > BLOODCAP_MAX_LINE_BYTES || cutaway.harness.has_ctrl_byte(req_line) { return .Err("invalid outbound JSON-RPC frame") }
     try { std.sys.IoChild.write_all(mut child, std.bytes.of_str("${req_line}\n"))? } catch { _ => return .Err("failed to write JSON-RPC request to bloodcap") }
     read_reply_line(mut child, std.sys.Clock.now() + timeout_ns)
 }
@@ -286,7 +286,7 @@ priv fn collect_screens(arr: view std.json.Value) -> Result<Vec<ScreenInfo>, str
 priv fn validate_action(action: BloodcapAction) -> Result<(), str> {
     match action {
         .RecordStart { screen_id, output_path, fps, lead_mouse: _ } => {
-            if screen_id.trim().len() == 0 || bdd.harness.has_ctrl_byte(screen_id) { return .Err("record_start requires a non-empty screen_id") }
+            if screen_id.trim().len() == 0 || cutaway.harness.has_ctrl_byte(screen_id) { return .Err("record_start requires a non-empty screen_id") }
             if !is_safe_abs_path(output_path) { return .Err("record_start output_path must be a safe absolute path") }
             if fps == 0 || fps > 240 { return .Err("record_start fps must be between 1 and 240") }
             .Ok(())
@@ -297,7 +297,7 @@ priv fn validate_action(action: BloodcapAction) -> Result<(), str> {
             if !is_native_export_format(format) || !is_native_export_path(output_path) { return .Err("export_video requires format mp4|mov and a matching .mp4/.mov output") }
             .Ok(())
         }
-        .ExportStatus { job_id } => if job_id.trim().len() == 0 || bdd.harness.has_ctrl_byte(job_id) { .Err("export_status requires a non-empty job_id") } else { .Ok(()) },
+        .ExportStatus { job_id } => if job_id.trim().len() == 0 || cutaway.harness.has_ctrl_byte(job_id) { .Err("export_status requires a non-empty job_id") } else { .Ok(()) },
         _ => .Ok(()),
     }
 }

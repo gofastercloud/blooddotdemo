@@ -2,7 +2,7 @@
 ///
 /// Every test block includes direct top-level `assert` checks verifying real behaviour without
 /// wall-clock sleeps, external processes, or `pub` definitions.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 priv fn path_has_kind(findings: [PrelintFinding], kind: str) -> bool {
     for f in findings {

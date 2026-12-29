@@ -1,6 +1,6 @@
 /// `demo.toml` configuration parser (SPEC.md §7.1, §9.2): populates `build`-time defaults from a
 /// TOML document string. Pure by design: takes the file text as a value so tests need no filesystem.
-namespace bdd.cli
+namespace cutaway.cli
 
 /// `parse_demo_toml` as a `Result`, for callers that branch on the error.
 pub fn parse_demo_toml_result(text: str) -> Result<Invocation, ArgError> {

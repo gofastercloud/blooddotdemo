@@ -5,7 +5,7 @@
 /// verification and Parameter-First Visual Critic with bounded (`<= 2`) targeted slot bounces.
 /// Emits plain structured single-line progress records (no `pkg/tui`, no `.Env`) and links
 /// `.cutaway/bin/<slug>` -> `../../target/<slug>` only after Wave 4 passes cleanly.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// Directory holding verified film binary symlinks, relative to the project root.
 pub const BIN_DIR: str = ".cutaway/bin"
@@ -19,9 +19,9 @@ pub const MAX_CRITIC_CYCLES: u64 = 2
 priv const PROGRESS_DETAIL_MAX_BYTES: u64 = 200
 
 /// Configuration for one `cutaway build` orchestration run.
-pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub prompt: str, pub webapp_url: str, pub duration_frames: u64, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
+pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub prompt: str, pub webapp_url: str, pub duration_frames: u64, pub harness: cutaway.harness.DriverKind, pub concurrency: u64, pub cutaway_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
 /// One scheduled DAG node derived from a specialist role (SPEC.md §6).
-pub struct SlotPlan { pub wave: u64, pub role: bdd.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
+pub struct SlotPlan { pub wave: u64, pub role: cutaway.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
 /// Lifecycle state reported on a plain single-line progress record.
 pub enum ProgressStatus { Pending, Running, Ready, Verified, Bounced, Failed }
 /// One structured single-line progress event emitted during orchestration.
@@ -29,7 +29,7 @@ pub struct ProgressEvent { pub wave: u64, pub slot_id: str, pub role: str, pub s
 /// Outcome returned by executing a single specialist slot attempt.
 pub enum SlotOutcome { Completed, Bounced { reason: str }, Failed { reason: str } }
 /// Result produced by a single worker execution (pure value so Wave 2 joins safely).
-pub struct SlotResult { pub slot_id: str, pub outcome: SlotOutcome, pub receipt: Option<bdd.harness.Receipt>, pub critic_json: str }
+pub struct SlotResult { pub slot_id: str, pub outcome: SlotOutcome, pub receipt: Option<cutaway.harness.Receipt>, pub critic_json: str }
 /// Terminal outcome of one 4-Wave orchestrator run.
 pub enum PipelineOutcome {
     Clean { binary_link: str, contact_sheet: str, params_applied: bool, events: Vec<ProgressEvent>, cycles: u64 }
@@ -37,27 +37,27 @@ pub enum PipelineOutcome {
 }
 
 /// Parent-task state threaded through the orchestrator loop.
-priv struct RunState { events: Vec<ProgressEvent>, receipts: Vec<bdd.harness.Receipt>, bounces: Map<str, i64>, critic_cycles: u64, params_applied: bool }
+priv struct RunState { events: Vec<ProgressEvent>, receipts: Vec<cutaway.harness.Receipt>, bounces: Map<str, i64>, critic_cycles: u64, params_applied: bool }
 /// Self-contained Wave 2 worker input shared read-only with bounded parallel workers.
 priv struct Wave2Input { cfg: OrchestratorConfig, plan: SlotPlan, prompt: str, attempt: u64 }
 
 /// Returns an `OrchestratorConfig` populated with SPEC.md §3.2 / §8 / §9.2 defaults.
-pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: bdd.harness.DriverKind, bdd_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
-    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), prompt: "", webapp_url: "", duration_frames: DEFAULT_DURATION_FRAMES, harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
+pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: cutaway.harness.DriverKind, cutaway_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
+    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), prompt: "", webapp_url: "", duration_frames: DEFAULT_DURATION_FRAMES, harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, cutaway_bin: cutaway_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
 }
 
 /// Validates slug, paths, metadata, concurrency, bounce ceiling and shot list before running any wave.
 pub fn validate_orchestrator_config(cfg: OrchestratorConfig) -> Result<(), str> {
-    if !bdd.board.valid_slug(cfg.demo_slug) { return .Err("invalid demo_slug for orchestrator: ${cfg.demo_slug}") }
-    if cfg.project_dir.len() == 0 || bdd.harness.has_ctrl_byte(cfg.project_dir) { return .Err("project_dir is required and must not contain control bytes") }
-    if cfg.work_dir.len() == 0 || bdd.harness.has_ctrl_byte(cfg.work_dir) { return .Err("work_dir is required and must not contain control bytes") }
-    if cfg.webapp_url.len() > 0 && bdd.harness.has_ctrl_byte(cfg.webapp_url) { return .Err("webapp_url must not contain control bytes") }
+    if !cutaway.board.valid_slug(cfg.demo_slug) { return .Err("invalid demo_slug for orchestrator: ${cfg.demo_slug}") }
+    if cfg.project_dir.len() == 0 || cutaway.harness.has_ctrl_byte(cfg.project_dir) { return .Err("project_dir is required and must not contain control bytes") }
+    if cfg.work_dir.len() == 0 || cutaway.harness.has_ctrl_byte(cfg.work_dir) { return .Err("work_dir is required and must not contain control bytes") }
+    if cfg.webapp_url.len() > 0 && cutaway.harness.has_ctrl_byte(cfg.webapp_url) { return .Err("webapp_url must not contain control bytes") }
     if cfg.duration_frames > std.i64.MAX.to_u64() { return .Err("duration_frames exceeds i64 maximum") }
     if cfg.concurrency == 0 { return .Err("concurrency must be at least 1") }
     if cfg.max_bounces > MAX_CRITIC_CYCLES { return .Err("max_bounces must be 0..=${MAX_CRITIC_CYCLES}") }
-    if cfg.telltale_uds.len() > 0 && !bdd.telemetry.valid_socket_path(cfg.telltale_uds) { return .Err("invalid telltale_uds socket path") }
+    if cfg.telltale_uds.len() > 0 && !cutaway.telemetry.valid_socket_path(cfg.telltale_uds) { return .Err("invalid telltale_uds socket path") }
     if cfg.shots.len() == 0 { return .Err("at least one shot is required for the 4-wave pipeline") }
-    for s in cfg.shots { if !bdd.board.valid_slot_id(s.shot_id) { return .Err("invalid shot_id in orchestrator config: ${s.shot_id}") } }
+    for s in cfg.shots { if !cutaway.board.valid_slot_id(s.shot_id) { return .Err("invalid shot_id in orchestrator config: ${s.shot_id}") } }
     .Ok(())
 }
 
@@ -65,11 +65,11 @@ pub fn validate_orchestrator_config(cfg: OrchestratorConfig) -> Result<(), str> 
 pub fn effective_concurrency(requested: u64) -> u64 { if requested == 0 { 1 } else if requested > MAX_CONCURRENCY { MAX_CONCURRENCY } else { requested } }
 
 /// Returns the ordered specialist roles belonging to `wave` (1..=4).
-pub fn roles_for_wave(wave: u64) -> Vec<bdd.harness.Role> {
-    if wave == 1 { return [bdd.harness.Role.Producer] }
-    if wave == 2 { return [bdd.harness.Role.Capture, bdd.harness.Role.Geo, bdd.harness.Role.Materials, bdd.harness.Role.Audio] }
-    if wave == 3 { return [bdd.harness.Role.Lighting, bdd.harness.Role.Compositor] }
-    if wave == 4 { return [bdd.harness.Role.Critic] }
+pub fn roles_for_wave(wave: u64) -> Vec<cutaway.harness.Role> {
+    if wave == 1 { return [cutaway.harness.Role.Producer] }
+    if wave == 2 { return [cutaway.harness.Role.Capture, cutaway.harness.Role.Geo, cutaway.harness.Role.Materials, cutaway.harness.Role.Audio] }
+    if wave == 3 { return [cutaway.harness.Role.Lighting, cutaway.harness.Role.Compositor] }
+    if wave == 4 { return [cutaway.harness.Role.Critic] }
     Vec.new()
 }
 
@@ -77,7 +77,7 @@ pub fn roles_for_wave(wave: u64) -> Vec<bdd.harness.Role> {
 pub fn build_wave_plan(shots: [ShotFrameSpec]) -> Result<Vec<SlotPlan>, str> {
     if shots.len() == 0 { return .Err("at least one shot is required to build a wave plan") }
     let primary_shot = shots[0].shot_id.clone()
-    if !bdd.board.valid_slot_id(primary_shot) { return .Err("invalid primary shot_id: ${primary_shot}") }
+    if !cutaway.board.valid_slot_id(primary_shot) { return .Err("invalid primary shot_id: ${primary_shot}") }
     let out = Vec.with_capacity(8)
     for wave in 1..=4 { for role in roles_for_wave(wave) { out.push(slot_plan_for(role, primary_shot)) } }
     .Ok(out)
@@ -123,15 +123,15 @@ pub fn write_progress_stderr(ev: ProgressEvent) -> () needs { std.sys.Stdio } {
 }
 
 /// Absolute path of the verified binary symlink `<project_dir>/.cutaway/bin/<demo_slug>`.
-pub fn bin_link_path(project_dir: str, demo_slug: str) -> Result<str, str> { if !bdd.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary link: ${demo_slug}") } else { .Ok("${project_dir}/${BIN_DIR}/${demo_slug}") } }
+pub fn bin_link_path(project_dir: str, demo_slug: str) -> Result<str, str> { if !cutaway.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary link: ${demo_slug}") } else { .Ok("${project_dir}/${BIN_DIR}/${demo_slug}") } }
 
 /// Relative symlink target from `.cutaway/bin/<slug>` to `target/<slug>`.
-pub fn bin_target_rel(demo_slug: str) -> Result<str, str> { if !bdd.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary target: ${demo_slug}") } else { .Ok("../../target/${demo_slug}") } }
+pub fn bin_target_rel(demo_slug: str) -> Result<str, str> { if !cutaway.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary target: ${demo_slug}") } else { .Ok("../../target/${demo_slug}") } }
 
 /// Links `<project_dir>/.cutaway/bin/<slug>` -> `../../target/<slug>` after verifying the target is a
 /// real regular file. Idempotent when the link already matches; refuses to replace foreign entries.
 pub fn link_verified_binary(project_dir: str, demo_slug: str) -> Result<str, str> needs { std.sys.Fs } {
-    if project_dir.len() == 0 || bdd.harness.has_ctrl_byte(project_dir) { return .Err("project_dir is invalid for binary linking") }
+    if project_dir.len() == 0 || cutaway.harness.has_ctrl_byte(project_dir) { return .Err("project_dir is invalid for binary linking") }
     let link_path = bin_link_path(project_dir, demo_slug)?
     let rel_target = bin_target_rel(demo_slug)?
     let abs_target = "${project_dir}/target/${demo_slug}"
@@ -149,8 +149,8 @@ pub fn link_verified_binary(project_dir: str, demo_slug: str) -> Result<str, str
 /// the calling task; live runs (`run_pipeline`) fan out Wave 2 via `std.tasks.for_n_bounded`.
 pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfig, SlotPlan, str, u64) -> SlotResult, verify_step: (u64) -> Result<CriticAction, str>, verify_override: (str) -> Result<(), str>, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Fs, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
-    bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
-    bdd.harness.ensure_work_dir(cfg.work_dir)?
+    cutaway.board.ensure_film_dir("${cfg.project_dir}/film")?
+    cutaway.harness.ensure_work_dir(cfg.work_dir)?
     let plan = build_wave_plan(cfg.shots)?
     let state = new_state(plan, on_progress)
     if run_initial_waves(cfg, plan, mut state, run_slot, on_progress) is .Some(fail_out) { return .Ok(fail_out) }
@@ -161,10 +161,10 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
     let run_cfg = clone_config(cfg)
-    if run_cfg.harness is .Agy { run_cfg.bdd_bin = bdd.harness.resolve_bdd_bin_path(run_cfg.bdd_bin, run_cfg.project_dir)? }
-    bdd.board.ensure_film_dir("${run_cfg.project_dir}/film")?
-    bdd.harness.ensure_work_dir(run_cfg.work_dir)?
-    bdd.board.ensure_whiteboard_seeded(run_cfg.project_dir, run_cfg.demo_slug, run_cfg.prompt, run_cfg.webapp_url, run_cfg.duration_frames, bdd.board.canonical_slot_seeds())?
+    if run_cfg.harness is .Agy { run_cfg.cutaway_bin = cutaway.harness.resolve_cutaway_bin_path(run_cfg.cutaway_bin, run_cfg.project_dir)? }
+    cutaway.board.ensure_film_dir("${run_cfg.project_dir}/film")?
+    cutaway.harness.ensure_work_dir(run_cfg.work_dir)?
+    cutaway.board.ensure_whiteboard_seeded(run_cfg.project_dir, run_cfg.demo_slug, run_cfg.prompt, run_cfg.webapp_url, run_cfg.duration_frames, cutaway.board.canonical_slot_seeds())?
     let plan = build_wave_plan(run_cfg.shots)?
     let ver_cfg = default_config(run_cfg.project_dir, run_cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })
@@ -174,7 +174,7 @@ pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> nee
 
 priv fn new_state(plan: [SlotPlan], on_progress: (ProgressEvent) -> ()) -> RunState {
     let state = RunState { events: Vec.new(), receipts: Vec.new(), bounces: Map.new(), critic_cycles: 0, params_applied: false }
-    for p in plan { record_event(mut state, p.wave, p.slot_id, bdd.harness.role_name(p.role), .Pending, 0, "queued", on_progress) }
+    for p in plan { record_event(mut state, p.wave, p.slot_id, cutaway.harness.role_name(p.role), .Pending, 0, "queued", on_progress) }
     state
 }
 
@@ -210,8 +210,8 @@ priv fn prepare_wave2_inputs(cfg: OrchestratorConfig, slots: [SlotPlan], mut sta
     let inputs = Vec.with_capacity(slots.len())
     for p in slots {
         let attempt = current_bounces(state.bounces, p.slot_id).to_u64() + 1
-        let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(text) => text, .Err(why) => return .Err(fail_outcome(2, p.slot_id, why, mut state, on_progress)) }
-        record_event(mut state, 2, p.slot_id, bdd.harness.role_name(p.role), .Running, attempt, "started", on_progress)
+        let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(text) => text, .Err(why) => return .Err(fail_outcome(2, p.slot_id, why, mut state, on_progress)) }
+        record_event(mut state, 2, p.slot_id, cutaway.harness.role_name(p.role), .Running, attempt, "started", on_progress)
         inputs.push(Wave2Input { cfg: clone_config(cfg), plan: clone_plan(p), prompt: prompt, attempt: attempt })
     }
     .Ok(inputs)
@@ -244,12 +244,12 @@ priv fn handle_slot_outcome(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResul
 
 priv fn next_slot_attempt(p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> u64 {
     let attempt = current_bounces(state.bounces, p.slot_id).to_u64() + 1
-    record_event(mut state, p.wave, p.slot_id, bdd.harness.role_name(p.role), .Running, attempt, "started", on_progress)
+    record_event(mut state, p.wave, p.slot_id, cutaway.harness.role_name(p.role), .Running, attempt, "started", on_progress)
     attempt
 }
 
 priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, run_slot: fn(OrchestratorConfig, SlotPlan, str, u64) -> SlotResult, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> {
-    let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
+    let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
         match handle_slot_outcome(cfg, p, run_slot(cfg, p, prompt, attempt), attempt, mut state, on_progress) {
@@ -260,7 +260,7 @@ priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: R
 }
 
 priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
-    let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
+    let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
         let s_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, p, prompt); emit_slot_ms(cfg, p, ms_since(s_start)); emit_capture_receipt(cfg, p, res)
@@ -272,7 +272,7 @@ priv fn record_slot_bounce(cfg: OrchestratorConfig, p: SlotPlan, reason: str, mu
     let bounced = current_bounces(state.bounces, p.slot_id)
     if !can_bounce_slot(bounced) || bounced.to_u64() >= cfg.max_bounces { return .Some(fail_outcome(p.wave, p.slot_id, "bounce limit exceeded: ${reason}", mut state, on_progress)) }
     state.bounces.insert(p.slot_id.clone(), bounced + 1)
-    record_event(mut state, p.wave, p.slot_id, bdd.harness.role_name(p.role), .Bounced, (bounced + 1).to_u64(), reason, on_progress)
+    record_event(mut state, p.wave, p.slot_id, cutaway.harness.role_name(p.role), .Bounced, (bounced + 1).to_u64(), reason, on_progress)
     .None
 }
 
@@ -318,7 +318,7 @@ priv fn check_critic_bounce(cfg: OrchestratorConfig, plan: [SlotPlan], slot_id: 
     }
     state.bounces.insert(slot_id.clone(), slot_bounces + 1)
     state.critic_cycles += 1
-    record_event(mut state, target.wave, slot_id, bdd.harness.role_name(target.role), .Bounced, (slot_bounces + 1).to_u64(), reason, on_progress)
+    record_event(mut state, target.wave, slot_id, cutaway.harness.role_name(target.role), .Bounced, (slot_bounces + 1).to_u64(), reason, on_progress)
     .Ok(target)
 }
 
@@ -356,16 +356,16 @@ priv fn finish_clean(cfg: OrchestratorConfig, mut state: RunState, on_progress: 
     .Ok(PipelineOutcome.Clean { binary_link: link, contact_sheet: "${cfg.project_dir}/${CONTACT_SHEET_PATH}", params_applied: state.params_applied, events: state.events.clone(), cycles: state.critic_cycles + 1 })
 }
 
-priv fn record_completed_receipt(p: SlotPlan, maybe_receipt: Option<bdd.harness.Receipt>, attempt: u64, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<(), str> {
+priv fn record_completed_receipt(p: SlotPlan, maybe_receipt: Option<cutaway.harness.Receipt>, attempt: u64, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<(), str> {
     let .Some(r) = maybe_receipt else { return .Err("completed slot ${p.slot_id} returned no receipt") }
-    let _ = bdd.harness.format_receipt(r)?
-    let want_domain = bdd.harness.domain_of(p.role)
+    let _ = cutaway.harness.format_receipt(r)?
+    let want_domain = cutaway.harness.domain_of(p.role)
     let updated = false
     for i in 0..state.receipts.len() {
         if state.receipts[i].domain == want_domain && state.receipts[i].shot_id == r.shot_id { state.receipts[i] = r.clone(); updated = true; break }
     }
     if !updated { state.receipts.push(r.clone()) }
-    record_event(mut state, p.wave, p.slot_id, bdd.harness.role_name(p.role), .Ready, attempt, "sha256=${r.artifact_sha256}", on_progress)
+    record_event(mut state, p.wave, p.slot_id, cutaway.harness.role_name(p.role), .Ready, attempt, "sha256=${r.artifact_sha256}", on_progress)
     .Ok(())
 }
 
@@ -382,10 +382,10 @@ priv fn fail_outcome(wave: u64, slot_id: str, reason: str, mut state: RunState, 
 
 priv fn current_bounces(bounces: Map<str, i64>, slot_id: str) -> i64 { bounces.lookup(slot_id) ?? 0 }
 
-priv fn slot_plan_for(role: bdd.harness.Role, primary_shot: str) -> SlotPlan {
-    let domain = bdd.harness.slot_domain_of(role)
+priv fn slot_plan_for(role: cutaway.harness.Role, primary_shot: str) -> SlotPlan {
+    let domain = cutaway.harness.slot_domain_of(role)
     let shot_id = match role { .Producer => "", .Audio => "", .Critic => "", _ => primary_shot.clone() }
-    SlotPlan { wave: bdd.harness.wave_of(role), role: role.clone(), slot_id: domain.clone(), shot_id: shot_id, owned_file: bdd.harness.owned_file_of(role), slot_domain: domain }
+    SlotPlan { wave: cutaway.harness.wave_of(role), role: role.clone(), slot_id: domain.clone(), shot_id: shot_id, owned_file: cutaway.harness.owned_file_of(role), slot_domain: domain }
 }
 
 priv fn ensure_bin_symlink(link_path: str, rel_target: str) -> Result<str, str> needs { std.sys.Fs } {
@@ -405,7 +405,7 @@ priv fn open_board_ro_if_present(project_dir: str) -> Result<Option<bsqlite.Data
     let path = "${project_dir}/.cutaway/whiteboard.db"
     let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(.None), _ => return .Err("cannot inspect whiteboard database: ${path}") }
     if st.kind != std.sys.FileKind.File { return .Err("whiteboard path is not a regular file: ${path}") }
-    try { .Ok(.Some(bdd.board.open_board_ro(path)?)) } catch { _ => .Err("cannot open whiteboard read-only: ${path}") }
+    try { .Ok(.Some(cutaway.board.open_board_ro(path)?)) } catch { _ => .Err("cannot open whiteboard read-only: ${path}") }
 }
 
 pub fn latest_receipt_id(project_dir: str, slot_id: str) -> Result<i64, str> needs { std.sys.Fs } {
@@ -415,14 +415,14 @@ pub fn latest_receipt_id(project_dir: str, slot_id: str) -> Result<i64, str> nee
     match rows.cell(0, 0) { .Some(bsqlite.OwnedVal.Int(n)) => .Ok(n), _ => .Ok(0) }
 }
 
-priv fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -> Result<Option<bdd.harness.Receipt>, str> needs { std.sys.Fs } {
+priv fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -> Result<Option<cutaway.harness.Receipt>, str> needs { std.sys.Fs } {
     let .Some(db) = open_board_ro_if_present(project_dir)? else { return .Ok(.None) }
     defer bsqlite.Database.close(move db)
     let rows = db.query_params("SELECT COALESCE(shot_id, ''), domain, artifact_sha256, metrics_json, verdict FROM receipts WHERE slot_id = ? AND receipt_id > ? ORDER BY receipt_id DESC LIMIT 1", [bsqlite.OwnedVal.text(slot_id), bsqlite.OwnedVal.Int(after_id)]) catch { _ => return .Err("cannot query latest receipt for ${slot_id}") }
     if rows.len() == 0 { return .Ok(.None) }
     let raw_domain = cell_str(rows, 0, 1)
-    let domain = match bdd.harness.param_domain_of_slot(raw_domain) { .Ok(d) => d, .Err(_) => raw_domain }
-    .Ok(.Some(bdd.harness.Receipt { shot_id: cell_str(rows, 0, 0), domain: domain, artifact_sha256: cell_str(rows, 0, 2), metrics_json: cell_str(rows, 0, 3), verdict: cell_str(rows, 0, 4) }))
+    let domain = match cutaway.harness.param_domain_of_slot(raw_domain) { .Ok(d) => d, .Err(_) => raw_domain }
+    .Ok(.Some(cutaway.harness.Receipt { shot_id: cell_str(rows, 0, 0), domain: domain, artifact_sha256: cell_str(rows, 0, 2), metrics_json: cell_str(rows, 0, 3), verdict: cell_str(rows, 0, 4) }))
 }
 
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str { match rows.cell(row, col) { .Some(v) => v.as_str() ?? "", .None => "" } }
@@ -431,18 +431,18 @@ pub fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move r
     if p.wave >= 4 || !(res.outcome is .Completed) || res.receipt is .Some(_) { return res }
     match read_slot_receipt_after(project_dir, p.slot_id, before_id) {
         .Ok(.Some(r)) => if r.verdict == "BounceSlot" { SlotResult { slot_id: res.slot_id, outcome: .Bounced { reason: "slot ${p.slot_id} committed BounceSlot receipt" }, receipt: .None, critic_json: res.critic_json } } else { SlotResult { slot_id: res.slot_id, outcome: .Completed, receipt: .Some(r), critic_json: res.critic_json } },
-        .Ok(.None) => slot_fail(p.slot_id, bdd.harness.no_receipt_reason(project_dir, p.slot_id)),
+        .Ok(.None) => slot_fail(p.slot_id, cutaway.harness.no_receipt_reason(project_dir, p.slot_id)),
         .Err(why) => slot_fail(p.slot_id, why),
     }
 }
 
 priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    if bdd.harness.ensure_work_dir(cfg.work_dir) is .Err(why) { return slot_fail(p.slot_id, why) }
-    let driver = match bdd.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
+    if cutaway.harness.ensure_work_dir(cfg.work_dir) is .Err(why) { return slot_fail(p.slot_id, why) }
+    let driver = match cutaway.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
     let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
     let res = match cfg.harness {
-        .Claude => match bdd.harness.run_worker(move driver, cfg.work_dir.clone(), prompt.clone(), bdd.harness.default_tools()) {
-            .Ok(.Success { result }) => { bdd.harness.write_slot_stdout_log(cfg.project_dir, p.slot_id, result); SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: result } },
+        .Claude => match cutaway.harness.run_worker(move driver, cfg.work_dir.clone(), prompt.clone(), cutaway.harness.default_tools()) {
+            .Ok(.Success { result }) => { cutaway.harness.write_slot_stdout_log(cfg.project_dir, p.slot_id, result); SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: result } },
             .Ok(.Failed { reason }) => slot_fail(p.slot_id, reason),
             .Err(why) => SlotResult { slot_id: p.slot_id.clone(), outcome: if why.contains("bounced") { .Bounced { reason: why } } else { .Failed { reason: why } }, receipt: .None, critic_json: "" },
         },
@@ -451,16 +451,16 @@ priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> S
     attach_live_receipt(cfg.project_dir, p, before_id, move res)
 }
 
-priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let acp_cfg = bdd.harness.AcpConfig { work_dir: cfg.work_dir.clone(), project_dir: cfg.project_dir.clone(), bdd_bin: cfg.bdd_bin.clone(), slot_id: p.slot_id.clone(), owned_file: p.owned_file.clone(), prompt: prompt.clone(), skill_refs: Vec.new() }
-    let (session, init_line) = match bdd.harness.start_acp_session(move acp_cfg) { .Ok(pair) => pair, .Err(why) => return slot_fail(p.slot_id, why) }
-    let log_path = match bdd.harness.stderr_log_path(cfg.project_dir, p.slot_id) { .Ok(s) => s, .Err(_) => "" }
-    let snap = match bdd.harness.guard_begin(bdd.harness.AgentDriver { kind: driver.kind.clone(), slot_id: driver.slot_id.clone(), owned_file: driver.owned_file.clone(), film_dir: driver.film_dir.clone(), cas_dir: driver.cas_dir.clone() }) { .Ok(s) => s, .Err(why) => return slot_fail(p.slot_id, why) }
-    let res: Result<bdd.harness.AcpOutcome, str> = match bdd.harness.spawn_acp(cfg.work_dir, bdd.harness.driver_argv(.Agy, "", "")) {
-        .Ok(child) => bdd.harness.run_exchange(move child, move session, init_line, log_path),
+priv fn run_acp_slot(move driver: cutaway.harness.AgentDriver, cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let acp_cfg = cutaway.harness.AcpConfig { work_dir: cfg.work_dir.clone(), project_dir: cfg.project_dir.clone(), cutaway_bin: cfg.cutaway_bin.clone(), slot_id: p.slot_id.clone(), owned_file: p.owned_file.clone(), prompt: prompt.clone(), skill_refs: Vec.new() }
+    let (session, init_line) = match cutaway.harness.start_acp_session(move acp_cfg) { .Ok(pair) => pair, .Err(why) => return slot_fail(p.slot_id, why) }
+    let log_path = match cutaway.harness.stderr_log_path(cfg.project_dir, p.slot_id) { .Ok(s) => s, .Err(_) => "" }
+    let snap = match cutaway.harness.guard_begin(cutaway.harness.AgentDriver { kind: driver.kind.clone(), slot_id: driver.slot_id.clone(), owned_file: driver.owned_file.clone(), film_dir: driver.film_dir.clone(), cas_dir: driver.cas_dir.clone() }) { .Ok(s) => s, .Err(why) => return slot_fail(p.slot_id, why) }
+    let res: Result<cutaway.harness.AcpOutcome, str> = match cutaway.harness.spawn_acp(cfg.work_dir, cutaway.harness.driver_argv(.Agy, "", "")) {
+        .Ok(child) => cutaway.harness.run_exchange(move child, move session, init_line, log_path),
         .Err(why) => .Err(why),
     }
-    match bdd.harness.guard_end(move driver, snap) {
+    match cutaway.harness.guard_end(move driver, snap) {
         .Bounced { slot_id } => SlotResult { slot_id: slot_id, outcome: .Bounced { reason: "out-of-scope mutation rolled back" }, receipt: .None, critic_json: "" },
         .Accepted => acp_slot_result(p.slot_id, res),
     }
@@ -468,17 +468,17 @@ priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConf
 
 priv fn slot_fail(slot_id: str, reason: str) -> SlotResult { SlotResult { slot_id: slot_id.clone(), outcome: .Failed { reason: reason.clone() }, receipt: .None, critic_json: "" } }
 
-priv fn acp_slot_result(slot_id: str, res: Result<bdd.harness.AcpOutcome, str>) -> SlotResult {
+priv fn acp_slot_result(slot_id: str, res: Result<cutaway.harness.AcpOutcome, str>) -> SlotResult {
     match res { .Ok(.Success { stop_reason }) => SlotResult { slot_id: slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: stop_reason.clone() }, .Ok(.Failed { reason }) => slot_fail(slot_id, reason), .Err(why) => slot_fail(slot_id, why) }
 }
 
 priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let t1 = run_tier1(ver_cfg)?
-    let _ = bdd.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
+    let _ = cutaway.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
     if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
     let t2 = run_tier2(ver_cfg, cfg.shots)?
     if !t2.ok { return .Ok(CriticAction.BounceSlot { slot_id: "Lighting", reason: "3D pick probe missed geometry on ${t2.failed_probe}" }) }
-    let prompt = bdd.harness.build_prompt(.Critic, "Verify", "", Vec.new())?
+    let prompt = cutaway.harness.build_prompt(.Critic, "Verify", "", Vec.new())?
     let critic_plan = slot_plan_for(.Critic, cfg.shots[0].shot_id); let c_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, critic_plan, prompt); emit_slot_ms(cfg, critic_plan, ms_since(c_start))
     match res.outcome { .Completed => parse_critic_action(res.critic_json), .Bounced { reason } => .Err("critic bounced: ${reason}"), .Failed { reason } => .Err("critic failed: ${reason}") }
 }
@@ -493,13 +493,13 @@ priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<
 
 priv fn clone_plan(p: SlotPlan) -> SlotPlan { SlotPlan { wave: p.wave, role: p.role.clone(), slot_id: p.slot_id.clone(), shot_id: p.shot_id.clone(), owned_file: p.owned_file.clone(), slot_domain: p.slot_domain.clone() } }
 
-priv fn telltale_cfg(cfg: OrchestratorConfig) -> bdd.telemetry.TelltaleConfig { bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
+priv fn telltale_cfg(cfg: OrchestratorConfig) -> cutaway.telemetry.TelltaleConfig { cutaway.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
 priv fn ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } { let now_ns = std.sys.Clock.now(); if now_ns >= start_ns { (now_ns - start_ns) / 1000000 } else { 0 } }
-priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = bdd.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, ms_since(start_ns)) }
-priv fn emit_slot_ms(cfg: OrchestratorConfig, p: SlotPlan, duration_ms: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = bdd.telemetry.emit_slot_duration(telltale_cfg(cfg), cfg.demo_slug, p.wave, p.slot_id, duration_ms) }
-priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if bdd.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = bdd.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } } }
+priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = cutaway.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, ms_since(start_ns)) }
+priv fn emit_slot_ms(cfg: OrchestratorConfig, p: SlotPlan, duration_ms: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = cutaway.telemetry.emit_slot_duration(telltale_cfg(cfg), cfg.demo_slug, p.wave, p.slot_id, duration_ms) }
+priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if cutaway.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = cutaway.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } } }
 pub fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
     let shots = Vec.with_capacity(c.shots.len())
     for s in c.shots { shots.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d }) }
-    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), prompt: c.prompt.clone(), webapp_url: c.webapp_url.clone(), duration_frames: c.duration_frames, harness: c.harness.clone(), concurrency: c.concurrency, bdd_bin: c.bdd_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
+    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), prompt: c.prompt.clone(), webapp_url: c.webapp_url.clone(), duration_frames: c.duration_frames, harness: c.harness.clone(), concurrency: c.concurrency, cutaway_bin: c.cutaway_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
 }

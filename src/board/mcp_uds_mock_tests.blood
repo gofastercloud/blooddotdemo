@@ -5,8 +5,8 @@
 /// an in-memory `MockUds` layer providing `std.sys.Unix`, `std.sys.Net` and `MockUdsControl`:
 /// zero real sockets, zero wall-clock sleeps and zero `pub` items. Callers launching
 /// `cutaway mcp-board` pass `TELLTALE_UDS` in the child environment so
-/// `bdd.telemetry.config_from_cli("", false)` resolves it automatically.
-namespace bdd.board
+/// `cutaway.telemetry.config_from_cli("", false)` resolves it automatically.
+namespace cutaway.board
 
 priv struct MockUdsLog {
     connected_paths: Vec<str>
@@ -195,7 +195,7 @@ test "check_module_with resolves TELLTALE_UDS under Env.Test, emits cutaway_chec
                 return
             }
         }
-        let resolved = bdd.telemetry.discover_socket_path(bdd.telemetry.config_from_cli("", false))
+        let resolved = cutaway.telemetry.discover_socket_path(cutaway.telemetry.config_from_cli("", false))
         assert resolved is .Some("/mock/cutaway-telltale.sock")
         let res = check_module_with(root, obj) { cmd, limit =>
             assert cmd.program == "./scripts/bloodshot"
@@ -234,7 +234,7 @@ test "check_module_with returns elapsed_ms without connecting when TELLTALE_UDS 
                 return
             }
         }
-        assert bdd.telemetry.discover_socket_path(bdd.telemetry.config_from_cli("", false)) is .None
+        assert cutaway.telemetry.discover_socket_path(cutaway.telemetry.config_from_cli("", false)) is .None
         let res = check_module_with(root, obj) { _cmd, _limit =>
             .Ok(mock_elapsed_output(987))
         }

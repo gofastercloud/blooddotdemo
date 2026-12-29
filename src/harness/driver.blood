@@ -3,10 +3,10 @@
 /// Both harnesses share one contract. `open_driver` validates the worker's `owned_file` (a single
 /// `film/`-prefixed relative path such as `film/geo.blood`, or `""` for a read-only worker).
 /// `guard_begin` hashes `film/` into CAS before the worker starts. `guard_end` strips the `film/`
-/// prefix and confines the worker afterwards: `bdd.board.confine` rolls every out-of-scope file
+/// prefix and confines the worker afterwards: `cutaway.board.confine` rolls every out-of-scope file
 /// back from CAS, and the lease is reported as `Bounced` so it can be re-queued. The process itself
 /// is launched by `acp_driver` or `claude_driver`; this module only builds argv and owns the guard.
-namespace bdd.harness
+namespace cutaway.harness
 
 /// The harness a worker runs under (SPEC.md §5): `agy` over ACP stdio, or headless `claude -p`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
@@ -47,7 +47,7 @@ pub fn driver_argv(kind: DriverKind, move prompt: str, move mcp_config: str) -> 
 /// and empty paths.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn open_driver(move kind: DriverKind, move slot_id: str, move owned_file: str, move film_dir: str, move cas_dir: str) -> Result<AgentDriver, str> {
-    if !bdd.board.valid_slot_id(slot_id) {
+    if !cutaway.board.valid_slot_id(slot_id) {
         return .Err("invalid slot id for driver lease")
     }
     if owned_file.len() > 0 && !owned_file_ok(owned_file) {
@@ -62,20 +62,20 @@ pub fn open_driver(move kind: DriverKind, move slot_id: str, move owned_file: st
 /// Hashes every file under `film/` into CAS before the worker starts. Fails, and the worker must not
 /// start, if `film/` already holds an unsafe entry.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn guard_begin(move d: AgentDriver) -> Result<bdd.board.Snapshot, str> needs { std.sys.Fs } {
-    bdd.board.snapshot(d.film_dir, d.cas_dir)
+pub fn guard_begin(move d: AgentDriver) -> Result<cutaway.board.Snapshot, str> needs { std.sys.Fs } {
+    cutaway.board.snapshot(d.film_dir, d.cas_dir)
 }
 
 /// Confines the worker after it exits. Never aborts early: planted or unsafe entries are removed and
 /// every out-of-scope file is restored from CAS. Returns `Accepted` only for a clean run.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-pub fn guard_end(move d: AgentDriver, snap: bdd.board.Snapshot) -> GuardVerdict needs { std.sys.Fs } {
+pub fn guard_end(move d: AgentDriver, snap: cutaway.board.Snapshot) -> GuardVerdict needs { std.sys.Fs } {
     let .Some(rel) = owned_rel_in_film(d.owned_file) else {
-        let _ = bdd.board.confine(d.film_dir, snap, "")
+        let _ = cutaway.board.confine(d.film_dir, snap, "")
         return .Bounced { slot_id: d.slot_id }
     }
-    let report = bdd.board.confine(d.film_dir, snap, rel)
-    if bdd.board.is_clean(report) {
+    let report = cutaway.board.confine(d.film_dir, snap, rel)
+    if cutaway.board.is_clean(report) {
         return .Accepted
     }
     .Bounced { slot_id: d.slot_id }
@@ -84,14 +84,14 @@ pub fn guard_end(move d: AgentDriver, snap: bdd.board.Snapshot) -> GuardVerdict 
 /// True when `rel` is a valid `film/`-prefixed relative path (no `..`, no absolute prefix) with a
 /// permitted extension (SPEC.md §4.1, §6).
 pub fn owned_file_ok(rel: str) -> bool {
-    if !rel.starts_with("film/") || !bdd.board.valid_rel_path(rel) {
+    if !rel.starts_with("film/") || !cutaway.board.valid_rel_path(rel) {
         return false
     }
     rel.ends_with(".blood") || rel.ends_with(".json") || rel.ends_with(".toml") || rel.ends_with(".md")
 }
 
 /// Converts a canonical lease `owned_file` (`""` or `"film/<path>"`) to the path relative to
-/// `film_dir` expected by `bdd.board.confine`. Fails closed with `.None` on any non-canonical value.
+/// `film_dir` expected by `cutaway.board.confine`. Fails closed with `.None` on any non-canonical value.
 pub fn owned_rel_in_film(owned_file: str) -> Option<str> {
     if owned_file.len() == 0 {
         return .Some("")

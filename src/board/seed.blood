@@ -4,7 +4,7 @@
 /// symlinks), applies the v1 schema via `open_board_rw`, upserts `project_meta` for `demo_slug`,
 /// and seeds every canonical slot via `WriteCmd.SeedSlot` (`INSERT OR IGNORE`, `status = 'Pending'`,
 /// schema default `rev = 1` so `valid_rev` accepts the first `board_commit_receipt`).
-namespace bdd.board
+namespace cutaway.board
 
 /// One slot descriptor to seed into the whiteboard `slots` table.
 pub struct SlotSeed { pub slot_id: str, pub domain: str, pub owned_file: str }

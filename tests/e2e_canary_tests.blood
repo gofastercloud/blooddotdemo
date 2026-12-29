@@ -7,7 +7,7 @@
 /// across two real `--still` renders, and drives the 4-wave orchestrator to link the verified
 /// binary. Zero prebuilt binaries copied, zero stub scripts, zero wall-clock sleeps and zero `pub`
 /// items.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 priv const CANARY_HTML: str = "<!doctype html><html><head><title>WASMShark Demo</title></head><body><h1>WASMShark</h1></body></html>"
 priv const CANARY_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -144,7 +144,7 @@ priv fn probe_localhost_fixture(html: str) -> Result<str, str> needs { std.sys.N
         _ => return .Err("cannot read fixture listener port"),
     }
     let url = "http://127.0.0.1:${port}/"
-    bdd.media.validate_http_url(url)?
+    cutaway.media.validate_http_url(url)?
     let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch {
         _ => return .Err("cannot connect to localhost fixture"),
     }
@@ -243,9 +243,9 @@ priv fn run_canary_cmd(cwd: str, program: str, args: [str], timeout_ns: u64, lab
     }
     match out.status {
         .Code { code } => if code.to_u64() == 0 {
-            .Ok(bdd.board.bytes_to_capped_str(out.stdout, CANARY_MAX_OUTPUT_BYTES))
+            .Ok(cutaway.board.bytes_to_capped_str(out.stdout, CANARY_MAX_OUTPUT_BYTES))
         } else {
-            .Err("${label} exited ${code}: ${bdd.board.bytes_to_capped_str(out.stderr, 512)}")
+            .Err("${label} exited ${code}: ${cutaway.board.bytes_to_capped_str(out.stderr, 512)}")
         },
         _ => .Err("${label} terminated by signal"),
     }
@@ -269,14 +269,14 @@ priv fn render_still_sha256(ws: str, slug: str, out_png: str) -> Result<str, str
         _ => return .Err("cannot read rendered still ${out_png}"),
     }
     if bytes.len() == 0 { return .Err("rendered still is empty") }
-    bdd.board.sha256_hex(bytes.view_of())
+    cutaway.board.sha256_hex(bytes.view_of())
 }
 
 /// Returns a deterministic valid receipt for Wave 1..3 orchestrator DAG assertions.
 priv fn canary_slot_ok(_cfg: OrchestratorConfig, p: SlotPlan, _prompt: str, _attempt: u64) -> SlotResult {
-    let r = bdd.harness.Receipt {
+    let r = cutaway.harness.Receipt {
         shot_id: p.shot_id.clone(),
-        domain: bdd.harness.domain_of(p.role),
+        domain: cutaway.harness.domain_of(p.role),
         artifact_sha256: CANARY_SHA.clone(),
         metrics_json: "{\"ok\":true}",
         verdict: "Ready",

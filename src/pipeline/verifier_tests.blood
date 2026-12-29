@@ -3,7 +3,7 @@
 /// Covers Tier 1 command builders and lint defect parsing, Tier 2 `--stills` / `sheet` / `--pick`
 /// ray-probe checks, Tier 3 Visual Critic action parsing and bounded (`<= 2`) slot bounces, and
 /// fail-closed atomic promotion of `.cutaway/params.override.json` (no unverified file left on disk).
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 /// True when nothing (not even a symlink) exists at `path`.
 priv fn path_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {

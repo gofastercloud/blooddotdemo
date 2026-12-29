@@ -2,7 +2,7 @@
 /// truncation and stale-still cleanup (SPEC.md §9.3, §9.4, ADR-002).
 ///
 /// Every `test` block carries direct top-level assertions and uses zero wall-clock sleeps.
-namespace bdd.pipeline
+namespace cutaway.pipeline
 
 priv fn mk_shots() -> Vec<ShotFrameSpec> {
     let out = Vec.new()
@@ -75,7 +75,7 @@ test "regression: append_bounded returns updated bytes and truncated flag across
     assert r2.truncated
     assert r3.truncated
     assert r3.bytes.len() == 8
-    assert bdd.board.bytes_to_capped_str(r3.bytes.view_of(), 8) == "abcdefgh"
+    assert cutaway.board.bytes_to_capped_str(r3.bytes.view_of(), 8) == "abcdefgh"
 }
 
 test "regression: sha256_file_required streaming hash matches single-shot sha256 over multi-chunk file" {
@@ -95,9 +95,9 @@ test "regression: sha256_file_required streaming hash matches single-shot sha256
         let h_small = sha256_file_required(small)
         let h_big = sha256_file_required(big)
         let h_link = sha256_file_required(link)
-        let want_empty = bdd.board.sha256_hex(std.bytes.of_str(""))
-        let want_small = bdd.board.sha256_hex(std.bytes.of_str("hello metalrt"))
-        let want_big = bdd.board.sha256_hex(data_big)
+        let want_empty = cutaway.board.sha256_hex(std.bytes.of_str(""))
+        let want_small = cutaway.board.sha256_hex(std.bytes.of_str("hello metalrt"))
+        let want_big = cutaway.board.sha256_hex(data_big)
         h_empty == want_empty && h_small == want_small && h_big == want_big && h_link is .Err(_)
     }
     assert ok

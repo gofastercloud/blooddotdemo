@@ -2,7 +2,7 @@
 ///
 /// The call graph is `run_mcp_board` -> `mcp_stdio.serve` -> `mcp_tools.dispatch` ->
 /// `mcp_validate` and the CAS / whiteboard writers. `main` reaches it through `run_mcp_board`.
-namespace bdd.board
+namespace cutaway.board
 
 /// Runs the whiteboard MCP server over stdio for the project given by `--project` (default `.`).
 /// Callers pass `TELLTALE_UDS` in the environment so `board_check_module` emits
@@ -31,7 +31,7 @@ priv const BLOODSHOT_SCRIPT: str = "./scripts/bloodshot"
 priv const BLOODSHOT_SCRIPT_SUBPATH: str = "scripts/bloodshot"
 
 /// Resolves the `scripts/bloodshot` executable path to invoke with `cwd = project_dir`
-/// (SPEC.md §3.1). Shared with `bdd.pipeline` so `bdd.board` stays free of pipeline cycles.
+/// (SPEC.md §3.1). Shared with `cutaway.pipeline` so `cutaway.board` stays free of pipeline cycles.
 ///
 /// Precedence:
 ///   1. `<project_dir>/scripts/bloodshot` -> `"./scripts/bloodshot"` (never caller-cwd-relative).

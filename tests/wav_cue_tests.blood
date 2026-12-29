@@ -1,6 +1,6 @@
 /// Deterministic tests for the WAV writer, word cues and Fal.ai queue client (SPEC.md §7.2).
 /// The client runs on `http.Client.Stub`, so nothing touches the network, the clock or the filesystem.
-namespace bdd.media
+namespace cutaway.media
 
 priv fn wt_u16(v: Vec<u8>, off: u64) -> u64 {
     v[off].to_u64() + v[off + 1].to_u64() * 256

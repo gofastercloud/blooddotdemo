@@ -5,7 +5,7 @@
 /// worker exits and fails closed: unsafe entries (symlinks, unsafe extensions, unreadable paths) are
 /// recorded and removed, and every out-of-scope file is rolled back from CAS. No step aborts early,
 /// so a planted entry never prevents the restore of a tampered file.
-namespace bdd.board
+namespace cutaway.board
 
 /// Maximum byte size accepted when reading or writing a CAS asset blob (256 MiB).
 pub const CAS_MAX_BLOB_BYTES: u64 = 268435456

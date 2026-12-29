@@ -3,7 +3,7 @@
 /// Pure by design: every entry point takes its input as a value (`argv`), so the parser needs no
 /// `std.sys.Env`, `std.sys.Fs` or clock. `main` supplies `std.os.args()`. `demo.toml` parsing
 /// lives in `src/cli/config.blood`.
-namespace bdd.cli
+namespace cutaway.cli
 
 /// The `cutaway` subcommands.
 pub enum Command {
