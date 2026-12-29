@@ -1,6 +1,6 @@
 # Cutaway (`cutaway`)
 
-Standalone, pure-Blood multi-agent Product Demo studio CLI built around a **Shared Whiteboard** architecture (`.cutaway/whiteboard.db`) for Apple Silicon macOS (`arm64`, MetalRT + AVFoundation).
+Standalone, pure-Blood multi-agent Product Demo studio CLI built around a **Shared Whiteboard** architecture (`.cutaway/whiteboard.db`) for Apple Silicon macOS (`arm64`, MetalRT + AVFoundation), using **`ahmedh01/bloodcap`** over MCP stdio for native macOS AVFoundation MP4/MOV capture and PNG keyframes.
 
 - **Website:** https://cutaway.bordersquirrel.io
 - **Repository:** https://github.com/gofastercloud/cutaway

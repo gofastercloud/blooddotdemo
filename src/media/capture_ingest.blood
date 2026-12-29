@@ -1,9 +1,10 @@
-/// WebApp capture ingest for `collective-sw/bloodwright` v0.1.1 (SPEC.md §7.1).
+/// Capture ingest for `ahmedh01/bloodcap` native AVFoundation MP4/MOV exports and PNG keyframes (SPEC.md §7.1).
 ///
 /// Three jobs. `ready_once` and `poll_ready` wait for the target `--url` to answer HTTP 200..399,
-/// optionally booting a `--start-cmd` first. `ingest_mov` turns the raw WebM recording into a
-/// 1920x1080, 60 fps, all-intra ProRes `.mov` at `<cas_dir>/<sha>.mov`. `png_size` and
-/// `verify_png_1080p` check the hero PNG dimensions.
+/// optionally booting a `--start-cmd` first. `verify_capture_info` and `capture_cache_action`
+/// judge native AVFoundation MP4/MOV exports (`h264`, `hevc`, `prores`), while `ingest_mov`
+/// transcodes raw captures into a 1920x1080, 60 fps, all-intra ProRes `.mov` at `<cas_dir>/<sha>.mov`.
+/// `png_size` and `verify_png_1080p` check the hero PNG dimensions.
 ///
 /// A cached `.mov` is never trusted on sight: `cache_action` judges its ffprobe report with the same
 /// rules as a fresh encode, and a bad file is deleted and rebuilt. The encode lands at a partial
@@ -84,18 +85,30 @@ pub fn parse_probe(csv: str) -> Result<MovInfo, str> {
     }
 }
 
+/// True when `codec` is a native macOS AVFoundation export codec (`h264`, `hevc`, or `prores`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: exercised by capture_ingest_tests.blood
+pub fn is_native_avf_codec(codec: str) -> bool {
+    codec == "h264" || codec == "hevc" || codec == "prores"
+}
+
 /// Requires an all-intra ProRes stream, 1920x1080, at exactly `MOV_FPS` frames per second.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn verify_mov_info(info: MovInfo) -> Result<(), str> {
-    if info.codec != "prores" {
-        return .Err("mov codec is ${info.codec}, not all-intra ProRes")
-    }
-    if info.width != MOV_WIDTH || info.height != MOV_HEIGHT {
-        return .Err("mov is ${info.width}x${info.height}, not 1920x1080")
-    }
-    if info.fps_den == 0 || info.fps_num != MOV_FPS * info.fps_den {
-        return .Err("mov frame rate is ${info.fps_num}/${info.fps_den}, not 60 fps")
-    }
+    if info.codec != "prores" { return .Err("mov codec is ${info.codec}, not all-intra ProRes") }
+    verify_frame_spec(info)
+}
+
+/// Requires a native AVFoundation export (`h264`, `hevc`, or `prores`) at 1920x1080 and 60 fps.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+pub fn verify_capture_info(info: MovInfo) -> Result<(), str> {
+    if !is_native_avf_codec(info.codec) { return .Err("capture codec is ${info.codec}, not h264, hevc, or prores") }
+    verify_frame_spec(info)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from verify_mov_info/verify_capture_info
+priv fn verify_frame_spec(info: MovInfo) -> Result<(), str> {
+    if info.width != MOV_WIDTH || info.height != MOV_HEIGHT { return .Err("mov is ${info.width}x${info.height}, not 1920x1080") }
+    if info.fps_den == 0 || info.fps_num != MOV_FPS * info.fps_den { return .Err("mov frame rate is ${info.fps_num}/${info.fps_den}, not 60 fps") }
     .Ok(())
 }
 
@@ -262,22 +275,37 @@ pub fn ensure_ready(url: str, start_cmd: str, attempts: u64, interval_ms: u64) -
     }
 }
 
-/// The cache path of the `.mov` made from the WebM whose SHA-256 is `webm_sha`.
+/// The cache path of the `.mov` made from the capture whose SHA-256 is `sha`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn mov_cache_path(cas_dir: str, webm_sha: str) -> str {
     "${cas_dir}/${webm_sha}.mov"
 }
 
-/// Decides what to do with a cache path. `present` says the file exists; `probe` is its ffprobe reply,
-/// read only when it exists. A file is reused only when its reply passes `verify_mov_info`. An absent
-/// file is built. Anything else, unreadable or corrupt, is rebuilt.
+/// The cache path for a native AVFoundation export (`.mp4` or `.mov`), keyed by SHA-256 digest.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+pub fn capture_cache_path(cas_dir: str, sha: str, src_path: str) -> Result<str, str> {
+    if src_path.ends_with(".mp4") { return .Ok("${cas_dir}/${sha}.mp4") }
+    if src_path.ends_with(".mov") { return .Ok("${cas_dir}/${sha}.mov") }
+    .Err("capture export must be a .mp4 or .mov file")
+}
+
+/// Decides what to do with a ProRes `.mov` cache path based on presence and ffprobe reply.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn cache_action(present: bool, probe: Result<str, str>) -> CacheAction {
-    if !present {
-        return CacheAction.Build
-    }
+    judge_cache(present, probe, false)
+}
+
+/// Decides what to do with a native AVFoundation MP4/MOV cache path (`h264`, `hevc`, or `prores`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by capture_ingest_tests.blood
+pub fn capture_cache_action(present: bool, probe: Result<str, str>) -> CacheAction {
+    judge_cache(present, probe, true)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from cache_action/capture_cache_action
+priv fn judge_cache(present: bool, probe: Result<str, str>, allow_native: bool) -> CacheAction {
+    if !present { return CacheAction.Build }
     let good = match probe {
-        .Ok(csv) => mov_csv_ok(csv),
+        .Ok(csv) => if allow_native { capture_csv_ok(csv) } else { mov_csv_ok(csv) },
         .Err(_) => false,
     }
     if good { CacheAction.Reuse } else { CacheAction.Rebuild }
@@ -337,18 +365,7 @@ pub fn ffprobe_command(path: str) -> std.sys.Command {
 /// The ffprobe argv that reads the first video stream's codec, size and frame rate as one CSV line.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from ffprobe_command; exercised by tests/capture_ingest_tests.blood
 priv fn ffprobe_argv(path: str) -> Vec<str> {
-    let argv = Vec.new()
-    argv.push("ffprobe")
-    argv.push("-v")
-    argv.push("error")
-    argv.push("-select_streams")
-    argv.push("v:0")
-    argv.push("-show_entries")
-    argv.push("stream=codec_name,width,height,r_frame_rate")
-    argv.push("-of")
-    argv.push("csv=p=0")
-    argv.push(path.clone())
-    argv
+    ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,r_frame_rate", "-of", "csv=p=0", path.clone()]
 }
 
 /// True when ffprobe reads `path` and its reply passes `verify_mov_info`.
@@ -361,9 +378,19 @@ priv fn mov_file_ok(path: str) -> bool needs { std.sys.Process } {
 }
 
 /// True when the ffprobe reply `csv` parses and passes `verify_mov_info`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from judge_cache
 priv fn mov_csv_ok(csv: str) -> bool {
     match parse_probe(csv) {
         .Ok(info) => verify_mov_info(info).is_ok(),
+        .Err(_) => false,
+    }
+}
+
+/// True when the ffprobe reply `csv` parses and passes `verify_capture_info`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from judge_cache
+priv fn capture_csv_ok(csv: str) -> bool {
+    match parse_probe(csv) {
+        .Ok(info) => verify_capture_info(info).is_ok(),
         .Err(_) => false,
     }
 }
@@ -388,24 +415,7 @@ priv fn build_mov(webm: str, partial: str, final_path: str) -> Result<str, str> 
 /// Builds the timed `ffmpeg` command converting `webm` into 60 fps all-intra ProRes 422 HQ at `partial`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: no production caller until bdd main wires the capture stage (SPEC 7.1); exercised by tests/capture_ingest_tests.blood
 pub fn ffmpeg_command(webm: str, partial: str) -> std.sys.Command {
-    let argv = Vec.new()
-    argv.push("ffmpeg")
-    argv.push("-v")
-    argv.push("error")
-    argv.push("-y")
-    argv.push("-i")
-    argv.push(webm.clone())
-    argv.push("-an")
-    argv.push("-c:v")
-    argv.push("prores_ks")
-    argv.push("-profile:v")
-    argv.push("3")
-    argv.push("-pix_fmt")
-    argv.push("yuv422p10le")
-    argv.push("-r")
-    argv.push("60")
-    argv.push(partial.clone())
-    let cmd = std.sys.argv_command(argv)
+    let cmd = std.sys.argv_command(["ffmpeg", "-v", "error", "-y", "-i", webm.clone(), "-an", "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-r", "60", partial.clone()])
     cmd.stdout = std.sys.Stream.Null
     cmd.stderr = std.sys.Stream.Null
     cmd.timeout_ns = FFMPEG_TIMEOUT_NS
@@ -463,6 +473,7 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
 }
 
 /// True when the bytes of `data` at `off` spell out `tag`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from png_size
 priv fn bytes_are(data: [u8], off: u64, tag: str) -> bool {
     let want = std.bytes.of_str(tag)
     for i in 0..want.len() {
@@ -474,6 +485,7 @@ priv fn bytes_are(data: [u8], off: u64, tag: str) -> bool {
 }
 
 /// The big-endian 32-bit integer at `off` in `data`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 capture ingest: reached from png_size
 priv fn be32(data: [u8], off: u64) -> u64 {
     data[off].to_u64() * 16777216 + data[off + 1].to_u64() * 65536 + data[off + 2].to_u64() * 256 + data[off + 3].to_u64()
 }

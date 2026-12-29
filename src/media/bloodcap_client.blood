@@ -1,0 +1,395 @@
+/// MCP capture driver client for `ahmedh01/bloodcap` (SPEC.md §7.1).
+///
+/// Connects to `/Applications/BloodCap.app/Contents/MacOS/bloodcap mcp` (or `$BLOODCAP_BIN mcp`)
+/// over `pkg/jsonrpc` newline-delimited stdio: `list_screens`, `record_start` (`lead_mouse=true`),
+/// `mouse_to`, `record_pause`, `record_resume`, `record_stop`, `record_status`, `export_video`
+/// (native AVFoundation MP4/MOV), and `export_status`.
+///
+/// Encoders, parsers, validators, and `exchange_action` are pure (injected transport closure),
+/// so unit tests run deterministically with zero subprocesses, sleeps, or disk I/O.
+namespace bdd.media
+
+/// Default macOS application binary path for `ahmedh01/bloodcap`.
+pub const DEFAULT_BLOODCAP_BIN: str = "/Applications/BloodCap.app/Contents/MacOS/bloodcap"
+/// Environment variable overriding `DEFAULT_BLOODCAP_BIN`.
+pub const BLOODCAP_ENV_VAR: str = "BLOODCAP_BIN"
+/// MCP protocol version advertised during `initialize`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub const BLOODCAP_MCP_PROTOCOL_VERSION: str = "2025-11-25"
+/// Maximum byte size accepted for one JSON-RPC 2.0 frame on stdio (1 MiB).
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub const BLOODCAP_MAX_LINE_BYTES: u64 = 1048576
+/// Timeout for a single `bloodcap mcp` JSON-RPC call, in nanoseconds (30 seconds).
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub const BLOODCAP_RPC_TIMEOUT_NS: u64 = 30000000000
+
+/// All MCP tool invocations exposed by `bloodcap mcp`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub enum BloodcapAction {
+    ListScreens,
+    RecordStart { screen_id: str, output_path: str, fps: u64, lead_mouse: bool },
+    MouseTo { x: f64, y: f64, duration_ms: u64 },
+    RecordPause,
+    RecordResume,
+    RecordStop,
+    RecordStatus,
+    ExportVideo { recording_path: str, output_path: str, format: str },
+    ExportStatus { job_id: str },
+}
+
+/// Connection configuration for a `bloodcap mcp` stdio session.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub struct BloodcapConfig { pub bin_path: str, pub timeout_ns: u64 }
+/// One display/screen entry returned by `list_screens`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub struct ScreenInfo { pub id: str, pub name: str, pub width: u64, pub height: u64 }
+/// Recording state returned by `record_status`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub struct RecordStatusInfo { pub state: str, pub recording_path: str, pub elapsed_ms: u64 }
+/// Export progress returned by `export_status`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub struct ExportStatusInfo { pub job_id: str, pub state: str, pub output_path: str, pub progress: f64 }
+/// Stateful JSON-RPC 2.0 request id tracker for one `bloodcap mcp` session.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub struct BloodcapClient { pub config: BloodcapConfig, next_id: u64, pub initialized: bool }
+
+/// Builds a `RecordStart` action with `lead_mouse: true` for smooth demo cursor tracking.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn record_start_action(screen_id: str, output_path: str, fps: u64) -> BloodcapAction {
+    BloodcapAction.RecordStart { screen_id: screen_id.clone(), output_path: output_path.clone(), fps: fps, lead_mouse: true }
+}
+
+/// Returns the MCP tool name corresponding to `action`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn tool_name(action: BloodcapAction) -> str {
+    match action {
+        .ListScreens => "list_screens",
+        .RecordStart { screen_id: _, output_path: _, fps: _, lead_mouse: _ } => "record_start",
+        .MouseTo { x: _, y: _, duration_ms: _ } => "mouse_to",
+        .RecordPause => "record_pause",
+        .RecordResume => "record_resume",
+        .RecordStop => "record_stop",
+        .RecordStatus => "record_status",
+        .ExportVideo { recording_path: _, output_path: _, format: _ } => "export_video",
+        .ExportStatus { job_id: _ } => "export_status",
+    }
+}
+
+/// True when `p` is a clean absolute `/`-separated path without control bytes, `\`, `.`, or `..`.
+pub fn is_safe_abs_path(p: str) -> bool { bdd.harness.safe_abs_path(p) }
+
+/// True when `fmt` is a native AVFoundation export format (`mp4` or `mov`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn is_native_export_format(fmt: str) -> bool { fmt == "mp4" || fmt == "mov" }
+/// True when `p` has a native AVFoundation video extension (`.mp4` or `.mov`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn is_native_export_path(p: str) -> bool { p.ends_with(".mp4") || p.ends_with(".mov") }
+
+/// Resolves `bloodcap` from an optional `$BLOODCAP_BIN` override or `DEFAULT_BLOODCAP_BIN`.
+/// Rejects control bytes before trimming so trailing `\n`/`\r`/`\0` fail closed.
+pub fn resolve_bloodcap_bin(env_override: Option<str>) -> Result<str, str> {
+    let .Some(v) = env_override else { return .Ok(DEFAULT_BLOODCAP_BIN) }
+    if bdd.harness.has_ctrl_byte(v) { return .Err("${BLOODCAP_ENV_VAR} contains forbidden control bytes") }
+    let raw = v.trim()
+    if raw.len() == 0 { return .Ok(DEFAULT_BLOODCAP_BIN) }
+    if !is_safe_abs_path(raw) { return .Err("${BLOODCAP_ENV_VAR} must be a safe absolute path") }
+    .Ok(raw.clone())
+}
+
+/// Reads `$BLOODCAP_BIN` from the process environment and resolves the binary path.
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn probe_bloodcap_bin() -> Result<str, str> needs { std.sys.Env } {
+    resolve_bloodcap_bin(std.sys.Env.var(BLOODCAP_ENV_VAR))
+}
+
+/// Creates a new uninitialised `BloodcapClient` targeting `bin_path`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn new_client(bin_path: str) -> Result<BloodcapClient, str> {
+    if !is_safe_abs_path(bin_path) { return .Err("bloodcap binary path must be a safe absolute path") }
+    .Ok(BloodcapClient { config: BloodcapConfig { bin_path: bin_path.clone(), timeout_ns: BLOODCAP_RPC_TIMEOUT_NS }, next_id: 1, initialized: false })
+}
+
+/// Builds the direct `argv` command `[bin_path, "mcp"]` with piped stdio and timeout.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn bloodcap_command(bin_path: str) -> Result<std.sys.Command, str> {
+    if !is_safe_abs_path(bin_path) { return .Err("bloodcap binary path must be a safe absolute path") }
+    let cmd = std.sys.argv_command([bin_path.clone(), "mcp"])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = BLOODCAP_RPC_TIMEOUT_NS
+    .Ok(cmd)
+}
+
+/// Spawn options for `bloodcap mcp`: piped stdio, non-detached, and its own process group.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn bloodcap_spawn_options() -> std.sys.SpawnOptions {
+    bdd.harness.acp_spawn_options()
+}
+
+/// Encodes the MCP `initialize` JSON-RPC 2.0 request and advances `c.next_id`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn encode_initialize(mut c: BloodcapClient) -> Result<(u64, str), str> {
+    let id = alloc_id(mut c)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", BLOODCAP_MCP_PROTOCOL_VERSION)
+    w.field_object("capabilities") { _ => () }
+    w.field_object("clientInfo") { info =>
+        info.field_str("name", "cutaway")
+        info.field_str("version", "0.1.0")
+    }
+    w.end_object()
+    .Ok((id, encode_rpc_request(id, "initialize", w.finish())?))
+}
+
+/// Encodes the MCP `notifications/initialized` JSON-RPC 2.0 notification.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn encode_initialized_notification() -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_no_params_into("notifications/initialized", mut out)
+    try { .Ok(out.to_str()?) } catch { _ => .Err("failed to encode initialized notification") }
+}
+
+/// Validates `action`, encodes an MCP `tools/call` JSON-RPC 2.0 request, and advances `c.next_id`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn encode_tool_call(mut c: BloodcapClient, action: BloodcapAction) -> Result<(u64, str), str> {
+    validate_action(action)?
+    let name = tool_name(action)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_raw("arguments", encode_action_args(action)) catch { _ => return .Err("failed to encode arguments for ${name}") }
+    w.end_object()
+    let id = alloc_id(mut c)
+    .Ok((id, encode_rpc_request(id, "tools/call", w.finish())?))
+}
+
+/// Parses one JSON-RPC 2.0 response line using `pkg/jsonrpc`, checking `expected_id` and failing on errors.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn parse_rpc_response(line: str, expected_id: u64) -> Result<str, str> {
+    if line.len() == 0 || line.len() > BLOODCAP_MAX_LINE_BYTES { return .Err("bloodcap JSON-RPC response size is invalid") }
+    let resp = jsonrpc.parse_response(line) catch { _ => return .Err("invalid JSON-RPC 2.0 response from bloodcap") }
+    match resp.id.as_i64() {
+        .Some(got) => if got != expected_id.to_i64() { return .Err("bloodcap JSON-RPC response id mismatch") },
+        .None => return .Err("bloodcap JSON-RPC response missing integer id"),
+    }
+    match resp.outcome {
+        .Result { raw } => .Ok(raw.clone()),
+        .Error { error } => .Err("bloodcap RPC error ${error.code}: ${error.message}"),
+    }
+}
+
+/// Extracts the payload from an MCP `tools/call` result, rejecting `isError: true`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn extract_tool_payload(raw_result: str) -> Result<str, str> {
+    let val = parse_json_obj(raw_result, "invalid MCP tool result JSON")?
+    if val.get_view("isError") is .Some(flag) && flag.as_bool() == .Some(true) {
+        return .Err("bloodcap tool reported error: ${first_content_text(val)}")
+    }
+    if val.get_view("structuredContent") is .Some(sc) && sc.is_object() { return .Ok(sc.encode()) }
+    let text = first_content_text(val)
+    if text.len() > 0 { .Ok(text) } else { .Ok(raw_result.clone()) }
+}
+
+/// Runs the MCP `initialize` + `notifications/initialized` handshake via caller-supplied transports.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn initialize_with(mut c: BloodcapClient, exchange: (str) -> Result<str, str>, notify: (str) -> Result<(), str>) -> Result<str, str> {
+    let (id, req) = encode_initialize(mut c)?
+    let raw = parse_rpc_response(exchange(req)?, id)?
+    let val = parse_json_obj(raw, "invalid initialize result from bloodcap")?
+    let version = req_str(val, "protocolVersion", "missing protocolVersion in bloodcap initialize reply")?
+    notify(encode_initialized_notification()?)?
+    c.initialized = true
+    .Ok(version)
+}
+
+/// Sends one validated MCP tool call via `exchange`, verifies the envelope, and returns the payload.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn exchange_action(mut c: BloodcapClient, action: BloodcapAction, exchange: (str) -> Result<str, str>) -> Result<str, str> {
+    let (id, req) = encode_tool_call(mut c, action)?
+    extract_tool_payload(parse_rpc_response(exchange(req)?, id)?)
+}
+
+/// Parses `list_screens` JSON (`{"screens":[...]}` or top-level array `[...]`).
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn parse_screens(payload_json: str) -> Result<Vec<ScreenInfo>, str> {
+    let root = std.json.Value.parse(payload_json) catch { _ => return .Err("invalid list_screens JSON") }
+    if root.is_array() { return collect_screens(root) }
+    let .Some(s) = root.get_view("screens") else { return .Err("list_screens payload missing screens array") }
+    if !s.is_array() { return .Err("list_screens payload missing screens array") }
+    collect_screens(s)
+}
+
+/// Parses `record_status` JSON into `RecordStatusInfo`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn parse_record_status(payload_json: str) -> Result<RecordStatusInfo, str> {
+    let obj = parse_json_obj(payload_json, "invalid record_status JSON")?
+    let state = req_str(obj, "state", "record_status missing state")?
+    let path = str_field(obj, "recording_path", str_field(obj, "path", ""))
+    .Ok(RecordStatusInfo { state: state, recording_path: path, elapsed_ms: opt_u64(obj, "elapsed_ms") })
+}
+
+/// Parses `export_status` JSON into `ExportStatusInfo`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn parse_export_status(payload_json: str) -> Result<ExportStatusInfo, str> {
+    let obj = parse_json_obj(payload_json, "invalid export_status JSON")?
+    let job_id = req_str(obj, "job_id", "export_status missing job_id")?
+    let state = req_str(obj, "state", "export_status missing state")?
+    let progress = match obj.get_view("progress") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    .Ok(ExportStatusInfo { job_id: job_id, state: state, output_path: str_field(obj, "output_path", ""), progress: progress })
+}
+
+/// Spawns `bloodcap mcp` for an existing `BloodcapClient`.
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn spawn_client(c: BloodcapClient) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    spawn_bloodcap(c.config.bin_path)
+}
+
+/// Spawns `bloodcap mcp` in its own managed process group with piped stdio.
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn spawn_bloodcap(bin_path: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = bloodcap_command(bin_path)?
+    try { .Ok(std.sys.spawn_io(cmd, bloodcap_spawn_options())?) } catch { _ => .Err("failed to spawn bloodcap mcp") }
+}
+
+/// Kills and reaps a managed `bloodcap mcp` child process group.
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn stop_bloodcap(move child: std.sys.IoChild) needs { std.sys.Process } { std.sys.IoChild.abort(move child) }
+
+/// Writes one JSON-RPC line to `bloodcap mcp` and reads one `\n`-terminated reply within `timeout_ns`.
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+pub fn stdio_exchange(mut child: std.sys.IoChild, req_line: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Clock } {
+    if req_line.len() == 0 || req_line.len() > BLOODCAP_MAX_LINE_BYTES || bdd.harness.has_ctrl_byte(req_line) { return .Err("invalid outbound JSON-RPC frame") }
+    try { std.sys.IoChild.write_all(mut child, std.bytes.of_str("${req_line}\n"))? } catch { _ => return .Err("failed to write JSON-RPC request to bloodcap") }
+    read_reply_line(mut child, std.sys.Clock.now() + timeout_ns)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn alloc_id(mut c: BloodcapClient) -> u64 {
+    let id = c.next_id
+    c.next_id += 1
+    id
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn collect_screens(arr: view std.json.Value) -> Result<Vec<ScreenInfo>, str> {
+    let out = Vec.new()
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        if !item.is_object() { return .Err("list_screens entry is not an object") }
+        out.push(ScreenInfo { id: req_str(item, "id", "screen entry missing id")?, name: str_field(item, "name", ""), width: opt_u64(item, "width"), height: opt_u64(item, "height") })
+    }
+    .Ok(out)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn validate_action(action: BloodcapAction) -> Result<(), str> {
+    match action {
+        .RecordStart { screen_id, output_path, fps, lead_mouse: _ } => {
+            if screen_id.trim().len() == 0 || bdd.harness.has_ctrl_byte(screen_id) { return .Err("record_start requires a non-empty screen_id") }
+            if !is_safe_abs_path(output_path) { return .Err("record_start output_path must be a safe absolute path") }
+            if fps == 0 || fps > 240 { return .Err("record_start fps must be between 1 and 240") }
+            .Ok(())
+        }
+        .MouseTo { x, y, duration_ms: _ } => if x < 0.0 || y < 0.0 { .Err("mouse_to coordinates must be non-negative") } else { .Ok(()) },
+        .ExportVideo { recording_path, output_path, format } => {
+            if !is_safe_abs_path(recording_path) || !is_safe_abs_path(output_path) { return .Err("export_video paths must be safe absolute paths") }
+            if !is_native_export_format(format) || !is_native_export_path(output_path) { return .Err("export_video requires format mp4|mov and a matching .mp4/.mov output") }
+            .Ok(())
+        }
+        .ExportStatus { job_id } => if job_id.trim().len() == 0 || bdd.harness.has_ctrl_byte(job_id) { .Err("export_status requires a non-empty job_id") } else { .Ok(()) },
+        _ => .Ok(()),
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn encode_action_args(action: BloodcapAction) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match action {
+        .RecordStart { screen_id, output_path, fps, lead_mouse } => {
+            w.field_str("screen_id", screen_id)
+            w.field_str("output_path", output_path)
+            w.field_u64("fps", fps)
+            w.field_bool("lead_mouse", lead_mouse)
+        }
+        .MouseTo { x, y, duration_ms } => {
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_u64("duration_ms", duration_ms)
+        }
+        .ExportVideo { recording_path, output_path, format } => {
+            w.field_str("recording_path", recording_path)
+            w.field_str("output_path", output_path)
+            w.field_str("format", format)
+        }
+        .ExportStatus { job_id } => w.field_str("job_id", job_id),
+        _ => (),
+    }
+    w.end_object()
+    w.finish()
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn encode_rpc_request(id: u64, method: str, params_json: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id.to_i64()), method, .Some(params_json.clone()), mut out) catch { _ => return .Err("failed to encode JSON-RPC request for ${method}") }
+    try { .Ok(out.to_str()?) } catch { _ => .Err("encoded JSON-RPC request is not valid UTF-8") }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 bloodcap client: called only from stdio_exchange
+priv fn read_reply_line(mut child: std.sys.IoChild, deadline_ns: u64) -> Result<str, str> needs { std.sys.Clock } {
+    let acc = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .Err("bloodcap stdio reply timed out") }
+        chunk.clear()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, deadline_ns - now) catch { _ => return .Err("bloodcap stdio read failed or timed out") }
+        if n == 0 { return .Err("bloodcap closed stdout before replying") }
+        let view = chunk.view_of()
+        for i in 0..view.len() {
+            if view[i] == 10 { return try { .Ok(acc.to_str()?) } catch { _ => .Err("bloodcap reply is not UTF-8") } }
+            if view[i] != 13 {
+                if acc.len() >= BLOODCAP_MAX_LINE_BYTES { return .Err("bloodcap reply exceeded frame limit") }
+                acc.push_byte(view[i])
+            }
+        }
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn parse_json_obj(raw: str, err_msg: str) -> Result<std.json.Value, str> {
+    let val = std.json.Value.parse(raw) catch { _ => return .Err(err_msg.clone()) }
+    if !val.is_object() { return .Err(err_msg.clone()) }
+    .Ok(val)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn first_content_text(val: std.json.Value) -> str {
+    let .Some(content) = val.get_view("content") else { return "" }
+    let .Some(first) = content.at_view(0) else { return "" }
+    str_field(first, "text", "")
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn req_str(obj: std.json.Value, key: str, err_msg: str) -> Result<str, str> {
+    let v = str_field(obj, key, "")
+    if v.len() == 0 { .Err(err_msg.clone()) } else { .Ok(v) }
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn str_field(obj: std.json.Value, key: str, fallback: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.len() > 0 { s } else { fallback.clone() }
+        }
+        .None => fallback.clone(),
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 bloodcap client: wired when orchestrator runs capture (SPEC 7.1)
+priv fn opt_u64(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+}

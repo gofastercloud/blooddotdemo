@@ -11,7 +11,7 @@ priv fn healthy_facts() -> HostFacts {
         clang_version: "17.0.0",
         bloodshot_ws: true,
         oidn_present: true,
-        chrome_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        bloodcap_path: bdd.media.DEFAULT_BLOODCAP_BIN,
         ffmpeg: true,
         afconvert: true,
         fal_key: true,
@@ -91,10 +91,10 @@ test "each missing artefact fails only its own check" {
     f.oidn_present = false
     assert failing_names(f) == "Bloodshot 0.0.23 workspace, OIDN 2.5.1"
     let g = healthy_facts()
-    g.chrome_path = ""
+    g.bloodcap_path = ""
     g.ffmpeg = false
     g.afconvert = false
-    assert failing_names(g) == "Chrome, ffmpeg, afconvert"
+    assert failing_names(g) == "BloodCap, ffmpeg, afconvert"
     let h = healthy_facts()
     h.fal_key = false
     assert failing_names(h) == "FAL_KEY"

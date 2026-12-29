@@ -231,3 +231,27 @@ test "png_size rejects a short file, a wrong signature and a missing IHDR" {
     assert png_size(bad_sig).is_err()
     assert png_size(png_head(1920, 1080, "IDAT")).is_err()
 }
+
+test "native AVFoundation MP4/MOV exports accept h264, hevc, and prores at 1080p60" {
+    assert is_native_avf_codec("h264")
+    assert is_native_avf_codec("hevc")
+    assert is_native_avf_codec("prores")
+    assert !is_native_avf_codec("vp9")
+    assert verify_capture_info(MovInfo { codec: "h264", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_ok()
+    assert verify_capture_info(MovInfo { codec: "hevc", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_ok()
+    assert verify_capture_info(MovInfo { codec: "prores", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_ok()
+    assert verify_capture_info(MovInfo { codec: "vp9", width: 1920, height: 1080, fps_num: 60, fps_den: 1 }).is_err()
+    assert verify_capture_info(MovInfo { codec: "h264", width: 1280, height: 720, fps_num: 60, fps_den: 1 }).is_err()
+    assert verify_capture_info(MovInfo { codec: "hevc", width: 1920, height: 1080, fps_num: 30, fps_den: 1 }).is_err()
+}
+
+test "capture_cache_path and capture_cache_action handle native AVFoundation MP4/MOV exports" {
+    assert capture_cache_path(".cutaway/cas", "abc123", "/tmp/demo.mp4") == .Ok(".cutaway/cas/abc123.mp4")
+    assert capture_cache_path(".cutaway/cas", "abc123", "/tmp/demo.mov") == .Ok(".cutaway/cas/abc123.mov")
+    assert capture_cache_path(".cutaway/cas", "abc123", "/tmp/demo.webm").is_err()
+    assert action_name(capture_cache_action(false, .Ok("hevc,1920,1080,60/1"))) == "build"
+    assert action_name(capture_cache_action(true, .Ok("h264,1920,1080,60/1"))) == "reuse"
+    assert action_name(capture_cache_action(true, .Ok("hevc,1920,1080,60/1"))) == "reuse"
+    assert action_name(capture_cache_action(true, .Ok("vp9,1920,1080,60/1"))) == "rebuild"
+    assert action_name(capture_cache_action(true, .Err("unreadable"))) == "rebuild"
+}

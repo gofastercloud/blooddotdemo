@@ -1,0 +1,216 @@
+/// Deterministic unit tests for the `ahmedh01/bloodcap` MCP stdio client (SPEC.md §7.1).
+/// Every test uses pure encoders/parsers or an in-memory exchange closure: no subprocesses, no sleeps.
+namespace bdd.media
+
+priv fn must_client() -> BloodcapClient needs { std.test.Asserts } {
+    match new_client(DEFAULT_BLOODCAP_BIN) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            BloodcapClient {
+                config: BloodcapConfig { bin_path: DEFAULT_BLOODCAP_BIN, timeout_ns: BLOODCAP_RPC_TIMEOUT_NS },
+                next_id: 1,
+                initialized: false,
+            }
+        }
+    }
+}
+
+test "resolve_bloodcap_bin uses default path when BLOODCAP_BIN is unset or blank" {
+    assert resolve_bloodcap_bin(.None) == .Ok(DEFAULT_BLOODCAP_BIN)
+    assert resolve_bloodcap_bin(.Some("")) == .Ok(DEFAULT_BLOODCAP_BIN)
+    assert resolve_bloodcap_bin(.Some("   ")) == .Ok(DEFAULT_BLOODCAP_BIN)
+    assert resolve_bloodcap_bin(.Some("/opt/bloodcap/bin/bloodcap")) == .Ok("/opt/bloodcap/bin/bloodcap")
+}
+
+test "resolve_bloodcap_bin rejects relative, traversal, backslash, and control-byte paths" {
+    assert resolve_bloodcap_bin(.Some("bloodcap")).is_err()
+    assert resolve_bloodcap_bin(.Some("/opt/../bin/bloodcap")).is_err()
+    assert resolve_bloodcap_bin(.Some("/opt/bin\\bloodcap")).is_err()
+    assert resolve_bloodcap_bin(.Some("/opt/bin/bloodcap\n")).is_err()
+    assert resolve_bloodcap_bin(.Some("/opt/bin/bloodcap/")).is_err()
+}
+
+test "bloodcap_command launches binary with mcp subcommand and explicit timeout" {
+    match bloodcap_command("/opt/bloodcap/bloodcap") {
+        .Ok(cmd) => {
+            assert cmd.program == "/opt/bloodcap/bloodcap"
+            assert cmd.args.len() == 1
+            assert cmd.args[0] == "mcp"
+            assert cmd.timeout_ns == BLOODCAP_RPC_TIMEOUT_NS
+            assert cmd.stdout is .Capture
+            assert cmd.stderr is .Capture
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    let opts = bloodcap_spawn_options()
+    assert opts.own_group
+    assert !opts.detached
+    assert opts.stdin is .Pipe
+    assert opts.stdout is .Capture
+    assert opts.stderr is .Capture
+    assert bloodcap_command("relative/bloodcap").is_err()
+}
+
+test "record_start_action defaults lead_mouse to true and encodes all bloodcap tool names" {
+    let start = record_start_action("display-1", "/tmp/demo.bloodcap", 60)
+    match start {
+        .RecordStart { screen_id, output_path, fps, lead_mouse } => {
+            assert screen_id == "display-1"
+            assert output_path == "/tmp/demo.bloodcap"
+            assert fps == 60
+            assert lead_mouse
+        }
+        _ => std.test.fail_msg("expected RecordStart"),
+    }
+    assert tool_name(.ListScreens) == "list_screens"
+    assert tool_name(start) == "record_start"
+    assert tool_name(.MouseTo { x: 100.0, y: 200.0, duration_ms: 250 }) == "mouse_to"
+    assert tool_name(.RecordPause) == "record_pause"
+    assert tool_name(.RecordResume) == "record_resume"
+    assert tool_name(.RecordStop) == "record_stop"
+    assert tool_name(.RecordStatus) == "record_status"
+    assert tool_name(.ExportVideo { recording_path: "/a.bc", output_path: "/b.mp4", format: "mp4" }) == "export_video"
+    assert tool_name(.ExportStatus { job_id: "job-1" }) == "export_status"
+}
+
+test "encode_initialize and encode_tool_call emit valid JSON-RPC 2.0 frames" {
+    let c = must_client()
+    match encode_initialize(mut c) {
+        .Ok((id, frame)) => {
+            assert id == 1
+            assert frame.contains("\"jsonrpc\":\"2.0\"")
+            assert frame.contains("\"method\":\"initialize\"")
+            assert frame.contains(BLOODCAP_MCP_PROTOCOL_VERSION)
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match encode_initialized_notification() {
+        .Ok(note) => {
+            assert note.contains("\"method\":\"notifications/initialized\"")
+            assert !note.contains("\"id\"")
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match encode_tool_call(mut c, record_start_action("display-1", "/tmp/rec.bc", 60)) {
+        .Ok((id, frame)) => {
+            assert id == 2
+            assert frame.contains("\"name\":\"record_start\"")
+            assert frame.contains("\"lead_mouse\":true")
+            assert frame.contains("\"fps\":60")
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match encode_tool_call(mut c, .MouseTo { x: 480.0, y: 270.0, duration_ms: 350 }) {
+        .Ok((id, frame)) => {
+            assert id == 3
+            assert frame.contains("\"name\":\"mouse_to\"")
+            assert frame.contains("\"duration_ms\":350")
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match encode_tool_call(mut c, .ExportVideo { recording_path: "/tmp/rec.bc", output_path: "/tmp/out.mov", format: "mov" }) {
+        .Ok((id, frame)) => {
+            assert id == 4
+            assert frame.contains("\"name\":\"export_video\"")
+            assert frame.contains("\"format\":\"mov\"")
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+}
+
+test "encode_tool_call fails closed on invalid capture and export arguments" {
+    let c = must_client()
+    assert encode_tool_call(mut c, record_start_action("", "/tmp/r.bc", 60)).is_err()
+    assert encode_tool_call(mut c, record_start_action("d1", "rel/r.bc", 60)).is_err()
+    assert encode_tool_call(mut c, record_start_action("d1", "/tmp/r.bc", 0)).is_err()
+    assert encode_tool_call(mut c, .MouseTo { x: -1.0, y: 10.0, duration_ms: 100 }).is_err()
+    assert encode_tool_call(mut c, .ExportVideo { recording_path: "/tmp/r.bc", output_path: "/tmp/out.webm", format: "webm" }).is_err()
+    assert encode_tool_call(mut c, .ExportVideo { recording_path: "/tmp/r.bc", output_path: "/tmp/out.mp4", format: "mov" }).is_ok()
+    assert encode_tool_call(mut c, .ExportStatus { job_id: "   " }).is_err()
+}
+
+test "initialize_with and exchange_action run the full MCP capture flow deterministically" {
+    let c = must_client()
+    let notified: u64 = 0
+    let ver = initialize_with(
+        mut c,
+        { _req => .Ok("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}") },
+        { note => {
+            assert note.contains("notifications/initialized")
+            notified += 1
+            .Ok(())
+        } },
+    )
+    assert ver == .Ok("2025-11-25")
+    assert c.initialized
+    assert notified == 1
+
+    let screens_raw = exchange_action(mut c, .ListScreens) { req =>
+        assert req.contains("\"id\":2")
+        assert req.contains("\"name\":\"list_screens\"")
+        .Ok("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"screens\\\":[{\\\"id\\\":\\\"s1\\\",\\\"name\\\":\\\"Built-in\\\",\\\"width\\\":1920,\\\"height\\\":1080}]}\"}]}}")
+    }
+    match screens_raw {
+        .Ok(payload) => match parse_screens(payload) {
+            .Ok(list) => {
+                assert list.len() == 1
+                assert list[0].id == "s1"
+                assert list[0].width == 1920
+                assert list[0].height == 1080
+            }
+            .Err(why) => std.test.fail_msg(why),
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+
+    assert exchange_action(mut c, .RecordPause) { _req => .Ok("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"paused\"}]}}") } == .Ok("paused")
+    assert exchange_action(mut c, .RecordResume) { _req => .Ok("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"recording\"}]}}") } == .Ok("recording")
+    assert exchange_action(mut c, .RecordStop) { _req => .Ok("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"stopped\"}]}}") } == .Ok("stopped")
+}
+
+test "parse_rpc_response and extract_tool_payload fail closed on mismatch and errors" {
+    assert parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}", 2).is_err()
+    assert parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"missing\"}}", 2).is_err()
+    assert parse_rpc_response("not json", 2).is_err()
+    assert extract_tool_payload("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"TCC denied\"}]}").is_err()
+    assert extract_tool_payload("{\"structuredContent\":{\"state\":\"recording\"}}") == .Ok("{\"state\":\"recording\"}")
+}
+
+test "parse_record_status and parse_export_status decode valid payloads and reject malformed JSON" {
+    match parse_record_status("{\"state\":\"recording\",\"recording_path\":\"/tmp/a.bc\",\"elapsed_ms\":4200}") {
+        .Ok(info) => {
+            assert info.state == "recording"
+            assert info.recording_path == "/tmp/a.bc"
+            assert info.elapsed_ms == 4200
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    match parse_record_status("{\"state\":\"idle\",\"path\":\"/tmp/b.bc\"}") {
+        .Ok(info) => assert info.recording_path == "/tmp/b.bc",
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert parse_record_status("{\"elapsed_ms\":10}").is_err()
+
+    match parse_export_status("{\"job_id\":\"exp-7\",\"state\":\"completed\",\"output_path\":\"/tmp/out.mp4\",\"progress\":1.0}") {
+        .Ok(info) => {
+            assert info.job_id == "exp-7"
+            assert info.state == "completed"
+            assert info.output_path == "/tmp/out.mp4"
+            assert info.progress == 1.0
+        }
+        .Err(why) => std.test.fail_msg(why),
+    }
+    assert parse_export_status("{\"job_id\":\"exp-7\"}").is_err()
+    assert parse_screens("{\"screens\":[123]}").is_err()
+    assert parse_screens("[{\"id\":\"s2\",\"name\":\"Ext\",\"width\":3840,\"height\":2160}]").is_ok()
+}
+
+test "is_native_export_format and is_native_export_path accept only mp4 and mov" {
+    assert is_native_export_format("mp4")
+    assert is_native_export_format("mov")
+    assert !is_native_export_format("webm")
+    assert is_native_export_path("/tmp/demo.mp4")
+    assert is_native_export_path("/tmp/demo.mov")
+    assert !is_native_export_path("/tmp/demo.webm")
+}
