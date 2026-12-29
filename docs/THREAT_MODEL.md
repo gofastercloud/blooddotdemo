@@ -20,7 +20,7 @@
 
 ```mermaid
 flowchart LR
-  Op["Operator CLI / demo.toml"] -->|"TB1: CLI args & config"| Orch["cutaway Orchestrator (Blood 0.0.25)"]
+  Op["Operator CLI / demo.toml"] -->|"TB1: CLI args & config"| Orch["cutaway Orchestrator (Blood 0.0.26)"]
   Orch -->|"TB2: stdio JSON-RPC / ACP"| Agent["Worker Agent (agy / claude -p)"]
   Agent -->|"TB3: cutaway mcp-board stdio"| MCP["Whiteboard MCP Gate"]
   MCP -->|"open_board_ro / open_board_rw"| DB[(".cutaway/whiteboard.db + .cutaway/cas/")]

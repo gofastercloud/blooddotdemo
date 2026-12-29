@@ -216,7 +216,7 @@ priv fn emit_canary_package(ex_dir: str, slug: str, title: str) -> Result<(), st
     .Ok(())
 }
 
-/// Copies the host environment without parent Blood 0.0.25 store/toolchain variables.
+/// Copies the host environment without parent Blood 0.0.26 store/toolchain variables.
 priv fn isolated_bloodshot_env() -> Vec<str> needs { std.sys.Env } {
     let out = Vec.new()
     for (k, v) in std.sys.Env.vars() {

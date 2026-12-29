@@ -31,12 +31,12 @@
 
 ## 3. System Architecture & Toolchain Isolation
 
-### 3.1 Compiler Pin Bridging (`0.0.25` Orchestrator vs. `0.0.23` Film Workspace)
+### 3.1 Compiler Pin Bridging (`0.0.26` Orchestrator vs. `0.0.23` Film Workspace)
 
-As of 29 December 2026, Jugular builds pure-Blood projects on **Blood `0.0.25`**, whereas `anomalyco/bloodshot` (`v0.1.1`) pins **Blood `0.0.23`** (`scripts/BLOOD_SHA = f3fc22cb0beab5bef698feaf274a7d472deb61af`). To prevent compiler version skew:
+As of 29 December 2026, Jugular builds pure-Blood projects on **Blood `0.0.26`**, whereas `anomalyco/bloodshot` (`v0.1.1`) pins **Blood `0.0.23`** (`scripts/BLOOD_SHA = f3fc22cb0beab5bef698feaf274a7d472deb61af`). To prevent compiler version skew:
 
-- **Orchestrator Binary (`cutaway`)**: Compiles on **Blood `0.0.25`** using first-party packages (`bsqlite`, `toml`, `mcp`, `mcp.stdio`, `jsonrpc`, `http`, plus planned `tui`/`diff` where needed). Capture runs via the external `ahmedh01/bloodcap` MCP binary over `pkg/jsonrpc` stdio.
-- **Film Workspace (`.cutaway/bloodshot-ws/`)**: `cutaway doctor` / `cutaway init` provisions a cached Bloodshot workspace symlinked to `~/.cache/cutaway/bloodshot/` with its pinned `.toolchain/blood-0.0.23-f3fc22cb0/` toolchain (`scripts/BLOOD_SHA = f3fc22cb0beab5bef698feaf274a7d472deb61af`). All generated demo modules (`film/*.blood`) compile exclusively through that isolated toolchain subprocess until `anomalyco/bloodshot` merges its upstream `0.0.25` bump.
+- **Orchestrator Binary (`cutaway`)**: Compiles on **Blood `0.0.26`** using first-party packages (`bsqlite`, `toml`, `mcp`, `mcp.stdio`, `jsonrpc`, `http`, plus planned `tui`/`diff` where needed). Capture runs via the external `ahmedh01/bloodcap` MCP binary over `pkg/jsonrpc` stdio.
+- **Film Workspace (`.cutaway/bloodshot-ws/`)**: `cutaway doctor` / `cutaway init` provisions a cached Bloodshot workspace symlinked to `~/.cache/cutaway/bloodshot/` with its pinned `.toolchain/blood-0.0.23-f3fc22cb0/` toolchain (`scripts/BLOOD_SHA = f3fc22cb0beab5bef698feaf274a7d472deb61af`). All generated demo modules (`film/*.blood`) compile exclusively through that isolated toolchain subprocess until `anomalyco/bloodshot` merges its upstream `0.0.26` bump.
 - **`0.0.23` Verify & Catalogue Boundary**: Subprocess calls from `cutaway mcp-board` into `./scripts/bloodshot` run with strict argument validation (no leading `-`, no control bytes), explicit timeouts (`30 s` for `catalog`, `120 s` for `verify`), and `<= 8 KiB` (`8192` bytes) per-stream stdout/stderr capture caps ([ADR-001](docs/adr/ADR-001-dual-toolchain-and-ro-rw-wal-board.md)).
 
 ### 3.2 End-to-End Execution Flow
@@ -45,7 +45,7 @@ As of 29 December 2026, Jugular builds pure-Blood projects on **Blood `0.0.25`**
 User Prompt + WebApp URL (`demo.toml` or `cutaway build`)
   │
   ▼
-[cutaway Orchestrator (Blood 0.0.25)] ◄══► [.cutaway/whiteboard.db (SQLite WAL + CAS)]
+[cutaway Orchestrator (Blood 0.0.26)] ◄══► [.cutaway/whiteboard.db (SQLite WAL + CAS)]
   │                                            ▲
   ├──► Wave 1: Producer Agent ─────────────────┤ (Writes `film/spec.blood` + shot slots)
   │
@@ -283,7 +283,7 @@ Every source module in `Cutaway` is scoped below `450 LOC` with explicit capabil
 
 ```
 cutaway/
-├── package.blood                     # Blood 0.0.25 manifest (pkg/bsqlite, http, jsonrpc, mcp, toml, tui)
+├── package.blood                     # Blood 0.0.26 manifest (pkg/bsqlite, http, jsonrpc, mcp, toml, tui)
 ├── demo.example.toml                 # Canonical demo config schema
 ├── skills/
 │   └── bloodcap-capture/SKILL.md     # Local skill teaching agents ahmedh01/bloodcap MCP stdio API
