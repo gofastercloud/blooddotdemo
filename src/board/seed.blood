@@ -1,0 +1,155 @@
+/// Idempotent whiteboard seeding before Wave 1 runs (SPEC.md §4.1, §4.2, §6).
+///
+/// Ensures `<project_dir>/.cutaway/whiteboard.db` exists as a regular WAL database (never following
+/// symlinks), applies the v1 schema via `open_board_rw`, upserts `project_meta` for `demo_slug`,
+/// and seeds every canonical slot via `WriteCmd.SeedSlot` (`INSERT OR IGNORE`, `status = 'Pending'`,
+/// schema default `rev = 1` so `valid_rev` accepts the first `board_commit_receipt`).
+namespace bdd.board
+
+/// One slot descriptor to seed into the whiteboard `slots` table.
+pub struct SlotSeed { pub slot_id: str, pub domain: str, pub owned_file: str }
+
+/// Returns the canonical 8-slot list in wave order (SPEC.md §6).
+pub fn canonical_slot_seeds() -> Vec<SlotSeed> {
+    let out: Vec<SlotSeed> = Vec.with_capacity(8)
+    out.push(SlotSeed { slot_id: "Spec", domain: "Spec", owned_file: "film/spec.blood" })
+    out.push(SlotSeed { slot_id: "Capture", domain: "Capture", owned_file: "film/captures.blood" })
+    out.push(SlotSeed { slot_id: "Geo", domain: "Geo", owned_file: "film/geo.blood" })
+    out.push(SlotSeed { slot_id: "Materials", domain: "Materials", owned_file: "film/materials.blood" })
+    out.push(SlotSeed { slot_id: "Audio", domain: "Audio", owned_file: "film/audio.blood" })
+    out.push(SlotSeed { slot_id: "Lighting", domain: "Lighting", owned_file: "film/lighting.blood" })
+    out.push(SlotSeed { slot_id: "Composite", domain: "Composite", owned_file: "film/main.blood" })
+    out.push(SlotSeed { slot_id: "Verify", domain: "Verify", owned_file: "" })
+    out
+}
+
+/// Ensures `<project_dir>/.cutaway/whiteboard.db` is created, migrated, and idempotently seeded
+/// with `project_meta(demo_slug)` and `slots`. Refuses symlinked or non-regular database paths.
+pub fn ensure_whiteboard_seeded(project_dir: str, demo_slug: str, slots: [SlotSeed]) -> Result<(), str> needs { std.sys.Fs } {
+    validate_seed_inputs(project_dir, demo_slug, slots)?
+    let board_dir = "${project_dir}/.cutaway"
+    ensure_real_dir(board_dir)?
+    let db_file = "${board_dir}/whiteboard.db"
+    refuse_non_regular(db_file)?
+    refuse_non_regular("${db_file}-wal")?
+    refuse_non_regular("${db_file}-shm")?
+    let db = try { open_board_rw(db_file)? } catch { e => return .Err("cannot open whiteboard for seeding: ${bsqlite.error_text(e)}") }
+    defer bsqlite.Database.close(move db)
+    upsert_project_meta(mut db, demo_slug)?
+    seed_slots(mut db, slots)
+}
+
+/// Validates `project_dir`, `demo_slug` and every slot descriptor before touching disk.
+priv fn validate_seed_inputs(project_dir: str, demo_slug: str, slots: [SlotSeed]) -> Result<(), str> {
+    if project_dir.len() == 0 || has_control_byte(project_dir) {
+        return .Err("project_dir is required and must not contain control bytes")
+    }
+    if !valid_slug(demo_slug) {
+        return .Err("invalid demo_slug for whiteboard seed: ${demo_slug}")
+    }
+    for s in slots {
+        if !valid_slot_id(s.slot_id) {
+            return .Err("invalid slot_id for whiteboard seed: ${s.slot_id}")
+        }
+        if !valid_slot_domain(s.domain) {
+            return .Err("invalid slot domain for whiteboard seed: ${s.domain}")
+        }
+        if s.owned_file.len() > 0 && (!s.owned_file.starts_with("film/") || !valid_rel_path(s.owned_file)) {
+            return .Err("invalid owned_file for whiteboard seed: ${s.owned_file}")
+        }
+    }
+    .Ok(())
+}
+
+/// Ensures `dir` exists as a real directory (not a symlink or file).
+priv fn ensure_real_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect whiteboard directory: ${dir}"),
+    }
+    if st is .Some(existing) {
+        if !is_dir_kind(existing.kind) {
+            return .Err("whiteboard directory is not a real directory: ${dir}")
+        }
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let created = std.sys.Fs.lstat(dir)?
+        if !is_dir_kind(created.kind) {
+            return .Err("whiteboard directory is not a real directory: ${dir}")
+        }
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create whiteboard directory: ${dir}"),
+    }
+}
+
+/// Refuses any existing path that is not a plain regular file (blocks symlinks, dirs, devices).
+priv fn refuse_non_regular(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect whiteboard path: ${path}"),
+    }
+    if st is .Some(existing) {
+        if !is_regular_kind(existing.kind) {
+            return .Err("refusing non-regular or symlinked whiteboard path: ${path}")
+        }
+    }
+    .Ok(())
+}
+
+/// Inserts a minimal `project_meta` row for `demo_slug` without overwriting an existing row.
+priv fn upsert_project_meta(mut db: bsqlite.Database, demo_slug: str) -> Result<(), str> needs { std.sys.Fs } {
+    let sql = "INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES (?, '', '', 0, 0) ON CONFLICT(demo_slug) DO NOTHING"
+    try {
+        let _ = db.exec_params(sql, [bsqlite.OwnedVal.text(demo_slug)])?
+        .Ok(())
+    } catch {
+        e => .Err("cannot upsert project_meta: ${bsqlite.error_text(e)}"),
+    }
+}
+
+/// Seeds every slot through the single-writer queue (`WriteCmd.SeedSlot` uses `INSERT OR IGNORE`).
+priv fn seed_slots(mut db: bsqlite.Database, slots: [SlotSeed]) -> Result<(), str> needs { std.sys.Fs } {
+    let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+    defer std.sync.Channel.release(move ch)
+    for s in slots {
+        let cmd = WriteCmd.SeedSlot { slot_id: s.slot_id.clone(), domain: s.domain.clone(), owned_file: s.owned_file.clone() }
+        match submit(ch, move cmd) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("whiteboard seed queue rejected slot: ${s.slot_id}"),
+        }
+        let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+        if outs.len() == 0 {
+            return .Err("whiteboard seed returned no outcome for slot: ${s.slot_id}")
+        }
+        match outs[0] {
+            .Seeded { slot_id: _ } => (),
+            .Rejected { slot_id, reason } => return .Err("cannot seed slot ${slot_id}: ${reason}"),
+            _ => return .Err("unexpected whiteboard seed outcome for slot: ${s.slot_id}"),
+        }
+    }
+    .Ok(())
+}
+
+/// True when `domain` matches the `slots.domain` CHECK constraint in `schema.blood`.
+priv fn valid_slot_domain(domain: str) -> bool {
+    domain == "Spec" || domain == "Capture" || domain == "Geo" || domain == "Materials"
+        || domain == "Audio" || domain == "Lighting" || domain == "Composite" || domain == "Verify"
+}
+
+/// True when `s` contains any ASCII control character (`< 0x20` or `0x7f`).
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}

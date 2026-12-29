@@ -1,0 +1,146 @@
+/// Deterministic unit tests for `ensure_whiteboard_seeded` and `canonical_slot_seeds`.
+/// Uses temporary on-disk WAL databases; zero wall-clock sleeps and zero `pub` items.
+namespace bdd.board
+
+/// Reads the single text cell from `(row, col)`, or `""`.
+priv fn seed_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Reads the single integer cell from `(row, col)`, or `-1`.
+priv fn seed_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Int(n)) => n,
+        _ => -1,
+    }
+}
+
+/// First text block from an MCP tool result, or `""`.
+priv fn seed_mcp_text(r: mcp.Tool.Result) -> str {
+    match r.content[0] {
+        .Text { text } => text.clone(),
+        _ => "",
+    }
+}
+
+test "canonical_slot_seeds defines all 8 SPEC slots in wave order" {
+    let slots = canonical_slot_seeds()
+    assert slots.len() == 8
+    assert slots[0].slot_id == "Spec" && slots[0].domain == "Spec" && slots[0].owned_file == "film/spec.blood"
+    assert slots[1].slot_id == "Capture" && slots[1].domain == "Capture" && slots[1].owned_file == "film/captures.blood"
+    assert slots[2].slot_id == "Geo" && slots[2].domain == "Geo" && slots[2].owned_file == "film/geo.blood"
+    assert slots[3].slot_id == "Materials" && slots[3].domain == "Materials" && slots[3].owned_file == "film/materials.blood"
+    assert slots[4].slot_id == "Audio" && slots[4].domain == "Audio" && slots[4].owned_file == "film/audio.blood"
+    assert slots[5].slot_id == "Lighting" && slots[5].domain == "Lighting" && slots[5].owned_file == "film/lighting.blood"
+    assert slots[6].slot_id == "Composite" && slots[6].domain == "Composite" && slots[6].owned_file == "film/main.blood"
+    assert slots[7].slot_id == "Verify" && slots[7].domain == "Verify" && slots[7].owned_file == ""
+}
+
+test "ensure_whiteboard_seeded creates db in fresh dir and board_get_lease Spec succeeds" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-seed-fresh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+
+        assert ensure_whiteboard_seeded(root, "squirrel_demo", canonical_slot_seeds()) is .Ok(())
+        assert std.sys.Fs.lstat("${root}/.cutaway/whiteboard.db")?.kind == std.sys.FileKind.File
+
+        // MCP board_get_lease("Spec") succeeds immediately against the seeded WAL db.
+        let r = dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
+        assert !mcp.Tool.Result.is_error(r)
+        let text = seed_mcp_text(r)
+        assert text.contains("\"slot_id\":\"Spec\"")
+        assert text.contains("\"owned_file\":\"film/spec.blood\"")
+        assert text.contains("\"domain\":\"Spec\"")
+        assert text.contains("\"status\":\"Pending\"")
+        assert text.contains("\"expected_rev\":1")
+        assert text.contains("\"demo_slug\":\"squirrel_demo\"")
+
+        // All 8 canonical slots are present with Pending status and rev 1.
+        let db = open_board_ro("${root}/.cutaway/whiteboard.db")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT slot_id, status, rev FROM slots ORDER BY slot_id ASC")?
+        assert rows.len() == 8
+        for i in 0..rows.len() {
+            assert seed_text(rows, i, 1) == "Pending"
+            assert seed_int(rows, i, 2) == 1
+        }
+        assert seed_int(db.query("PRAGMA user_version")?, 0, 0) == SCHEMA_VERSION
+    }
+}
+
+test "ensure_whiteboard_seeded is idempotent and preserves existing slot and meta rows" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-seed-idem")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+
+        assert ensure_whiteboard_seeded(root, "demo_one", canonical_slot_seeds()) is .Ok(())
+        {
+            let db = open_board_rw("${root}/.cutaway/whiteboard.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE project_meta SET prompt = 'keep me', duration_frames = 1800 WHERE demo_slug = 'demo_one'")?
+            let _ = db.exec("UPDATE slots SET status = 'Ready', rev = 3 WHERE slot_id = 'Spec'")?
+        }
+
+        // Re-seeding must not overwrite existing project_meta or slot progress.
+        assert ensure_whiteboard_seeded(root, "demo_one", canonical_slot_seeds()) is .Ok(())
+        let db = open_board_ro("${root}/.cutaway/whiteboard.db")?
+        defer bsqlite.Database.close(move db)
+        let meta = db.query("SELECT prompt, duration_frames FROM project_meta WHERE demo_slug = 'demo_one'")?
+        assert seed_text(meta, 0, 0) == "keep me"
+        assert seed_int(meta, 0, 1) == 1800
+        let spec = db.query("SELECT status, rev FROM slots WHERE slot_id = 'Spec'")?
+        assert seed_text(spec, 0, 0) == "Ready"
+        assert seed_int(spec, 0, 1) == 3
+    }
+}
+
+test "ensure_whiteboard_seeded refuses symlinked database and directory paths" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-seed-sym")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = dir.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        let target_db = "${outside}/real.db"
+        std.sys.write_text(target_db, "sentinel")?
+
+        // Symlinked whiteboard.db file is rejected without touching target.
+        let sym_file_proj = dir.join("symfile")?
+        std.sys.Fs.make_dir_all("${sym_file_proj}/.cutaway")?
+        std.sys.Fs.symlink(target_db, "${sym_file_proj}/.cutaway/whiteboard.db")?
+        assert ensure_whiteboard_seeded(sym_file_proj, "demo_sym", canonical_slot_seeds()) is .Err(_)
+        assert std.sys.Fs.read_text(target_db)? == "sentinel"
+
+        // Symlinked .cutaway directory is rejected.
+        let sym_dir_proj = dir.join("symdir")?
+        std.sys.Fs.make_dir_all(sym_dir_proj)?
+        std.sys.Fs.symlink(outside, "${sym_dir_proj}/.cutaway")?
+        assert ensure_whiteboard_seeded(sym_dir_proj, "demo_sym", canonical_slot_seeds()) is .Err(_)
+
+        // Symlinked WAL sidecar is rejected.
+        let sym_wal_proj = dir.join("symwal")?
+        std.sys.Fs.make_dir_all("${sym_wal_proj}/.cutaway")?
+        std.sys.Fs.symlink("${outside}/real.wal", "${sym_wal_proj}/.cutaway/whiteboard.db-wal")?
+        assert ensure_whiteboard_seeded(sym_wal_proj, "demo_sym", canonical_slot_seeds()) is .Err(_)
+    }
+}
+
+test "ensure_whiteboard_seeded validates slug, project_dir and slot descriptors" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-seed-val")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+
+        assert ensure_whiteboard_seeded("", "demo_one", canonical_slot_seeds()) is .Err(_)
+        assert ensure_whiteboard_seeded("/bad\npath", "demo_one", canonical_slot_seeds()) is .Err(_)
+        assert ensure_whiteboard_seeded(root, "../bad", canonical_slot_seeds()) is .Err(_)
+        assert ensure_whiteboard_seeded(root, "demo_one", [SlotSeed { slot_id: "Bad/Slot", domain: "Spec", owned_file: "film/spec.blood" }]) is .Err(_)
+        assert ensure_whiteboard_seeded(root, "demo_one", [SlotSeed { slot_id: "Spec", domain: "Unknown", owned_file: "film/spec.blood" }]) is .Err(_)
+        assert ensure_whiteboard_seeded(root, "demo_one", [SlotSeed { slot_id: "Spec", domain: "Spec", owned_file: "../escape.blood" }]) is .Err(_)
+        assert !(std.sys.Fs.exists("${root}/.cutaway") catch { _ => false })
+    }
+}

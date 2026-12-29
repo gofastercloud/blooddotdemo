@@ -160,6 +160,7 @@ pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> nee
     if run_cfg.harness is .Agy { run_cfg.bdd_bin = bdd.harness.resolve_bdd_bin_path(run_cfg.bdd_bin, run_cfg.project_dir)? }
     bdd.board.ensure_film_dir("${run_cfg.project_dir}/film")?
     bdd.harness.ensure_work_dir(run_cfg.work_dir)?
+    bdd.board.ensure_whiteboard_seeded(run_cfg.project_dir, run_cfg.demo_slug, bdd.board.canonical_slot_seeds())?
     let plan = build_wave_plan(run_cfg.shots)?
     let ver_cfg = default_config(run_cfg.project_dir, run_cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })

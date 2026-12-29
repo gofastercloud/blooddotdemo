@@ -536,3 +536,21 @@ test "Spec board_register_asset and board_commit_receipt wire cleanly into attac
         }
     }
 }
+
+test "seeded whiteboard in fresh project dir allows board_get_lease for Spec" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("orch-seed-lease")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("fresh_proj")?
+        let cfg = default_orchestrator_config(root, "fresh_demo", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
+        assert validate_orchestrator_config(cfg) is .Ok(())
+        assert bdd.board.ensure_whiteboard_seeded(cfg.project_dir, cfg.demo_slug, bdd.board.canonical_slot_seeds()) is .Ok(())
+        let lease = bdd.board.dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
+        assert !mcp.Tool.Result.is_error(lease)
+        let text = match lease.content[0] { .Text { text } => text.clone(), _ => "" }
+        assert text.contains("\"slot_id\":\"Spec\"")
+        assert text.contains("\"owned_file\":\"film/spec.blood\"")
+        assert text.contains("\"expected_rev\":1")
+        assert text.contains("\"demo_slug\":\"fresh_demo\"")
+    }
+}
