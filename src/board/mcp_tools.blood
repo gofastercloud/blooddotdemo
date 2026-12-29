@@ -136,18 +136,10 @@ priv fn read_meta_json(mut db: bsqlite.Database) -> Result<str, str> needs { std
     .Ok("{\"demo_slug\":${json_str(row_text(meta, 0, 0))},\"webapp_url\":${json_str(row_text(meta, 0, 1))},\"fps\":${row_int(meta, 0, 2)},\"duration_frames\":${row_int(meta, 0, 3)}}")
 }
 
-/// Appends `item` to a JSON array buffer `out` if it fits inside `budget` (reserving `]`).
-priv fn append_bounded(mut out: str, mut count: u64, item: str, budget: u64) -> bool {
+/// True when appending `item_len` bytes to a JSON array of `out_len` bytes fits in `budget` (reserving `]`).
+priv fn fits_bounded(out_len: u64, count: u64, item_len: u64, budget: u64) -> bool {
     let sep_len: u64 = if count > 0 { 1 } else { 0 }
-    if out.len() + sep_len + item.len() + 1 > budget {
-        return false
-    }
-    if count > 0 {
-        out.push(",")
-    }
-    out.push(item)
-    count += 1
-    true
+    out_len + sep_len + item_len + 1 <= budget
 }
 
 /// Validates `slot_id` and opens the project's read-only WAL handle.
@@ -178,9 +170,14 @@ priv fn read_shots_json(mut db: bsqlite.Database, budget: u64) -> Result<str, st
     let count: u64 = 0
     for i in 0..rows.len() {
         let item = format_shot_json(row_text(rows, i, 0), row_int(rows, i, 1), row_int(rows, i, 2), row_int(rows, i, 3), row_text(rows, i, 4), row_text(rows, i, 5), row_text(rows, i, 6), row_text(rows, i, 7), row_text(rows, i, 8), row_int(rows, i, 9))
-        if !append_bounded(mut out, mut count, item, budget) {
+        if !fits_bounded(out.len(), count, item.len(), budget) {
             break
         }
+        if count > 0 {
+            out.push(",")
+        }
+        out.push(item)
+        count += 1
     }
     out.push("]")
     .Ok(out)
@@ -194,9 +191,14 @@ priv fn read_latest_receipts_json(mut db: bsqlite.Database, budget: u64) -> Resu
     let count: u64 = 0
     for i in 0..rows.len() {
         let item = format_receipt_json(row_text(rows, i, 0), row_text(rows, i, 1), row_text(rows, i, 2), row_text(rows, i, 3), row_text(rows, i, 4))
-        if !append_bounded(mut out, mut count, item, budget) {
+        if !fits_bounded(out.len(), count, item.len(), budget) {
             break
         }
+        if count > 0 {
+            out.push(",")
+        }
+        out.push(item)
+        count += 1
     }
     out.push("]")
     .Ok(out)
@@ -222,17 +224,34 @@ priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs {
     .Ok("${head}${shots_json},\"receipts\":${receipts_json}}")
 }
 
+/// Hard byte cap per stream for `board_bloodshot_catalog` subprocess output (64 KiB).
+priv const CATALOG_OUTPUT_MAX_BYTES: u64 = 65536
+
+/// Executes `cmd` via `std.sys.run_bytes`, capping stdout and stderr at `max_bytes`.
+priv fn spawn_bytes(cmd: std.sys.Command, max_bytes: u64) -> Result<std.sys.BytesOutput, std.sys.IoError> needs { std.sys.Process } {
+    try {
+        .Ok(std.sys.run_bytes(cmd, max_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
 /// `board_bloodshot_catalog`: runs the resolved `scripts/bloodshot catalog <query> --limit N --json`
-/// with a timeout and `<= 8 KiB` capture cap.
+/// with a timeout and `<= 64 KiB` capture cap.
 priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    bloodshot_catalog_with(project, obj) { cmd, max_bytes => spawn_bytes(cmd, max_bytes) }
+}
+
+/// Runs `board_bloodshot_catalog` through `exec`, keeping command building and truncation testable.
+pub fn bloodshot_catalog_with(project: str, obj: std.json.Value, exec: (std.sys.Command, u64) -> Result<std.sys.BytesOutput, std.sys.IoError> from {}) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let text = arg_str(obj, "query")?
     let limit = arg_i64(obj, "limit")?
     if !valid_limit(limit) || !valid_catalog_query(text) {
         return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
     }
     let script = resolve_bloodshot_script(project)
-    let out = run_in(project, script, ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS)?
-    finish_run(out)
+    let out = run_in_with(project, script, ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS, CATALOG_OUTPUT_MAX_BYTES, exec)?
+    finish_run(out, CATALOG_OUTPUT_MAX_BYTES)
 }
 
 /// `board_check_module`: runs the isolated 0.0.23 `scripts/bloodshot verify <slug>` with a
@@ -251,7 +270,7 @@ priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> need
         return .Err("invalid demo_slug")
     }
     let script = resolve_bloodshot_script(project)
-    let out = run_in(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS)?
+    let out = run_in(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS, CMD_OUTPUT_MAX_BYTES)?
     let code = exit_code(out.status)
     let stdout = bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)
     let stderr = bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)
@@ -266,8 +285,13 @@ priv fn exit_code(status: std.sys.Exit) -> u64 {
     }
 }
 
-/// Runs `program` with `args` in `cwd` under `timeout_ns`, capping stdout/stderr at `CMD_OUTPUT_MAX_BYTES`.
-priv fn run_in(cwd: str, program: str, args: [str], timeout_ns: u64) -> Result<std.sys.BytesOutput, str> needs { std.sys.Process } {
+/// Runs `program` with `args` in `cwd` under `timeout_ns`, capping stdout/stderr at `max_bytes`.
+priv fn run_in(cwd: str, program: str, args: [str], timeout_ns: u64, max_bytes: u64) -> Result<std.sys.BytesOutput, str> needs { std.sys.Process } {
+    run_in_with(cwd, program, args, timeout_ns, max_bytes) { cmd, limit => spawn_bytes(cmd, limit) }
+}
+
+/// Builds the captured command and runs it through `exec` with a `max_bytes` stream cap.
+priv fn run_in_with(cwd: str, program: str, args: [str], timeout_ns: u64, max_bytes: u64, exec: (std.sys.Command, u64) -> Result<std.sys.BytesOutput, std.sys.IoError> from {}) -> Result<std.sys.BytesOutput, str> needs { std.sys.Process } {
     let argv: Vec<str> = Vec.new()
     argv.push(program.clone())
     for a in args {
@@ -278,24 +302,25 @@ priv fn run_in(cwd: str, program: str, args: [str], timeout_ns: u64) -> Result<s
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = timeout_ns
-    try {
-        .Ok(std.sys.run_bytes(cmd, CMD_OUTPUT_MAX_BYTES)?)
-    } catch {
-        std.sys.IoError { kind: .TimedOut, path: _ } => .Err("${program} timed out"),
-        _ => .Err("cannot run ${program}"),
+    let res = exec(cmd, max_bytes)
+    std.Result.map_err(move res) { move err =>
+        match err {
+            std.sys.IoError { kind: .TimedOut, path: _ } => "${program} timed out",
+            _ => "cannot run ${program}",
+        }
     }
 }
 
 /// Maps a finished command to its capped stdout, or fails on timeout, truncation or nonzero exit.
-priv fn finish_run(out: std.sys.BytesOutput) -> Result<str, str> {
+priv fn finish_run(out: std.sys.BytesOutput, max_bytes: u64) -> Result<str, str> {
     if out.timed_out {
         return .Err("command timed out")
     }
     if out.truncated {
-        return .Err("command output exceeded ${CMD_OUTPUT_MAX_BYTES} bytes")
+        return .Err("command output exceeded ${max_bytes} bytes")
     }
     match out.status {
-        .Code { code } => if code.to_u64() == 0 { .Ok(bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)) } else { .Err(bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)) },
+        .Code { code } => if code.to_u64() == 0 { .Ok(bytes_to_capped_str(out.stdout, max_bytes)) } else { .Err(bytes_to_capped_str(out.stderr, max_bytes)) },
         _ => .Err("command terminated by signal"),
     }
 }

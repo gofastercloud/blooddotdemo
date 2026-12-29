@@ -20,6 +20,22 @@ priv fn mt_failed(r: mcp.Tool.Result) -> bool {
     mcp.Tool.Result.is_error(r)
 }
 
+/// Text of `(row, col)` in `rows`, or `""` when absent or not text.
+priv fn mt_row_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Integer of `(row, col)` in `rows`, or `-1` when absent.
+priv fn mt_row_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Int(n)) => n,
+        _ => -1,
+    }
+}
+
 /// The first text block of a tool result, or `""` when it has none.
 priv fn mt_text(r: mcp.Tool.Result) -> str {
     match r.content[0] {
@@ -178,10 +194,10 @@ test "register_asset persists cas_assets row and rejects invalid meta_json" {
         defer bsqlite.Database.close(move db)
         let rows = db.query("SELECT kind, rel_path, byte_size, meta_json FROM cas_assets")?
         assert rows.len() == 1
-        assert row_text(rows, 0, 0) == "StillPng"
-        assert row_text(rows, 0, 1).starts_with(".cutaway/cas/")
-        assert row_int(rows, 0, 2) == 6
-        assert row_text(rows, 0, 3) == "{\"w\":1920}"
+        assert mt_row_text(rows, 0, 0) == "StillPng"
+        assert mt_row_text(rows, 0, 1).starts_with(".cutaway/cas/")
+        assert mt_row_int(rows, 0, 2) == 6
+        assert mt_row_text(rows, 0, 3) == "{\"w\":1920}"
     }
 }
 
@@ -314,5 +330,64 @@ test "check_module and bloodshot_catalog resolve scripts/bloodshot via MemFs and
         let r_local = dispatch(root, "board_check_module", "{\"slot_id\":\"Spec\"}")
         assert mt_failed(r_local)
         assert mt_text(r_local) == "cannot run ./scripts/bloodshot"
+    }
+}
+
+/// Builds a canned `BytesOutput` mirroring `std.sys.run_bytes`'s truncation contract.
+priv fn canned_stdout_output(bytes: Vec<u8>, limit: u64) -> std.sys.BytesOutput {
+    let over = bytes.len() > limit
+    let take = if over { limit } else { bytes.len() }
+    std.sys.BytesOutput {
+        status: std.sys.Exit.Code { code: 0 },
+        stdout: bytes.slice(0, take),
+        stderr: Vec.new<u8>(),
+        truncated: over,
+        timed_out: false,
+        elapsed_ms: 0,
+        spawn: .None,
+    }
+}
+
+/// Runs `bloodshot_catalog_with` against a canned stdout payload of `payload_len` bytes.
+priv fn run_canned_catalog(root: str, obj: std.json.Value, payload_len: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let payload = std.bytes.of_str(std.text.repeat("a", payload_len))
+    bloodshot_catalog_with(root, obj) { cmd, limit =>
+        assert cmd.program == "./scripts/bloodshot"
+        assert cmd.cwd == root
+        assert cmd.timeout_ns == CATALOG_TIMEOUT_NS
+        assert cmd.args.len() == 5
+        assert cmd.args[0] == "catalog"
+        assert cmd.args[1] == "VideoSource"
+        assert cmd.args[2] == "--limit"
+        assert cmd.args[3] == "50"
+        assert cmd.args[4] == "--json"
+        assert limit == CATALOG_OUTPUT_MAX_BYTES
+        .Ok(canned_stdout_output(payload, limit))
+    }
+}
+
+test "bloodshot_catalog accepts 16 KiB and 64 KiB stdout and rejects 65537 bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "demo"
+        std.sys.Fs.make_dir_all("${root}/scripts")?
+        std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\n")?
+        let obj = match parse_args("{\"query\":\"VideoSource\",\"limit\":50}") {
+            .Ok(v) => v,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        // Broad catalogue responses above the old 8 KiB cap succeed up to 64 KiB.
+        assert run_canned_catalog(root, obj, 16384) == .Ok(std.text.repeat("a", 16384))
+        assert run_canned_catalog(root, obj, 65536) == .Ok(std.text.repeat("a", 65536))
+        // Output exceeding 64 KiB fails closed with the exact catalogue cap reported.
+        match run_canned_catalog(root, obj, 65537) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("65536")
+                assert msg.contains("exceeded")
+            }
+        }
     }
 }
