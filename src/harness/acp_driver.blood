@@ -209,7 +209,8 @@ priv fn is_write_path_allowed(cfg: AcpConfig, p: str) -> bool {
 priv fn mcp_tool_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
     let .Some(tool) = resolved_mcp_tool(tc) else { return false }
     let .Some(raw) = get_obj(tc, "rawInput") else { return false }
-    if !mcp_raw_input_ok(tool, raw) { return false }
+    let args = if is_mcp_envelope(tc) { match get_obj(raw, "Arguments") { .Some(a) => a, .None => return false } } else { raw }
+    if !mcp_raw_input_ok(tool, args) { return false }
     let .Some(paths) = collect_paths(tc) else { return false }
     for p in paths { if !is_read_path_allowed(cfg, p) { return false } }
     true
@@ -218,16 +219,25 @@ priv fn resolved_mcp_tool(tc: std.json.Value) -> Option<str> {
     for sk in ["server", "serverName", "mcpServer", "mcp_server"] {
         if get_val(tc, sk) is .Some(v) && v.as_str() != .Some(ACP_MCP_SERVER_NAME) { return .None }
     }
-    if get_val(tc, "name") is .Some(v) { return match v.as_str() { .Some(s) => match_cutaway_tool(s), .None => .None } }
+    if get_val(tc, "name") is .Some(v) { return match v.as_str() { .Some("call_mcp_tool") => mcp_envelope_tool(tc), .Some(s) => match_cutaway_tool(s), .None => .None } }
     if get_val(tc, "toolName") is .Some(v) { return match v.as_str() { .Some(s) => match_cutaway_tool(s), .None => .None } }
     match_cutaway_tool(opt_str(tc, "title"))
 }
+priv fn is_mcp_envelope(tc: std.json.Value) -> bool { match get_val(tc, "name") { .Some(v) => v.as_str() == .Some("call_mcp_tool"), .None => false } }
+priv fn mcp_envelope_tool(tc: std.json.Value) -> Option<str> {
+    let .Some(raw) = get_obj(tc, "rawInput") else { return .None }
+    let .Object { keys, values: _ } = raw else { return .None }
+    for i in 0..keys.len() { if keys[i] != "ServerName" && keys[i] != "ToolName" && keys[i] != "Arguments" { return .None } }
+    let tool = opt_str(raw, "ToolName")
+    if opt_str(raw, "ServerName") == ACP_MCP_SERVER_NAME && is_cutaway_tool(tool) { .Some(tool) } else { .None }
+}
+priv fn is_cutaway_tool(n: str) -> bool { n == "board_get_lease" || n == "board_register_asset" || n == "board_bloodshot_catalog" || n == "board_check_module" || n == "board_commit_receipt" }
 priv fn match_cutaway_tool(raw: str) -> Option<str> {
     let n = if raw.starts_with("${ACP_MCP_SERVER_NAME}/") || raw.starts_with("${ACP_MCP_SERVER_NAME}:") || raw.starts_with("${ACP_MCP_SERVER_NAME}.") { raw[(ACP_MCP_SERVER_NAME.len() + 1)..raw.len()].clone() }
         else if raw.starts_with("mcp__${ACP_MCP_SERVER_NAME}__") { raw[(ACP_MCP_SERVER_NAME.len() + 7)..raw.len()].clone() }
         else if raw.starts_with("mcp_${ACP_MCP_SERVER_NAME}_") { raw[(ACP_MCP_SERVER_NAME.len() + 5)..raw.len()].clone() }
         else { raw.clone() }
-    if n == "board_get_lease" || n == "board_register_asset" || n == "board_bloodshot_catalog" || n == "board_check_module" || n == "board_commit_receipt" { .Some(n) } else { .None }
+    if is_cutaway_tool(n) { .Some(n) } else { .None }
 }
 priv fn mcp_raw_input_ok(tool: str, raw: std.json.Value) -> bool {
     let .Object { keys, values: _ } = raw else { return false }

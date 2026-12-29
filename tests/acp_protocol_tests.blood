@@ -578,3 +578,60 @@ test "Spec prompt and mcp-board catalog schema wire board_commit_receipt cleanly
     assert(req.at(3)?.as_str() == .Some("metrics_json"))
     assert(req.at(4)?.as_str() == .Some("verdict"))
 }
+
+priv fn acp_call_mcp_json(id: u64, kind: str, raw_input_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-1\",\"toolCall\":{\"toolCallId\":\"tc-${id}\",\"name\":\"call_mcp_tool\",\"kind\":\"${kind}\",\"title\":\"call_mcp_tool\",\"rawInput\":${raw_input_json},\"args\":${raw_input_json}},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}}"
+}
+
+test "permission gate unwraps agy acp 1.6.2 call_mcp_tool envelope for cutaway_whiteboard tools" {
+    let cfg = acp_test_cfg("film/spec.blood")
+    let lease_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"
+    let lease_other = std.json.Value.parse(acp_call_mcp_json(90, "other", lease_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", lease_other)) == "allow:allow-1")
+    let lease_read = std.json.Value.parse(acp_call_mcp_json(91, "read", lease_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", lease_read)) == "allow:allow-1")
+    let lease_mcp = std.json.Value.parse(acp_call_mcp_json(92, "mcp", lease_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", lease_mcp)) == "allow:allow-1")
+    let reg_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_register_asset\",\"Arguments\":{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}}"
+    let reg_p = std.json.Value.parse(acp_call_mcp_json(93, "other", reg_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", reg_p)) == "allow:allow-1")
+    let cat_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_bloodshot_catalog\",\"Arguments\":{\"query\":\"Mesh3D\",\"limit\":5}}"
+    let cat_p = std.json.Value.parse(acp_call_mcp_json(94, "other", cat_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cat_p)) == "allow:allow-1")
+    let chk_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_check_module\",\"Arguments\":{\"slot_id\":\"Spec\"}}"
+    let chk_p = std.json.Value.parse(acp_call_mcp_json(95, "other", chk_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", chk_p)) == "allow:allow-1")
+    let cmt_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_commit_receipt\",\"Arguments\":{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"abc\",\"metrics_json\":\"{}\",\"verdict\":\"Ready\"}}"
+    let cmt_p = std.json.Value.parse(acp_call_mcp_json(96, "other", cmt_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmt_p)) == "allow:allow-1")
+    let .Ok((session, _)) = start_acp_session(cfg) else { std.test.fail_msg("start_acp_session failed"); return }
+    let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}")
+    let step = handle_acp_line(mut session, acp_call_mcp_json(97, "other", lease_env))
+    let resp_v = std.json.Value.parse(acp_step_send_line(step))?
+    assert(resp_v.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("allow-1"))
+}
+
+test "permission gate denies forged call_mcp_tool envelopes with foreign server, unknown tool, or extra keys" {
+    let cfg = acp_test_cfg("film/spec.blood")
+    let bad_srv = std.json.Value.parse(acp_call_mcp_json(100, "other", "{\"ServerName\":\"github\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_srv)) == "deny:deny-1")
+    let no_srv = std.json.Value.parse(acp_call_mcp_json(101, "other", "{\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", no_srv)) == "deny:deny-1")
+    let bad_tool = std.json.Value.parse(acp_call_mcp_json(102, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_delete_all\",\"Arguments\":{\"slot_id\":\"Spec\"}}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_tool)) == "deny:deny-1")
+    let pref_tool = std.json.Value.parse(acp_call_mcp_json(103, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"cutaway_whiteboard/board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", pref_tool)) == "deny:deny-1")
+    let extra_env_key = std.json.Value.parse(acp_call_mcp_json(104, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"},\"command\":\"rm -rf /\"}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", extra_env_key)) == "deny:deny-1")
+    let extra_arg = std.json.Value.parse(acp_call_mcp_json(105, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\",\"extra\":\"x\"}}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", extra_arg)) == "deny:deny-1")
+    let no_args = std.json.Value.parse(acp_call_mcp_json(106, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\"}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", no_args)) == "deny:deny-1")
+    let bad_args_type = std.json.Value.parse(acp_call_mcp_json(107, "other", "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":[]}"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_args_type)) == "deny:deny-1")
+    let title_fallback = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"name\":\"call_mcp_tool\",\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", title_fallback)) == "deny:deny-1")
+    let foreign_tc_srv = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"name\":\"call_mcp_tool\",\"kind\":\"other\",\"serverName\":\"github\",\"rawInput\":{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", foreign_tc_srv)) == "deny:deny-1")
+}
