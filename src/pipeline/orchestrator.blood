@@ -145,6 +145,7 @@ pub fn link_verified_binary(project_dir: str, demo_slug: str) -> Result<str, str
 /// the calling task; live runs (`run_pipeline`) fan out Wave 2 via `std.tasks.for_n_bounded`.
 pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfig, SlotPlan, str, u64) -> SlotResult, verify_step: (u64) -> Result<CriticAction, str>, verify_override: (str) -> Result<(), str>, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Fs, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
+    bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
     let plan = build_wave_plan(cfg.shots)?
     let state = new_state(plan, on_progress)
     if run_initial_waves(cfg, plan, mut state, run_slot, on_progress) is .Some(fail_out) { return .Ok(fail_out) }
@@ -154,6 +155,7 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 /// Executes all 4 waves against live harness drivers with bounded parallel Wave 2 fan-out.
 pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
+    bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
     let plan = build_wave_plan(cfg.shots)?
     let ver_cfg = default_config(cfg.project_dir, cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })

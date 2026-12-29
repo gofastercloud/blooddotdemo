@@ -149,3 +149,35 @@ test "RegisterAsset persists cas_assets rows idempotently" {
         assert cas_test_count(mut db, "SELECT byte_size FROM cas_assets")? == 42
     }
 }
+
+test "snapshot creates missing film directory cleanly and refuses non-directory paths" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cas-fresh-film")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = dir.join("fresh/film")?
+        let cas = dir.join("fresh/.cutaway/cas")?
+        let snap = match snapshot(film, cas) {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert snap.entries.len() == 0
+        assert std.sys.Fs.lstat(film)?.kind == std.sys.FileKind.Dir
+        assert is_clean(confine(film, snap, "spec.blood"))
+
+        // Symlinked film/ path fails closed.
+        let target = dir.join("outside")?
+        std.sys.Fs.make_dir_all(target)?
+        let sym_film = dir.join("sym_film")?
+        std.sys.Fs.symlink(target, sym_film)?
+        assert snapshot(sym_film, cas) is .Err(_)
+
+        // Regular file at film/ path fails closed.
+        let file_film = dir.join("file_film")?
+        std.sys.Fs.write_atomic(file_film, std.bytes.of_str("not a dir"))?
+        assert ensure_film_dir(file_film) is .Err(_)
+        assert snapshot(file_film, cas) is .Err(_)
+    }
+}

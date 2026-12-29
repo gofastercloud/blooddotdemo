@@ -78,9 +78,41 @@ pub fn register(cas_dir: str, src: str, ext: str) -> Result<CasAsset, str> needs
     put_bytes(cas_dir, data, ext)
 }
 
+/// Ensures `film_dir` exists as a real directory (not a symlink or regular file).
+/// Creates missing directories cleanly; fails closed on unsafe or non-directory paths.
+pub fn ensure_film_dir(film_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if film_dir.len() == 0 {
+        return .Err("unsafe entry in film/ before worker: empty path")
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(film_dir)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("unsafe entry in film/ before worker: ${film_dir}"),
+    }
+    if st is .Some(existing) {
+        if existing.kind != std.sys.FileKind.Dir {
+            return .Err("unsafe entry in film/ before worker: ${film_dir}")
+        }
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(film_dir)?
+        let created = std.sys.Fs.lstat(film_dir)?
+        if created.kind != std.sys.FileKind.Dir {
+            return .Err("unsafe entry in film/ before worker: ${film_dir}")
+        }
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create film directory: ${film_dir}"),
+    }
+}
+
 /// Captures every file under `film_dir` into CAS before a worker runs.
-/// Fails, and captures nothing, if `film/` already holds a symlink, unsafe extension or unreadable entry.
+/// Creates a missing `film/` directory cleanly on a fresh workspace; fails, and captures nothing,
+/// if `film/` is not a real directory or holds a symlink, unsafe extension or unreadable entry.
 pub fn snapshot(film_dir: str, cas_dir: str) -> Result<Snapshot, str> needs { std.sys.Fs } {
+    ensure_film_dir(film_dir)?
     let scan = scan_tree(film_dir)
     if scan.bad.len() > 0 {
         return .Err("unsafe entry in film/ before worker: ${scan.bad[0]}")

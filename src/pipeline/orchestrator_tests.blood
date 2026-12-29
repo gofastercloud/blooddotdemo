@@ -397,3 +397,36 @@ test "attach_live_receipt hydrates fresh whiteboard receipts and fails closed ot
         assert latest_receipt_id(sym_root, "Materials") is .Err(_)
     }
 }
+
+test "run_pipeline_with creates missing film directory on fresh workspace and refuses unsafe film path" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let project = "/fresh"
+        seed_target_bin(project, "demo_fresh")?
+        assert orch_path_absent("${project}/film")?
+        let cfg = default_orchestrator_config(project, "demo_fresh", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        assert out is .Ok(.Clean { .. })
+        assert std.sys.Fs.lstat("${project}/film")?.kind == std.sys.FileKind.Dir
+        assert bdd.board.snapshot("${project}/film", "${project}/.cutaway/cas") is .Ok(_)
+
+        // Symlinked film/ path fails closed before any wave runs.
+        let sym_proj = "/symproj"
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.make_dir_all(sym_proj)?
+        std.sys.Fs.symlink("/outside", "${sym_proj}/film")?
+        let sym_cfg = default_orchestrator_config(sym_proj, "demo_sym", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
+        assert run_pipeline_with(
+            sym_cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        ) is .Err(_)
+    }
+}
