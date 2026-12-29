@@ -333,9 +333,9 @@ priv fn make_link(link: str) -> Result<(), str> needs { std.sys.Fs } {
 /// Runs the validated argv in its work directory inside its own process group with a hard wall-clock
 /// timeout and bounded stdout/stderr capture. Kills and reaps the process group on every exit path.
 priv fn spawn_claude(run: ClaudeRun) -> Result<str, str> needs { std.sys.Clock, std.sys.Process } {
-    let child = std.sys.spawn_io(claude_command(run), claude_spawn_options()) catch {
-        _ => return .Err("cannot run claude"),
-    }
+    let cmd = claude_command(run)
+    let fallbacks = default_exec_fallbacks(cmd.program)
+    let child = spawn_with_fallback(cmd, claude_spawn_options(), "cannot run claude", fallbacks)?
     let deadline_ns = std.sys.Clock.now() + CLAUDE_TIMEOUT_NS
     let stdout_buf = std.bytes.Bytes.new()
     let stderr_buf = std.bytes.Bytes.new()
@@ -348,7 +348,7 @@ priv fn spawn_claude(run: ClaudeRun) -> Result<str, str> needs { std.sys.Clock, 
     let waited: Result<Option<std.sys.Exit>, str> = try {
         Result.Ok(std.sys.IoChild.wait_within(mut child, wait_ns)?)
     } catch {
-        _ => Result.Err("error waiting for claude"),
+        err => Result.Err(format_io_error("error waiting for claude", err)),
     }
     abort_live(move child)
     match move waited {
@@ -371,7 +371,7 @@ priv fn drain_claude_stdout(mut child: std.sys.IoChild, mut stdout_buf: std.byte
         if wait_ns == 0 { return .Err("claude timed out") }
         chunk.clear()
         let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
-            _ => return .Err("claude stdout read failed or timed out"),
+            err => return .Err(format_io_error("claude stdout read failed or timed out", err)),
         }
         if n == 0 { return .Ok(()) }
         let view = chunk.view_of()

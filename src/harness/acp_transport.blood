@@ -111,6 +111,72 @@ pub fn remaining_timeout_ns(deadline_ns: u64, now_ns: u64, cap_ns: u64) -> u64 {
     if rem < cap_ns { rem } else { cap_ns }
 }
 
+/// Formats a `std.sys.IoError` while preserving its OS error message and path or program.
+pub fn format_io_error(context: str, err: std.sys.IoError) -> str {
+    let msg = std.sys.IoKind.message(err.kind)
+    if err.path.len() > 0 {
+        "${context}: ${msg} (${err.path})"
+    } else {
+        "${context}: ${msg}"
+    }
+}
+
+/// Default absolute fallback locations when a known harness binary is missing from `PATH`.
+pub fn default_exec_fallbacks(program: str) -> Vec<str> {
+    let out = Vec.new()
+    if program == "agy" {
+        out.push("/opt/homebrew/bin/agy")
+        out.push("/usr/local/bin/agy")
+    } else if program == "claude" {
+        out.push("/opt/homebrew/bin/claude")
+        out.push("/usr/local/bin/claude")
+    }
+    out
+}
+
+/// Spawns `cmd` using native `PATH` lookup first; on `IoKind.NotFound` for a bare program name,
+/// retries `fallbacks` in order. Preserves real `std.sys.IoError` details on failure.
+pub fn spawn_with_fallback(cmd: std.sys.Command, opts: std.sys.SpawnOptions, context: str, fallbacks: [str]) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let first: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd.clone(), opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move first {
+        .Ok(child) => Result.Ok(child),
+        .Err(first_err) => {
+            if first_err.kind != std.sys.IoKind.NotFound || cmd.program.contains("/") {
+                return Result.Err(format_io_error(context, first_err))
+            }
+            retry_spawn_fallbacks(cmd, opts, context, fallbacks, first_err)
+        }
+    }
+}
+
+priv fn retry_spawn_fallbacks(cmd: std.sys.Command, opts: std.sys.SpawnOptions, context: str, fallbacks: [str], first_err: std.sys.IoError) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    for fb in fallbacks {
+        if !fb.starts_with("/") || has_ctrl_byte(fb) {
+            continue
+        }
+        let alt = cmd.clone()
+        alt.program = fb.clone()
+        let attempt: Result<std.sys.IoChild, std.sys.IoError> = try {
+            Result.Ok(std.sys.spawn_io(alt, opts)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move attempt {
+            .Ok(child) => return Result.Ok(child),
+            .Err(alt_err) => {
+                if alt_err.kind != std.sys.IoKind.NotFound {
+                    return Result.Err(format_io_error(context, alt_err))
+                }
+            }
+        }
+    }
+    Result.Err(format_io_error(context, first_err))
+}
+
 /// Spawn options for `agy acp`: piped stdio, non-detached, and its own process group.
 pub fn acp_spawn_options() -> std.sys.SpawnOptions {
     std.sys.SpawnOptions {
@@ -134,10 +200,12 @@ pub fn acp_command(work_dir: str, argv: Vec<str>) -> std.sys.Command {
 }
 
 /// Spawns `argv` inside `work_dir` in its own process group with piped stdin, stdout, and stderr.
+/// Uses `PATH` first, retries `/opt/homebrew/bin/agy` on `NotFound`, and preserves real OS errors.
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub fn spawn_acp(work_dir: str, argv: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
     let cmd = acp_command(work_dir, argv)
-    try { .Ok(std.sys.spawn_io(cmd, acp_spawn_options())?) } catch { _ => .Err("cannot spawn agy acp process") }
+    let fallbacks = default_exec_fallbacks(cmd.program)
+    spawn_with_fallback(cmd, acp_spawn_options(), "cannot spawn agy acp process", fallbacks)
 }
 
 /// Immediately closes all pipes, kills the child process group, and reaps without blocking.
@@ -176,7 +244,7 @@ priv fn finish_live(move child: std.sys.IoChild, move outcome: AcpOutcome) -> Re
     let waited: Result<Option<std.sys.Exit>, str> = try {
         Result.Ok(std.sys.IoChild.wait_within(mut child, ACP_EXIT_WAIT_NS)?)
     } catch {
-        _ => Result.Err("error while waiting for agy exit"),
+        err => Result.Err(format_io_error("error while waiting for agy exit", err)),
     }
     abort_live(move child)
     match move waited {
@@ -217,7 +285,7 @@ priv fn read_next_frame(mut child: std.sys.IoChild, mut reader: LineReader, dead
         let n = try {
             std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns)?
         } catch {
-            _ => return .Err("ACP stdout read failed or timed out"),
+            err => return .Err(format_io_error("ACP stdout read failed or timed out", err)),
         }
         if n == 0 {
             return if has_trailing(reader) { .Err("ACP stdout closed with truncated line") } else { .Err("ACP stdout closed before session completed") }
@@ -234,7 +302,7 @@ priv fn write_frame(mut child: std.sys.IoChild, payload: str) -> Result<(), str>
         std.sys.IoChild.write_all(mut child, std.bytes.of_str(frame))?
         .Ok(())
     } catch {
-        _ => .Err("ACP stdin write failed"),
+        err => .Err(format_io_error("ACP stdin write failed", err)),
     }
 }
 

@@ -231,3 +231,20 @@ test "run_worker refuses an invalid run before staging or spawning anything" {
         assert !std.sys.Fs.exists("${work}/.claude")?
     }
 }
+
+test "run_worker preserves real std.sys.spawn_io error details when process spawning is denied" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Process.Test } {
+        let dir = std.test.TempDir.with_prefix("claude-denied")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let film = "${dir.path()}/film"
+        let work = "${dir.path()}/work"
+        let cas = "${dir.path()}/cas"
+        std.sys.Fs.make_dir_all(film.clone())?
+        std.sys.Fs.make_dir_all(cas.clone())?
+        std.sys.Fs.make_dir_all(work.clone())?
+        let d = cd_lease(DriverKind.Claude, film, cas)
+        let res = cd_text(run_worker(d, work, "brief", default_tools()))
+        assert res.contains("ERR:cannot run claude:")
+        assert res.contains("Permission denied")
+    }
+}

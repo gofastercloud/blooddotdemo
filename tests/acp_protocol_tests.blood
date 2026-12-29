@@ -349,3 +349,82 @@ test "decide_permission_fs refuses symlink argv operands on execute" {
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", sym_rel)) == "deny:deny-1")
     }
 }
+
+priv fn mk_exec_file(path: str, mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n"))?
+}
+
+priv fn spawn_err_text(move r: Result<std.sys.IoChild, str>) -> str needs { std.sys.Process } {
+    match move r {
+        .Ok(child) => {
+            abort_live(move child)
+            "OK"
+        }
+        .Err(why) => why.clone(),
+    }
+}
+
+test "format_io_error and default_exec_fallbacks preserve real OS error details and Homebrew paths" {
+    let nf = std.sys.IoError { kind: .NotFound, path: "/opt/homebrew/bin/agy" }
+    assert(format_io_error("cannot spawn agy acp process", nf) == "cannot spawn agy acp process: No such file or directory (/opt/homebrew/bin/agy)")
+    let denied = std.sys.IoError { kind: .Denied, path: "" }
+    assert(format_io_error("cannot spawn agy acp process", denied) == "cannot spawn agy acp process: Permission denied")
+    let agy_fb = default_exec_fallbacks("agy")
+    assert(agy_fb.len() == 2)
+    assert(agy_fb[0] == "/opt/homebrew/bin/agy")
+    assert(agy_fb[1] == "/usr/local/bin/agy")
+    let claude_fb = default_exec_fallbacks("claude")
+    assert(claude_fb.len() == 2)
+    assert(claude_fb[0] == "/opt/homebrew/bin/claude")
+    assert(default_exec_fallbacks("other").len() == 0)
+}
+
+test "spawn_with_fallback retries absolute fallbacks on NotFound, follows symlinks, and reports real errors" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("acp-fallback")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let real_bin = "${dir.path()}/real-bin"
+        let sym_bin = "${dir.path()}/sym-bin"
+        let nonexec_bin = "${dir.path()}/nonexec-bin"
+        mk_exec_file(real_bin, 0o755)?
+        std.sys.Fs.symlink(real_bin, sym_bin)?
+        mk_exec_file(nonexec_bin, 0o644)?
+        let argv = Vec.new()
+        argv.push("cutaway-nonexistent-agy-328")
+        argv.push("acp")
+        let cmd = acp_command(dir.path().clone(), argv)
+        let opts = acp_spawn_options()
+        assert(spawn_err_text(spawn_with_fallback(cmd.clone(), opts, "cannot spawn agy acp process", ["${dir.path()}/missing", sym_bin.clone()])) == "OK")
+        let nonexec_err = spawn_err_text(spawn_with_fallback(cmd.clone(), opts, "cannot spawn agy acp process", [nonexec_bin.clone()]))
+        assert(nonexec_err.contains("Permission denied"))
+        assert(nonexec_err.contains(nonexec_bin))
+        let miss_err = spawn_err_text(spawn_with_fallback(cmd.clone(), opts, "cannot spawn agy acp process", ["rel/agy", "${dir.path()}/missing"]))
+        assert(miss_err.contains("No such file or directory"))
+        assert(miss_err.contains("cutaway-nonexistent-agy-328"))
+        let abs_cmd = acp_command(dir.path().clone(), ["${dir.path()}/no-such-abs"])
+        let abs_err = spawn_err_text(spawn_with_fallback(abs_cmd, opts, "cannot spawn agy acp process", [sym_bin]))
+        assert(abs_err.contains("No such file or directory"))
+        assert(abs_err.contains("${dir.path()}/no-such-abs"))
+    }
+}
+
+test "spawn_acp preserves real std.sys.spawn_io error details instead of swallowing them" {
+    let missing = "/nonexistent-cutaway-test/agy"
+    let argv = Vec.new()
+    argv.push(missing.clone())
+    argv.push("acp")
+    let nf_msg = provide { std.sys.Host } {
+        spawn_err_text(spawn_acp("/tmp", argv.clone()))
+    }
+    assert(nf_msg.contains("cannot spawn agy acp process:"))
+    assert(nf_msg.contains("No such file or directory"))
+    assert(nf_msg.contains(missing))
+    let denied_msg = provide { std.sys.Process.Test } {
+        spawn_err_text(spawn_acp("/tmp", argv))
+    }
+    assert(denied_msg.contains("cannot spawn agy acp process:"))
+    assert(denied_msg.contains("Permission denied"))
+    assert(denied_msg.contains(missing))
+}
