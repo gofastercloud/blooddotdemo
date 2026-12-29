@@ -120,16 +120,43 @@ test "preview collects repeated --set pairs and the save switch" {
 test "preview rejects a --set without key=value and an unknown mode" {
     assert args_error(["preview", "--set", "exposure"]) == "--set needs key=value, got 'exposure'"
     assert args_error(["preview", "--set", "=1"]) == "--set needs key=value, got '=1'"
-    assert args_error(["preview", "--mode", "video"]) == "--mode must be one of interactive|draft|sheet, got 'video'"
+    assert args_error(["preview", "--mode", "video"]) == "--mode must be one of interactive|keyframes|draft|sheet, got 'video'"
+}
+
+test "preview defaults and keyframes flags match SPEC" {
+    let def = parse(["preview"])?
+    assert def.mode == "interactive"
+    assert def.spp == 8
+    assert def.size == "640x360"
+    let kf = parse(["preview", "--mode", "keyframes", "--spp", "12", "--size", "1280x720"])?
+    assert kf.mode == "keyframes"
+    assert kf.spp == 12
+    assert kf.size == "1280x720"
+    let inline = parse(["preview", "--mode=keyframes", "--spp=4", "--size=320x180"])?
+    assert inline.mode == "keyframes"
+    assert inline.spp == 4
+    assert inline.size == "320x180"
+}
+
+test "preview rejects zero spp and invalid size" {
+    assert args_error(["preview", "--spp", "0"]) == "--spp needs a whole number, got '0'"
+    assert args_error(["preview", "--size", "640"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got '640'"
+    assert args_error(["preview", "--size", "0x360"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got '0x360'"
+    assert args_error(["preview", "--size", "640x0"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got '640x0'"
+    assert args_error(["preview", "--size", "640x360x2"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got '640x360x2'"
+    assert args_error(["preview", "--size", "axb"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got 'axb'"
+    assert args_error(["preview", "--size", "x360"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got 'x360'"
+    assert args_error(["preview", "--size", "640x"]) == "--size needs WIDTHxHEIGHT with positive whole numbers, got '640x'"
 }
 
 test "demo.toml values populate a build invocation" {
-    let text = "[project]\nname = \"wasmshark_demo\"\nprompt = \"Launch\"\nwebapp_url = \"http://127.0.0.1:4173\"\nduration_s = 24\n\n[harness]\ndriver = \"claude\"\nconcurrency = 3\n\n[render]\npreset = \"master\"\nspp = 32\nbounces = 4\ndenoise = \"builtin\"\n"
+    let text = "[project]\nname = \"wasmshark_demo\"\nprompt = \"Launch\"\nwebapp_url = \"http://127.0.0.1:4173\"\nstart_cmd = \"npm run dev\"\nduration_s = 24\n\n[harness]\ndriver = \"claude\"\nconcurrency = 3\n\n[render]\npreset = \"master\"\nspp = 32\nbounces = 4\ndenoise = \"builtin\"\n"
     let inv = parse_demo_toml(text)?
     assert inv.command is .Build
     assert inv.name == "wasmshark_demo"
     assert inv.prompt == "Launch"
     assert inv.url == "http://127.0.0.1:4173"
+    assert inv.start_cmd == "npm run dev"
     assert inv.duration_s == 24
     assert inv.harness == "claude"
     assert inv.concurrency == 3
@@ -141,6 +168,7 @@ test "demo.toml values populate a build invocation" {
 
 test "demo.toml missing sections fall back to SPEC defaults" {
     let inv = parse_demo_toml("[project]\nname = \"x\"\n")?
+    assert inv.start_cmd == ""
     assert inv.harness == "agy"
     assert inv.concurrency == 4
     assert inv.duration_s == 30

@@ -143,3 +143,14 @@ test "dirs_on_path keeps non-empty entries in order" {
     assert dirs[2] == "/Users/dave/.local/bin"
     assert dirs_on_path("").len() == 0
 }
+
+test "probe_command applies a 10s timeout and captures stdout only" {
+    let cmd = probe_command("sw_vers", "-productVersion")
+    assert cmd.program == "sw_vers"
+    assert cmd.args.len() == 1
+    assert cmd.args[0] == "-productVersion"
+    assert cmd.stdout is .Capture
+    assert cmd.stderr is .Null
+    assert cmd.timeout_ns == PROBE_TIMEOUT_NS
+    assert cmd.timeout_ns == 10000000000
+}

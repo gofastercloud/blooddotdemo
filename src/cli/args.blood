@@ -1,12 +1,11 @@
-/// `bdd` command-line and `demo.toml` parser (SPEC.md §9): subcommands, typed options, validation.
+/// `bdd` command-line argument parser (SPEC.md §9): subcommands, typed options and validation.
 ///
-/// Pure by design: every entry point takes its input as a value (`argv`, or the text of a
-/// `demo.toml`), so the parser needs no `std.sys.Env`, `std.sys.Fs` or clock. `main` supplies
-/// `std.os.args()` and the file contents.
+/// Pure by design: every entry point takes its input as a value (`argv`), so the parser needs no
+/// `std.sys.Env`, `std.sys.Fs` or clock. `main` supplies `std.os.args()`. `demo.toml` parsing
+/// lives in `src/cli/config.blood`.
 namespace bdd.cli
 
 /// The `bdd` subcommands.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub enum Command {
     Doctor
     Build
@@ -17,11 +16,11 @@ pub enum Command {
 
 /// Every option `bdd` understands, normalised into one record. Fields a subcommand does not
 /// use keep their defaults from `defaults`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub struct Invocation {
     pub command: Command
     pub prompt: str
     pub url: str
+    pub start_cmd: str
     pub name: str
     pub duration_s: u64
     pub harness: str
@@ -31,6 +30,7 @@ pub struct Invocation {
     pub concurrency: u64
     pub mode: str
     pub shot: str
+    pub size: str
     pub sets: Vec<str>
     pub save_params: bool
     pub output: str
@@ -44,7 +44,6 @@ pub struct Invocation {
 }
 
 /// Why an argument vector or `demo.toml` was rejected. `message` renders each case for the user.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub enum ArgError {
     MissingCommand
     UnknownCommand { word: str }
@@ -55,6 +54,7 @@ pub enum ArgError {
     BadChoice { flag: str, value: str, allowed: str }
     BadNumber { flag: str, value: str }
     BadSet { value: str }
+    BadSize { value: str }
     UnexpectedArg { arg: str }
     BadToml { line: u64, col: u64, reason: str }
     BadConfig { key: str, reason: str }
@@ -62,7 +62,6 @@ pub enum ArgError {
 }
 
 /// Renders an `ArgError` as one line of user-facing text.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn message(e: ArgError) -> str {
     match e {
         .MissingCommand => "no subcommand given; expected doctor, build, preview, render or mcp-board",
@@ -74,6 +73,7 @@ pub fn message(e: ArgError) -> str {
         .BadChoice { flag, value, allowed } => "${flag} must be one of ${allowed}, got '${value}'",
         .BadNumber { flag, value } => "${flag} needs a whole number, got '${value}'",
         .BadSet { value } => "--set needs key=value, got '${value}'",
+        .BadSize { value } => "--size needs WIDTHxHEIGHT with positive whole numbers, got '${value}'",
         .UnexpectedArg { arg } => "unexpected argument '${arg}'",
         .BadToml { line, col, reason } => "demo.toml line ${line}, column ${col}: ${reason}",
         .BadConfig { key, reason } => "demo.toml key '${key}': ${reason}",
@@ -82,7 +82,6 @@ pub fn message(e: ArgError) -> str {
 }
 
 /// Parses `argv` (without the program name) into an `Invocation`, or returns the reason it failed.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn parse_result(argv: [str]) -> Result<Invocation, ArgError> {
     try {
         .Ok(parse(argv)?)
@@ -92,7 +91,6 @@ pub fn parse_result(argv: [str]) -> Result<Invocation, ArgError> {
 }
 
 /// Parses `argv` (without the program name). Fails with `ArgError` on any rejected input.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn parse(argv: [str]) -> Invocation fails { ArgError } {
     if argv.len() == 0 {
         fail .MissingCommand
@@ -126,40 +124,7 @@ pub fn parse(argv: [str]) -> Invocation fails { ArgError } {
     validate(move inv)?
 }
 
-/// `parse_demo_toml` as a `Result`, for callers that branch on the error.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-pub fn parse_demo_toml_result(text: str) -> Result<Invocation, ArgError> {
-    try {
-        .Ok(parse_demo_toml(text)?)
-    } catch {
-        e => .Err(e),
-    }
-}
-
-/// Parses the text of a `demo.toml` into an `Invocation` for `build`-time defaults.
-/// Only the keys below are read; unknown keys are ignored so the schema can grow.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-pub fn parse_demo_toml(text: str) -> Invocation fails { ArgError } {
-    let doc = toml_document(text)?
-    let project = doc.get_table("project") ?? empty_table()
-    let harness = doc.get_table("harness") ?? empty_table()
-    let render = doc.get_table("render") ?? empty_table()
-    let inv = defaults(.Build)
-    inv.name = project.get_str("name") ?? inv.name
-    inv.prompt = project.get_str("prompt") ?? ""
-    inv.url = project.get_str("webapp_url") ?? ""
-    inv.duration_s = positive(project, "project", "duration_s", 30)?
-    inv.harness = harness.get_str("driver") ?? inv.harness
-    inv.concurrency = positive(harness, "harness", "concurrency", 4)?
-    inv.preset = render.get_str("preset") ?? inv.preset
-    inv.spp = positive(render, "render", "spp", 64)?
-    inv.bounces = positive(render, "render", "bounces", 8)?
-    inv.denoise = render.get_str("denoise") ?? inv.denoise
-    validate_config(move inv)?
-}
-
 /// Maps a subcommand word to its `Command`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn command_named(word: str) -> Command fails { ArgError } {
     if word == "doctor" {
         return .Doctor
@@ -180,12 +145,13 @@ fn command_named(word: str) -> Command fails { ArgError } {
 }
 
 /// Returns the defaults SPEC.md §9 gives each subcommand.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-fn defaults(move command: Command) -> Invocation {
+pub fn defaults(move command: Command) -> Invocation {
+    let default_spp: u64 = if command is .Preview { 8 } else { 64 }
     Invocation {
         command: command,
         prompt: "",
         url: "",
+        start_cmd: "",
         name: "",
         duration_s: 30,
         harness: "agy",
@@ -195,11 +161,12 @@ fn defaults(move command: Command) -> Invocation {
         concurrency: 4,
         mode: "interactive",
         shot: "",
+        size: "640x360",
         sets: Vec.new(),
         save_params: false,
         output: "",
         preset: "print",
-        spp: 64,
+        spp: default_spp,
         bounces: 8,
         denoise: "oidn",
         from_frame: 0,
@@ -209,27 +176,23 @@ fn defaults(move command: Command) -> Invocation {
 }
 
 /// Returns the flag name of `tok`, dropping any `=value` suffix.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn flag_name(tok: str) -> str {
     tok.split("=")[0].clone()
 }
 
 /// Returns the text after the first `=` in `tok`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn flag_value(tok: str) -> str {
     let parts = tok.splitn("=", 2)
     parts[1].clone()
 }
 
 /// Flags that take no value. A switch may still take an explicit `=true|false` state.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn is_switch(flag: str) -> bool {
     flag == "--draft-audio" || flag == "--save-params"
 }
 
 /// Turns the inline value of a switch (`--draft-audio=false`) into `"true"` or `"false"`.
 /// Anything else, including an empty value, is rejected rather than silently read as on.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn switch_state(flag: str, value: str) -> str fails { ArgError } {
     if value == "true" || value == "1" || value == "yes" || value == "on" {
         return "true"
@@ -241,11 +204,10 @@ fn switch_state(flag: str, value: str) -> str fails { ArgError } {
 }
 
 /// Flags that belong to `command`. Used to reject options a subcommand does not accept.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn accepts(command: Command, flag: str) -> bool {
     match command {
         .Build => build_flag(flag),
-        .Preview => flag == "--mode" || flag == "--shot" || flag == "--set" || flag == "--save-params",
+        .Preview => flag == "--mode" || flag == "--shot" || flag == "--spp" || flag == "--size" || flag == "--set" || flag == "--save-params",
         .Render => flag == "--preset" || flag == "--spp" || flag == "--bounces" || flag == "--denoise" || flag == "--from" || flag == "--to",
         .Doctor => false,
         .McpBoard => false,
@@ -253,19 +215,16 @@ fn accepts(command: Command, flag: str) -> bool {
 }
 
 /// True when some subcommand accepts `flag`, so an unrecognised option reports `UnknownFlag`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn known_flag(flag: str) -> bool {
     accepts(.Build, flag) || accepts(.Preview, flag) || accepts(.Render, flag)
 }
 
 /// The option set of `bdd build`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn build_flag(flag: str) -> bool {
     flag == "--prompt" || flag == "--url" || flag == "--name" || flag == "--duration" || flag == "--harness" || flag == "--cdp-url" || flag == "--storage-state" || flag == "--draft-audio" || flag == "--concurrency"
 }
 
 /// Applies one `--flag value` pair. Rejects flags that the subcommand does not accept.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgError } {
     if !known_flag(flag) {
         fail .UnknownFlag { flag: flag.clone() }
@@ -284,6 +243,7 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
     if flag == "--concurrency" { inv.concurrency = count(flag, value)? }
     if flag == "--mode" { inv.mode = value.clone() }
     if flag == "--shot" { inv.shot = value.clone() }
+    if flag == "--size" { inv.size = frame_size(value)? }
     if flag == "--set" { inv.sets.push(key_value(value)?) }
     if flag == "--save-params" { inv.save_params = value == "true" }
     if flag == "--preset" { inv.preset = value.clone() }
@@ -299,7 +259,6 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
 }
 
 /// Handles a bare word. Only `render` takes a positional output path (`dist/<name>.mp4`).
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn positional(move inv: Invocation, tok: str) -> Invocation fails { ArgError } {
     if inv.command is .Render && inv.output == "" {
         inv.output = tok.clone()
@@ -309,7 +268,6 @@ fn positional(move inv: Invocation, tok: str) -> Invocation fails { ArgError } {
 }
 
 /// Checks cross-field rules once every option has been read.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn validate(move inv: Invocation) -> Invocation fails { ArgError } {
     if inv.command is .Build {
         if inv.prompt == "" {
@@ -318,15 +276,16 @@ fn validate(move inv: Invocation) -> Invocation fails { ArgError } {
         if inv.url == "" {
             fail .MissingRequired { flag: "--url", command: "build" }
         }
-    }
-    if inv.command is .Build {
         choice("--harness", inv.harness, "agy|claude")?
         if inv.concurrency == 0 {
             fail .BadNumber { flag: "--concurrency", value: "0" }
         }
     }
     if inv.command is .Preview {
-        choice("--mode", inv.mode, "interactive|draft|sheet")?
+        choice("--mode", inv.mode, "interactive|keyframes|draft|sheet")?
+        if inv.spp == 0 {
+            fail .BadNumber { flag: "--spp", value: "0" }
+        }
     }
     if inv.command is .Render {
         choice("--preset", inv.preset, "print|master|social-x|prores")?
@@ -346,7 +305,6 @@ fn validate(move inv: Invocation) -> Invocation fails { ArgError } {
 }
 
 /// Fails with `BadChoice` unless `value` is one of the `|`-separated `allowed` words.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn choice(flag: str, value: str, allowed: str) -> () fails { ArgError } {
     let words = allowed.split("|")
     if !words.contains(value) {
@@ -355,14 +313,12 @@ fn choice(flag: str, value: str, allowed: str) -> () fails { ArgError } {
 }
 
 /// Parses a positive decimal count such as `--spp 64`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn count(flag: str, value: str) -> u64 fails { ArgError } {
     digits(flag, value, value)?
 }
 
 /// Parses `body` as a whole number. `original` is the token the user typed, so a rejection
 /// reports what was typed rather than the part left after stripping a suffix or prefix.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn digits(flag: str, original: str, body: str) -> u64 fails { ArgError } {
     std.num.parse_u64(body) catch {
         _ => fail .BadNumber { flag: flag.clone(), value: original.clone() },
@@ -370,7 +326,6 @@ fn digits(flag: str, original: str, body: str) -> u64 fails { ArgError } {
 }
 
 /// Parses `30` or `30s` into whole seconds. Only one trailing `s` is stripped, so `1s0s` fails.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn duration_seconds(flag: str, value: str) -> u64 fails { ArgError } {
     if value.ends_with("s") {
         return digits(flag, value, value[0..value.len() - 1].clone())?
@@ -379,7 +334,6 @@ fn duration_seconds(flag: str, value: str) -> u64 fails { ArgError } {
 }
 
 /// Parses a frame number written as `120` or `f120`. Only one leading `f` is stripped, so `f1f2` fails.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn frame_index(flag: str, value: str) -> u64 fails { ArgError } {
     if value.starts_with("f") {
         return digits(flag, value, value[1..value.len()].clone())?
@@ -387,8 +341,25 @@ fn frame_index(flag: str, value: str) -> u64 fails { ArgError } {
     digits(flag, value, value)?
 }
 
+/// Validates `--size WIDTHxHEIGHT` where both dimensions are positive whole numbers.
+fn frame_size(value: str) -> str fails { ArgError } {
+    let parts = value.split("x")
+    if parts.len() != 2 {
+        fail .BadSize { value: value.clone() }
+    }
+    let w = std.num.parse_u64(parts[0]) catch {
+        _ => fail .BadSize { value: value.clone() },
+    }
+    let h = std.num.parse_u64(parts[1]) catch {
+        _ => fail .BadSize { value: value.clone() },
+    }
+    if w == 0 || h == 0 {
+        fail .BadSize { value: value.clone() }
+    }
+    value.clone()
+}
+
 /// Splits `--set key=value` and rejects an empty key or a missing `=`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn key_value(value: str) -> str fails { ArgError } {
     if !value.contains("=") || value.starts_with("=") {
         fail .BadSet { value: value.clone() }
@@ -397,7 +368,6 @@ fn key_value(value: str) -> str fails { ArgError } {
 }
 
 /// Human name of a subcommand, for error text.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn command_label(command: Command) -> str {
     match command {
         .Doctor => "doctor",
@@ -406,47 +376,4 @@ fn command_label(command: Command) -> str {
         .Render => "render",
         .McpBoard => "mcp-board",
     }
-}
-
-/// Parses `text` as TOML, converting a syntax error into `BadToml`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-fn toml_document(text: str) -> toml.Value fails { ArgError } {
-    toml.parse(text) catch {
-        e => fail .BadToml { line: e.line, col: e.col, reason: e.msg.clone() },
-    }
-}
-
-/// An empty table, standing in for a missing `demo.toml` section.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-fn empty_table() -> toml.Value {
-    toml.Value.Table { entries: Vec.new() }
-}
-
-/// Reads a positive integer key, falling back to `fallback` when absent.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-fn positive(table: toml.Value, section: str, key: str, fallback: u64) -> u64 fails { ArgError } {
-    match table.get_int(key) {
-        .None => fallback,
-        .Some(n) => {
-            if n <= 0 {
-                fail .BadConfig { key: "${section}.${key}", reason: "must be a positive integer" }
-            }
-            n.to_u64()
-        }
-    }
-}
-
-/// Checks the enumerated `demo.toml` values and returns the config unchanged.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
-fn validate_config(move inv: Invocation) -> Invocation fails { ArgError } {
-    if inv.harness != "agy" && inv.harness != "claude" {
-        fail .BadConfig { key: "harness.driver", reason: "must be agy or claude" }
-    }
-    if inv.preset != "print" && inv.preset != "master" && inv.preset != "social-x" && inv.preset != "prores" {
-        fail .BadConfig { key: "render.preset", reason: "must be print, master, social-x or prores" }
-    }
-    if inv.denoise != "oidn" && inv.denoise != "builtin" {
-        fail .BadConfig { key: "render.denoise", reason: "must be oidn or builtin" }
-    }
-    inv
 }

@@ -1,0 +1,73 @@
+/// `demo.toml` configuration parser (SPEC.md §7.1, §9.2): populates `build`-time defaults from a
+/// TOML document string. Pure by design: takes the file text as a value so tests need no filesystem.
+namespace bdd.cli
+
+/// `parse_demo_toml` as a `Result`, for callers that branch on the error.
+pub fn parse_demo_toml_result(text: str) -> Result<Invocation, ArgError> {
+    try {
+        .Ok(parse_demo_toml(text)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Parses the text of a `demo.toml` into an `Invocation` for `build`-time defaults.
+/// Only the keys below are read; unknown keys are ignored so the schema can grow.
+pub fn parse_demo_toml(text: str) -> Invocation fails { ArgError } {
+    let doc = toml_document(text)?
+    let project = doc.get_table("project") ?? empty_table()
+    let harness = doc.get_table("harness") ?? empty_table()
+    let render = doc.get_table("render") ?? empty_table()
+    let inv = defaults(.Build)
+    inv.name = project.get_str("name") ?? inv.name
+    inv.prompt = project.get_str("prompt") ?? ""
+    inv.url = project.get_str("webapp_url") ?? ""
+    inv.start_cmd = project.get_str("start_cmd") ?? ""
+    inv.duration_s = positive(project, "project", "duration_s", 30)?
+    inv.harness = harness.get_str("driver") ?? inv.harness
+    inv.concurrency = positive(harness, "harness", "concurrency", 4)?
+    inv.preset = render.get_str("preset") ?? inv.preset
+    inv.spp = positive(render, "render", "spp", 64)?
+    inv.bounces = positive(render, "render", "bounces", 8)?
+    inv.denoise = render.get_str("denoise") ?? inv.denoise
+    validate_config(move inv)?
+}
+
+/// Parses `text` as TOML, converting a syntax error into `BadToml`.
+fn toml_document(text: str) -> toml.Value fails { ArgError } {
+    toml.parse(text) catch {
+        e => fail .BadToml { line: e.line, col: e.col, reason: e.msg.clone() },
+    }
+}
+
+/// An empty table, standing in for a missing `demo.toml` section.
+fn empty_table() -> toml.Value {
+    toml.Value.Table { entries: Vec.new() }
+}
+
+/// Reads a positive integer key, falling back to `fallback` when absent.
+fn positive(table: toml.Value, section: str, key: str, fallback: u64) -> u64 fails { ArgError } {
+    match table.get_int(key) {
+        .None => fallback,
+        .Some(n) => {
+            if n <= 0 {
+                fail .BadConfig { key: "${section}.${key}", reason: "must be a positive integer" }
+            }
+            n.to_u64()
+        }
+    }
+}
+
+/// Checks the enumerated `demo.toml` values and returns the config unchanged.
+fn validate_config(move inv: Invocation) -> Invocation fails { ArgError } {
+    if inv.harness != "agy" && inv.harness != "claude" {
+        fail .BadConfig { key: "harness.driver", reason: "must be agy or claude" }
+    }
+    if inv.preset != "print" && inv.preset != "master" && inv.preset != "social-x" && inv.preset != "prores" {
+        fail .BadConfig { key: "render.preset", reason: "must be print, master, social-x or prores" }
+    }
+    if inv.denoise != "oidn" && inv.denoise != "builtin" {
+        fail .BadConfig { key: "render.denoise", reason: "must be oidn or builtin" }
+    }
+    inv
+}

@@ -6,7 +6,6 @@
 namespace bdd.cli
 
 /// What the host looks like. Empty strings and `false` mean "not found".
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub struct HostFacts {
     pub macos_version: str
     pub arch: str
@@ -23,7 +22,6 @@ pub struct HostFacts {
 }
 
 /// One preflight line: what was checked, whether it passed, and the evidence.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub struct DoctorCheck {
     pub name: str
     pub ok: bool
@@ -31,12 +29,13 @@ pub struct DoctorCheck {
 }
 
 /// The Bloodshot toolchain directory name that SPEC.md §3.1 pins (`blood-0.0.23-<sha9>`).
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub const BLOODSHOT_TOOLCHAIN_DIR: str = "blood-0.0.23-f3fc22cb0"
+
+/// Wall-clock timeout applied to every `doctor` host probe subprocess (10 seconds).
+pub const PROBE_TIMEOUT_NS: u64 = 10000000000
 
 /// Gathers the host facts. The only function in this module that reads the environment,
 /// the filesystem or runs child processes.
-// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
 pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? ""
     let path_var = std.sys.Env.var("PATH") ?? ""
@@ -64,7 +63,6 @@ pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 }
 
 /// Judges `facts` against every SPEC §9.1 requirement, in the order the report prints them.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
     let out = Vec.new()
     out.push(DoctorCheck { name: "macOS 15+ arm64", ok: macos_ok(f.macos_version, f.arch), detail: "macOS ${f.macos_version} on ${f.arch}" })
@@ -81,7 +79,6 @@ pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
 }
 
 /// True when every check passed.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn all_passed(checks: Vec<DoctorCheck>) -> bool {
     for c in checks {
         if !c.ok {
@@ -92,7 +89,6 @@ pub fn all_passed(checks: Vec<DoctorCheck>) -> bool {
 }
 
 /// Renders the report: one line per check, then a summary line.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn render(checks: Vec<DoctorCheck>) -> str {
     let total = checks.len()
     let passed: u64 = 0
@@ -109,7 +105,6 @@ pub fn render(checks: Vec<DoctorCheck>) -> str {
 }
 
 /// Runs the preflight, prints the report to stdout and returns the process exit status.
-// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
 pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let checks = evaluate(probe())
     let ok = all_passed(checks.clone())
@@ -121,13 +116,11 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Std
 }
 
 /// macOS major version is 15 or later and the CPU is Apple silicon.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn macos_ok(version: str, arch: str) -> bool {
     major_of(version) >= 15 && arch == "arm64"
 }
 
 /// The leading integer of a dotted version, such as `15` for `15.2.1`; 0 when unreadable.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn major_of(version: str) -> u64 {
     let head = version.split(".")[0]
     std.num.parse_u64(head.trim()) catch {
@@ -136,13 +129,11 @@ pub fn major_of(version: str) -> u64 {
 }
 
 /// Clang 16 is the oldest compiler that accepts `-std=c23`.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn clang_ok(version: str) -> bool {
     version != "" && major_of(version) >= 16
 }
 
 /// Pulls the `X.Y.Z` token that follows `version` in `clang --version` output; "" when absent.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn clang_version_from(output: str) -> str {
     let words = output.split_whitespace()
     let i: u64 = 0
@@ -157,37 +148,38 @@ pub fn clang_version_from(output: str) -> str {
 
 /// True when a Metal 3 or Metal 4 device appears in `system_profiler SPDisplaysDataType` output.
 /// MetalRT needs Metal 3+ ray tracing.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn metal_ray_tracing(output: str) -> bool {
     output.contains("Metal Support: Metal 3") || output.contains("Metal Support: Metal 4")
 }
 
 /// The non-empty entries of a `PATH`-style variable, in order.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 pub fn dirs_on_path(path_var: str) -> Vec<str> {
-    let dirs = Vec.new()
-    for d in path_var.split(":") {
-        if d != "" {
-            dirs.push(d.clone())
-        }
-    }
-    dirs
+    std.path.split_paths(path_var)
+}
+
+/// Builds the timed command used for a `doctor` host probe.
+pub fn probe_command(program: str, arg: str) -> std.sys.Command {
+    let argv = Vec.new()
+    argv.push(program.clone())
+    argv.push(arg.clone())
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = PROBE_TIMEOUT_NS
+    cmd
 }
 
 /// `detail` for a boolean check: `yes` when found, `no` otherwise.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn found(ok: bool, yes: str, no: str) -> str {
     if ok { yes.clone() } else { no.clone() }
 }
 
 /// `detail` for a text check: `yes` when `value` is non-empty, `no` otherwise.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn found_text(value: str, yes: str, no: str) -> str {
     if value != "" { yes.clone() } else { no.clone() }
 }
 
 /// Names which harness is available, or that neither is.
-// bandage-ignore-next-line test-only-definition -- Wave 0 scaffold: no production caller until bdd main wires the CLI (SPEC 9.1); exercised by src/cli tests
 fn harness_detail(agy: bool, claude: bool) -> str {
     if agy && claude {
         "agy and claude on PATH"
@@ -201,7 +193,6 @@ fn harness_detail(agy: bool, claude: bool) -> str {
 }
 
 /// True when `path` exists. A filesystem error counts as absent.
-// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
 fn exists_at(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch {
         _ => false,
@@ -209,7 +200,6 @@ fn exists_at(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// True when `name` exists in any `PATH` directory.
-// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
 fn on_path(path_var: str, name: str) -> bool needs { std.sys.Fs } {
     for d in dirs_on_path(path_var) {
         if exists_at("${d}/${name}") {
@@ -219,17 +209,10 @@ fn on_path(path_var: str, name: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Runs `argv` and returns its standard output, or `.None` if it could not be run or failed.
-// bandage-ignore-next-line unused-function -- Wave 0 scaffold: no production caller until bdd main wires the doctor probe (SPEC 9.1)
+/// Runs `argv` with a 10 s timeout and returns stdout, or `.None` if it failed or timed out.
 fn run_stdout(program: str, arg: str) -> Option<str> needs { std.sys.Process } {
     try {
-        let argv = Vec.new()
-        argv.push(program.clone())
-        argv.push(arg.clone())
-        let cmd = std.sys.argv_command(argv)
-        cmd.stdout = std.sys.Stream.Capture
-        cmd.stderr = std.sys.Stream.Null
-        let out = std.sys.Process.run(cmd)?
+        let out = std.sys.Process.run(probe_command(program, arg))?
         .Some(out.stdout.clone())
     } catch {
         _ => .None,
