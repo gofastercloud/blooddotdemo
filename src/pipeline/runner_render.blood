@@ -1,13 +1,13 @@
-/// `bdd render` MetalRT + OIDN 2.5.1 + 16-bit deep AgX + AVAssetWriter launcher, mandatory
-/// `bloodshot qa` gate, and `.bdd/render-receipt.json` writer (SPEC.md §9.4).
+/// `cutaway render` MetalRT + OIDN 2.5.1 + 16-bit deep AgX + AVAssetWriter launcher, mandatory
+/// `bloodshot qa` gate, and `.cutaway/render-receipt.json` writer (SPEC.md §9.4).
 ///
 /// Renders use streaming output capture so verbose exit-0 progress logs past 64 KiB never fail
 /// the render, and streaming chunked SHA-256 so deliverables larger than 256 MiB hash cleanly.
 namespace bdd.pipeline
 
-/// Delivery presets supported by `bdd render --preset`.
+/// Delivery presets supported by `cutaway render --preset`.
 pub enum RenderPreset { Print, Master, SocialX, Prores }
-/// Denoising backends supported by `bdd render --denoise`.
+/// Denoising backends supported by `cutaway render --denoise`.
 pub enum DenoiseBackend { Oidn, Builtin }
 
 /// Defaults for SPEC.md §9.4 rendering and mandatory post-render QA thresholds.
@@ -19,7 +19,7 @@ pub const DEFAULT_TRUE_PEAK_MAX_DB: f64 = -1.0
 pub const DEFAULT_FLASH_HZ_MAX: f64 = 2.0
 pub const HARD_FLASH_HZ_CEILING: f64 = 3.0
 
-/// Configuration for one `bdd render` invocation.
+/// Configuration for one `cutaway render` invocation.
 pub struct RenderConfig {
     pub project_dir: str
     pub demo_slug: str
@@ -47,10 +47,10 @@ pub struct QaReport {
     pub failures: Vec<str>
 }
 
-/// SHA-256 digest of a single file inside `.bdd/cas/`.
+/// SHA-256 digest of a single file inside `.cutaway/cas/`.
 pub struct CasDigest { pub rel_path: str, pub sha256: str }
 
-/// Receipt written atomically to `.bdd/render-receipt.json` after QA passes.
+/// Receipt written atomically to `.cutaway/render-receipt.json` after QA passes.
 pub struct RenderReceipt {
     pub demo_slug: str
     pub output_path: str
@@ -67,7 +67,7 @@ pub struct RenderReceipt {
     pub output_truncated: bool
 }
 
-/// Parses a `bdd render --preset` name.
+/// Parses a `cutaway render --preset` name.
 pub fn parse_render_preset(name: str) -> Result<RenderPreset, str> {
     if name == "print" { return .Ok(.Print) }
     if name == "master" { return .Ok(.Master) }
@@ -86,7 +86,7 @@ pub fn preset_extension(preset: RenderPreset) -> str {
     match preset { .Prores => "mov", _ => "mp4" }
 }
 
-/// Parses a `bdd render --denoise` name.
+/// Parses a `cutaway render --denoise` name.
 pub fn parse_denoise_backend(name: str) -> Result<DenoiseBackend, str> {
     if name == "oidn" { return .Ok(.Oidn) }
     if name == "builtin" { return .Ok(.Builtin) }
@@ -163,7 +163,7 @@ pub fn render_env_overrides(cfg: RenderConfig) -> Vec<(str, str)> {
     env
 }
 
-/// Builds the MetalRT final render command against `.bdd/bin/<slug>`.
+/// Builds the MetalRT final render command against `.cutaway/bin/<slug>`.
 pub fn render_cmd(cfg: RenderConfig, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
     let _ = validate_render_config(cfg)?
     let bin = bin_path_for_slug(cfg.demo_slug)?
@@ -230,7 +230,7 @@ pub fn extract_gpu_info(log_text: str) -> str {
     ""
 }
 
-/// Serialises a `RenderReceipt` as RFC 8259 JSON for `.bdd/render-receipt.json`.
+/// Serialises a `RenderReceipt` as RFC 8259 JSON for `.cutaway/render-receipt.json`.
 pub fn encode_render_receipt_json(r: RenderReceipt) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{")
@@ -257,7 +257,7 @@ pub fn encode_render_receipt_json(r: RenderReceipt) -> str {
     b.to_str() catch { _ => "{}" }
 }
 
-/// Streaming-hashes every regular file directly under `.bdd/cas/`. Missing directory yields empty.
+/// Streaming-hashes every regular file directly under `.cutaway/cas/`. Missing directory yields empty.
 pub fn collect_cas_digests(project_dir: str) -> Result<Vec<CasDigest>, str> needs { std.sys.Fs } {
     let cas_dir = "${project_dir}/${CAS_DIR}"
     let entries = try {
@@ -277,10 +277,10 @@ pub fn collect_cas_digests(project_dir: str) -> Result<Vec<CasDigest>, str> need
 }
 
 /// Runs MetalRT render, mandatory `bloodshot qa` gate, streaming SHA-256 digests and writes
-/// `.bdd/render-receipt.json` atomically only when QA passes.
+/// `.cutaway/render-receipt.json` atomically only when QA passes.
 pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = validate_render_config(cfg)?
-    ensure_dir("${cfg.project_dir}/.bdd")?
+    ensure_dir("${cfg.project_dir}/.cutaway")?
     let abs_out = if cfg.output_path.starts_with("/") { cfg.output_path.clone() } else { "${cfg.project_dir}/${cfg.output_path}" }
     ensure_dir(parent_dir_of(abs_out))?
     let override_path = "${cfg.project_dir}/${PARAMS_OVERRIDE_PATH}"

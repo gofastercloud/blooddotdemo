@@ -70,21 +70,21 @@ priv fn orch_path_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys
 }
 
 test "validate_orchestrator_config accepts valid config and rejects bad inputs" {
-    let cfg = default_orchestrator_config("/proj", "wasmshark_demo", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    let cfg = default_orchestrator_config("/proj", "wasmshark_demo", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
     assert validate_orchestrator_config(cfg) is .Ok(())
 
-    let bad_slug = default_orchestrator_config("/proj", "../evil", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    let bad_slug = default_orchestrator_config("/proj", "../evil", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
     assert validate_orchestrator_config(bad_slug) is .Err(_)
 
-    let zero_conc = default_orchestrator_config("/proj", "demo_one", .Claude, "/usr/local/bin/bdd", orch_sample_shots())
+    let zero_conc = default_orchestrator_config("/proj", "demo_one", .Claude, "/usr/local/bin/cutaway", orch_sample_shots())
     zero_conc.concurrency = 0
     assert validate_orchestrator_config(zero_conc) is .Err(_)
 
-    let too_many_bounces = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    let too_many_bounces = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
     too_many_bounces.max_bounces = MAX_CRITIC_CYCLES + 1
     assert validate_orchestrator_config(too_many_bounces) is .Err(_)
 
-    let empty_shots = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", Vec.new())
+    let empty_shots = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/cutaway", Vec.new())
     assert validate_orchestrator_config(empty_shots) is .Err(_)
 }
 
@@ -128,20 +128,20 @@ test "link_verified_binary creates relative symlink idempotently and fails close
         seed_target_bin(project, "demo_one")?
 
         let created = link_verified_binary(project, "demo_one")
-        assert created is .Ok("/proj/.bdd/bin/demo_one")
-        assert std.sys.Fs.read_link("/proj/.bdd/bin/demo_one")? == "../../target/demo_one"
+        assert created is .Ok("/proj/.cutaway/bin/demo_one")
+        assert std.sys.Fs.read_link("/proj/.cutaway/bin/demo_one")? == "../../target/demo_one"
         // Second call is idempotent.
-        assert link_verified_binary(project, "demo_one") is .Ok("/proj/.bdd/bin/demo_one")
+        assert link_verified_binary(project, "demo_one") is .Ok("/proj/.cutaway/bin/demo_one")
 
         // Missing target fails closed without creating a dangling symlink.
         assert link_verified_binary(project, "missing_bin") is .Err(_)
-        assert orch_path_absent("/proj/.bdd/bin/missing_bin")?
+        assert orch_path_absent("/proj/.cutaway/bin/missing_bin")?
 
         // Foreign symlink is refused rather than overwritten.
         seed_target_bin(project, "foreign_bin")?
-        std.sys.Fs.symlink("../../target/other", "/proj/.bdd/bin/foreign_bin")?
+        std.sys.Fs.symlink("../../target/other", "/proj/.cutaway/bin/foreign_bin")?
         assert link_verified_binary(project, "foreign_bin") is .Err(_)
-        assert std.sys.Fs.read_link("/proj/.bdd/bin/foreign_bin")? == "../../target/other"
+        assert std.sys.Fs.read_link("/proj/.cutaway/bin/foreign_bin")? == "../../target/other"
 
         // Traversal slug is refused.
         assert link_verified_binary(project, "../evil") is .Err(_)
@@ -151,7 +151,7 @@ test "link_verified_binary creates relative symlink idempotently and fails close
 test "run_pipeline_with executes Wave 1 -> 2 -> 3 -> 4 in order and links binary" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_one")?
-        let cfg = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let seen = Vec.new()
         let out = run_pipeline_with(
             cfg,
@@ -174,8 +174,8 @@ test "run_pipeline_with executes Wave 1 -> 2 -> 3 -> 4 in order and links binary
         )
         match out {
             .Ok(.Clean { binary_link, contact_sheet, params_applied, events, cycles }) => {
-                assert binary_link == "/proj/.bdd/bin/demo_one"
-                assert contact_sheet == "/proj/.bdd/stills/contact_sheet.png"
+                assert binary_link == "/proj/.cutaway/bin/demo_one"
+                assert contact_sheet == "/proj/.cutaway/stills/contact_sheet.png"
                 assert !params_applied
                 assert cycles == 1
                 assert seen.len() == events.len()
@@ -193,7 +193,7 @@ test "run_pipeline_with executes Wave 1 -> 2 -> 3 -> 4 in order and links binary
                 assert first_event_index(events, "Lighting", "ready") < first_event_index(events, "Composite", "running")
                 assert first_event_index(events, "Composite", "ready") < first_event_index(events, "Verify", "running")
                 assert count_events(events, "Verify", "verified") == 1
-                assert std.sys.Fs.read_link("/proj/.bdd/bin/demo_one")? == "../../target/demo_one"
+                assert std.sys.Fs.read_link("/proj/.cutaway/bin/demo_one")? == "../../target/demo_one"
             }
             _ => std.test.fail_msg("expected Clean pipeline outcome"),
         }
@@ -203,7 +203,7 @@ test "run_pipeline_with executes Wave 1 -> 2 -> 3 -> 4 in order and links binary
 test "run_pipeline_with promotes ParamTuned override before linking binary" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_tuned")?
-        let cfg = default_orchestrator_config("/proj", "demo_tuned", .Claude, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_tuned", .Claude, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(
             cfg,
             { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
@@ -213,7 +213,7 @@ test "run_pipeline_with promotes ParamTuned override before linking binary" {
         )
         match out {
             .Ok(.Clean { binary_link, params_applied, .. }) => {
-                assert binary_link == "/proj/.bdd/bin/demo_tuned"
+                assert binary_link == "/proj/.cutaway/bin/demo_tuned"
                 assert params_applied
                 assert std.sys.Fs.read_text("/proj/${PARAMS_OVERRIDE_PATH}")? == "{\"exposure\":0.3}"
             }
@@ -225,7 +225,7 @@ test "run_pipeline_with promotes ParamTuned override before linking binary" {
 test "run_pipeline_with bounces targeted slot and reruns downstream Wave 3 only" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_bounce")?
-        let cfg = default_orchestrator_config("/proj", "demo_bounce", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_bounce", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(
             cfg,
             { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
@@ -241,7 +241,7 @@ test "run_pipeline_with bounces targeted slot and reruns downstream Wave 3 only"
         )
         match out {
             .Ok(.Clean { binary_link, events, cycles, .. }) => {
-                assert binary_link == "/proj/.bdd/bin/demo_bounce"
+                assert binary_link == "/proj/.cutaway/bin/demo_bounce"
                 assert cycles == 2
                 assert count_events(events, "Geo", "bounced") == 1
                 assert count_events(events, "Geo", "ready") == 2
@@ -260,7 +260,7 @@ test "run_pipeline_with bounces targeted slot and reruns downstream Wave 3 only"
 test "run_pipeline_with fails closed when bounce limit is exceeded without linking binary" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_fail")?
-        let cfg = default_orchestrator_config("/proj", "demo_fail", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_fail", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(
             cfg,
             { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
@@ -274,7 +274,7 @@ test "run_pipeline_with fails closed when bounce limit is exceeded without linki
                 assert slot_id == "Geo"
                 assert reason.contains("bounce limit")
                 assert count_events(events, "Geo", "bounced") == MAX_CRITIC_CYCLES
-                assert orch_path_absent("/proj/.bdd/bin/demo_fail")?
+                assert orch_path_absent("/proj/.cutaway/bin/demo_fail")?
             }
             _ => std.test.fail_msg("expected Failed outcome after exceeding bounce limit"),
         }
@@ -284,7 +284,7 @@ test "run_pipeline_with fails closed when bounce limit is exceeded without linki
 test "run_pipeline_with retries bounced Wave 2 slot and rejects missing receipt" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_retry")?
-        let cfg = default_orchestrator_config("/proj", "demo_retry", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_retry", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(
             cfg,
             { _c, p, prompt, attempt =>
@@ -306,7 +306,7 @@ test "run_pipeline_with retries bounced Wave 2 slot and rejects missing receipt"
             _ => std.test.fail_msg("expected Clean outcome after Wave 2 bounce retry"),
         }
 
-        let no_receipt_cfg = default_orchestrator_config("/proj", "demo_noreceipt", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let no_receipt_cfg = default_orchestrator_config("/proj", "demo_noreceipt", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let no_rec_out = run_pipeline_with(
             no_receipt_cfg,
             { _c, p, _prompt, _attempt => SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: "" } },
@@ -315,14 +315,14 @@ test "run_pipeline_with retries bounced Wave 2 slot and rejects missing receipt"
             { _ => () },
         )
         assert no_rec_out is .Ok(.Failed { wave: 1, slot_id: "Spec", .. })
-        assert orch_path_absent("/proj/.bdd/bin/demo_noreceipt")?
+        assert orch_path_absent("/proj/.cutaway/bin/demo_noreceipt")?
     }
 }
 
 test "run_pipeline_with fails closed on failed override verification" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         seed_target_bin("/proj", "demo_badovr")?
-        let cfg = default_orchestrator_config("/proj", "demo_badovr", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let cfg = default_orchestrator_config("/proj", "demo_badovr", .Agy, "/usr/local/bin/cutaway", orch_sample_shots())
         let out = run_pipeline_with(
             cfg,
             { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
@@ -332,13 +332,13 @@ test "run_pipeline_with fails closed on failed override verification" {
         )
         assert out is .Ok(.Failed { wave: 4, slot_id: "Verify", .. })
         assert orch_path_absent("/proj/${PARAMS_OVERRIDE_PATH}")?
-        assert orch_path_absent("/proj/.bdd/bin/demo_badovr")?
+        assert orch_path_absent("/proj/.cutaway/bin/demo_badovr")?
     }
 }
 
 priv fn seed_live_receipt(root: str, slot_id: str, domain: str, verdict: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    std.sys.Fs.make_dir_all("${root}/.bdd")?
-    let db = bdd.board.open_board_rw("${root}/.bdd/whiteboard.db")?
+    std.sys.Fs.make_dir_all("${root}/.cutaway")?
+    let db = bdd.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
     defer bsqlite.Database.close(move db)
     let ch: std.sync.Channel<bdd.board.WriteCmd> = std.sync.Channel.new<bdd.board.WriteCmd>(bdd.board.QUEUE_CAPACITY)
     defer std.sync.Channel.release(move ch)
@@ -392,8 +392,8 @@ test "attach_live_receipt hydrates fresh whiteboard receipts and fails closed ot
 
         // Symlinked whiteboard.db fails closed.
         let sym_root = dir.join("sym")?
-        std.sys.Fs.make_dir_all("${sym_root}/.bdd")?
-        std.sys.Fs.symlink("${root}/.bdd/whiteboard.db", "${sym_root}/.bdd/whiteboard.db")?
+        std.sys.Fs.make_dir_all("${sym_root}/.cutaway")?
+        std.sys.Fs.symlink("${root}/.cutaway/whiteboard.db", "${sym_root}/.cutaway/whiteboard.db")?
         assert latest_receipt_id(sym_root, "Materials") is .Err(_)
     }
 }

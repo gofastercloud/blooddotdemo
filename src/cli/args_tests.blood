@@ -1,4 +1,4 @@
-/// Deterministic tests for the `bdd` argument and `demo.toml` parser. Pure: no `std.sys.Env`,
+/// Deterministic tests for the `cutaway` argument and `demo.toml` parser. Pure: no `std.sys.Env`,
 /// no filesystem and no process spawn.
 namespace bdd.cli
 
@@ -53,8 +53,8 @@ test "build accepts the claude harness and rejects others" {
 }
 
 test "build requires prompt and url" {
-    assert args_error(["build", "--url", "u"]) == "'bdd build' requires --prompt"
-    assert args_error(["build", "--prompt", "p"]) == "'bdd build' requires --url"
+    assert args_error(["build", "--url", "u"]) == "'cutaway build' requires --prompt"
+    assert args_error(["build", "--prompt", "p"]) == "'cutaway build' requires --url"
 }
 
 test "build rejects zero concurrency and non-numeric duration" {
@@ -72,12 +72,12 @@ test "doctor and mcp-board take no options" {
     assert doc.command is .Doctor
     let mcp = parse(["mcp-board"])?
     assert mcp.command is .McpBoard
-    assert args_error(["doctor", "--prompt", "p"]) == "option '--prompt' does not apply to 'bdd doctor'"
+    assert args_error(["doctor", "--prompt", "p"]) == "option '--prompt' does not apply to 'cutaway doctor'"
 }
 
 test "unknown flags are distinguished from misplaced ones" {
     assert args_error(["build", "--bogus", "x"]) == "unknown option '--bogus'"
-    assert args_error(["preview", "--prompt", "x"]) == "option '--prompt' does not apply to 'bdd preview'"
+    assert args_error(["preview", "--prompt", "x"]) == "option '--prompt' does not apply to 'cutaway preview'"
 }
 
 test "a trailing flag without its value is reported" {

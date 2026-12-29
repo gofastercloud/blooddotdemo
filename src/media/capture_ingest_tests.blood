@@ -160,7 +160,7 @@ test "a missing cache file is built, whatever a probe would say" {
 }
 
 test "the cache path names the .mov by the digest of its WebM" {
-    assert mov_cache_path(".bdd/cas", "abc123") == ".bdd/cas/abc123.mov"
+    assert mov_cache_path(".cutaway/cas", "abc123") == ".cutaway/cas/abc123.mov"
 }
 
 test "garbage cached bytes are rebuilt and never blindly accepted" {

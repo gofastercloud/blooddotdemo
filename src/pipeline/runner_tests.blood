@@ -1,4 +1,4 @@
-/// Deterministic unit tests for `bdd preview`, `bdd render`, streaming SHA-256, safe output
+/// Deterministic unit tests for `cutaway preview`, `cutaway render`, streaming SHA-256, safe output
 /// truncation and stale-still cleanup (SPEC.md §9.3, §9.4, ADR-002).
 ///
 /// Every `test` block carries direct top-level assertions and uses zero wall-clock sleeps.
@@ -38,7 +38,7 @@ priv fn mk_byte_vec(len: u64) -> Vec<u8> {
 }
 
 test "runner path, slug, size and frame token validators enforce safety rules" {
-    assert bin_path_for_slug("wasmshark_demo") is .Ok(".bdd/bin/wasmshark_demo")
+    assert bin_path_for_slug("wasmshark_demo") is .Ok(".cutaway/bin/wasmshark_demo")
     assert bin_path_for_slug("../evil") is .Err(_)
     assert bin_path_for_slug("-bad") is .Err(_)
     assert valid_safe_arg("dist/demo.mp4")
@@ -177,9 +177,9 @@ test "preview mode parsing, shot filtering and command builders use low-SPP defa
         && parse_preview_mode("draft") is .Ok(.Draft)
         && parse_preview_mode("sheet") is .Ok(.Sheet)
         && parse_preview_mode("nope") is .Err(_)
-    let kf = preview_keyframes_cmd(cfg, "/proj/.bdd/stills", "/proj/.bdd/params.override.json", [("PATH", "/usr/bin")])
+    let kf = preview_keyframes_cmd(cfg, "/proj/.cutaway/stills", "/proj/.cutaway/params.override.json", [("PATH", "/usr/bin")])
     let kf_ok = match kf {
-        .Ok(c) => c.program == ".bdd/bin/demo_one"
+        .Ok(c) => c.program == ".cutaway/bin/demo_one"
             && c.args.contains("--stills")
             && c.args.contains("f30,f90")
             && !c.args.contains("f150,f210")
@@ -194,7 +194,7 @@ test "preview mode parsing, shot filtering and command builders use low-SPP defa
     }
     let ic = preview_interactive_cmd(cfg, "", [])
     let dc = preview_draft_cmd(cfg, "", [])
-    let oc = open_artifact_cmd("/proj", "/proj/.bdd/preview-draft.mp4")
+    let oc = open_artifact_cmd("/proj", "/proj/.cutaway/preview-draft.mp4")
     let missing = select_preview_shots(mk_shots(), "S99")
     assert mode_ok
     assert kf_ok
@@ -251,9 +251,9 @@ test "render preset, denoise, validation and command builders wire MetalRT and O
     bad_order.from_frame = 200
     bad_order.to_frame = 100
     bad_order.to_given = true
-    let cmd = render_cmd(cfg, "/proj/.bdd/params.override.json", [("PATH", "/usr/bin")])
+    let cmd = render_cmd(cfg, "/proj/.cutaway/params.override.json", [("PATH", "/usr/bin")])
     let cmd_ok = match cmd {
-        .Ok(c) => c.program == ".bdd/bin/demo_one"
+        .Ok(c) => c.program == ".cutaway/bin/demo_one"
             && c.args.contains("--render")
             && c.args.contains("--preset")
             && c.args.contains("print")
@@ -296,7 +296,7 @@ test "parse_and_check_qa enforces flash, loudness, true peak and clip thresholds
 test "encode_render_receipt_json serialises valid JSON with digests, QA and gpu info" {
     let qa = QaReport { ok: true, flashes_per_s: 1.0, integrated_lufs: -16.5, true_peak_db: -1.6, clipped_samples: 0, failures: Vec.new() }
     let cas: Vec<CasDigest> = Vec.new()
-    cas.push(CasDigest { rel_path: ".bdd/cas/abc.mov", sha256: "deadbeef" })
+    cas.push(CasDigest { rel_path: ".cutaway/cas/abc.mov", sha256: "deadbeef" })
     let r = RenderReceipt {
         demo_slug: "demo_one",
         output_path: "dist/demo_one.mp4",
@@ -317,7 +317,7 @@ test "encode_render_receipt_json serialises valid JSON with digests, QA and gpu 
     assert parsed.is_object()
     assert json.contains("\"output_truncated\":true")
     assert json.contains("\"BLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120\"")
-    assert json.contains("\".bdd/cas/abc.mov\"")
+    assert json.contains("\".cutaway/cas/abc.mov\"")
 }
 
 test "run_preview executes draft and sheet modes without leaving stale frames" {
@@ -329,7 +329,7 @@ test "run_preview executes draft and sheet modes without leaving stale frames" {
         let fake_bs = "${project}/${BLOODSHOT_SCRIPT}"
         let stills_dir = "${project}/${STILLS_DIR}"
         let sheet_path = "${project}/${CONTACT_SHEET_PATH}"
-        let b_ok = mk_script(fake_bin, "#!/bin/sh\nif [ \"$1\" = \"--draft\" ]; then mkdir -p .bdd && printf 'draft' > .bdd/preview-draft.mp4; else echo 'preview-ok'; printf 'new' > \"$2/S01_f30.png\"; fi\n") is .Ok(_)
+        let b_ok = mk_script(fake_bin, "#!/bin/sh\nif [ \"$1\" = \"--draft\" ]; then mkdir -p .cutaway && printf 'draft' > .cutaway/preview-draft.mp4; else echo 'preview-ok'; printf 'new' > \"$2/S01_f30.png\"; fi\n") is .Ok(_)
         let s_ok = mk_script(fake_bs, "#!/bin/sh\nprintf 'sheet' > \"$3\"\n") is .Ok(_)
         let d_ok = ensure_dir(stills_dir) is .Ok(_)
         std.sys.Fs.write_atomic("${stills_dir}/stale.png", std.bytes.of_str("stale"))?

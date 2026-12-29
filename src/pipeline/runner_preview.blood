@@ -1,18 +1,18 @@
-/// `bdd preview` command builders and runtime (SPEC.md §9.3, ADR-002).
+/// `cutaway preview` command builders and runtime (SPEC.md §9.3, ADR-002).
 ///
 /// Supports four preview modes:
-///   - `interactive`: native Metal GPU scrubber (`.bdd/bin/<slug> --preview`)
+///   - `interactive`: native Metal GPU scrubber (`.cutaway/bin/<slug> --preview`)
 ///   - `keyframes`: fast low-SPP per-shot stills (default `BLOODSHOT_SPP=8 --size 640x360 --scale 1`)
 ///     plus contact sheet assembly before any slow MetalRT final render
-///   - `draft`: fast `960x540 @ 30fps` MP4 preview (`.bdd/preview-draft.mp4`)
+///   - `draft`: fast `960x540 @ 30fps` MP4 preview (`.cutaway/preview-draft.mp4`)
 ///   - `sheet`: clears stale stills/sheet, re-renders low-SPP keyframes with `--set` overrides and
-///     opens `.bdd/stills/contact_sheet.png` (persisting overrides when `--save-params` is set)
+///     opens `.cutaway/stills/contact_sheet.png` (persisting overrides when `--save-params` is set)
 namespace bdd.pipeline
 
-/// Preview execution modes accepted by `bdd preview --mode`.
+/// Preview execution modes accepted by `cutaway preview --mode`.
 pub enum PreviewMode { Interactive, Keyframes, Draft, Sheet }
 
-/// Configuration for one `bdd preview` invocation.
+/// Configuration for one `cutaway preview` invocation.
 pub struct PreviewConfig {
     pub project_dir: str
     pub demo_slug: str
@@ -25,7 +25,7 @@ pub struct PreviewConfig {
     pub shots: Vec<ShotFrameSpec>
 }
 
-/// Outcome of one `bdd preview` run (without unused `params_saved` field).
+/// Outcome of one `cutaway preview` run (without unused `params_saved` field).
 pub struct PreviewResult {
     pub mode: PreviewMode
     pub output_path: str
@@ -36,7 +36,7 @@ pub struct PreviewResult {
 /// Accumulator returned by `push_json_entry` so both updated `out` and `first` persist.
 pub struct JsonObjBuf { pub out: str, pub first: bool }
 
-/// Parses a `bdd preview --mode` string.
+/// Parses a `cutaway preview --mode` string.
 pub fn parse_preview_mode(mode: str) -> Result<PreviewMode, str> {
     if mode == "interactive" { return .Ok(.Interactive) }
     if mode == "keyframes" { return .Ok(.Keyframes) }
@@ -160,14 +160,14 @@ pub fn select_preview_shots(shots: [ShotFrameSpec], shot_filter: str) -> Result<
     .Ok(filtered)
 }
 
-/// Environment variable overrides for `bdd preview` (`BLOODSHOT_SPP=<spp>`).
+/// Environment variable overrides for `cutaway preview` (`BLOODSHOT_SPP=<spp>`).
 pub fn preview_env_overrides(cfg: PreviewConfig) -> Vec<(str, str)> {
     let env: Vec<(str, str)> = Vec.new()
     env.push(("BLOODSHOT_SPP", "${cfg.spp}"))
     env
 }
 
-/// Builds the interactive Metal scrubber command (`.bdd/bin/<slug> --preview ...`).
+/// Builds the interactive Metal scrubber command (`.cutaway/bin/<slug> --preview ...`).
 pub fn preview_interactive_cmd(cfg: PreviewConfig, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
     let bin = bin_path_for_slug(cfg.demo_slug)?
     let args: Vec<str> = ["--preview"]
@@ -223,10 +223,10 @@ pub fn clear_stale_stills_dir(stills_dir: str, sheet_path: str) -> Result<(), st
     ensure_dir(stills_dir)
 }
 
-/// Merges `sets` into `.bdd/params.override.json` atomically and returns the written path.
+/// Merges `sets` into `.cutaway/params.override.json` atomically and returns the written path.
 pub fn persist_preview_params(project_dir: str, sets: [str]) -> Result<str, str> needs { std.sys.Fs } {
     let path = "${project_dir}/${PARAMS_OVERRIDE_PATH}"
-    ensure_dir("${project_dir}/.bdd")?
+    ensure_dir("${project_dir}/.cutaway")?
     let existing = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -252,7 +252,7 @@ pub fn render_keyframe_sheet(cfg: PreviewConfig, params_path: str, stills_dir: s
     .Ok(PreviewResult { mode: cfg.mode.clone(), output_path: sheet_path.clone(), output_log: cap.output, truncated: cap.truncated })
 }
 
-/// Executes `bdd preview` for the configured mode (interactive, keyframes, draft or sheet).
+/// Executes `cutaway preview` for the configured mode (interactive, keyframes, draft or sheet).
 pub fn run_preview(cfg: PreviewConfig, open_after: bool) -> Result<PreviewResult, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = validate_preview_config(cfg)?
     let params_path = if cfg.save_params && cfg.sets.len() > 0 {
@@ -268,7 +268,7 @@ pub fn run_preview(cfg: PreviewConfig, open_after: bool) -> Result<PreviewResult
             .Ok(PreviewResult { mode: .Interactive, output_path: "", output_log: "", truncated: false })
         }
         .Draft => {
-            ensure_dir("${cfg.project_dir}/.bdd")?
+            ensure_dir("${cfg.project_dir}/.cutaway")?
             let cmd = preview_draft_cmd(cfg, params_path, base_env)?
             let cap = runner_run_checked(cmd, "preview draft", RUNNER_MAX_OUTPUT_BYTES, true)?
             let draft_path = "${cfg.project_dir}/${DRAFT_MP4_PATH}"

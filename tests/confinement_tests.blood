@@ -72,7 +72,7 @@ test "put_bytes stores by digest and deduplicates identical content" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("confine-cas")?
         defer std.test.TempDir.close_quiet(move dir)
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         let first = conf_cas(cas, "hello", "blood")
         let second = conf_cas(cas, "hello", "blood")
         assert first.path == "${cas}/${first.sha256}.blood"
@@ -87,7 +87,7 @@ test "register copies a file into CAS under its digest" {
         let dir = std.test.TempDir.with_prefix("confine-register")?
         defer std.test.TempDir.close_quiet(move dir)
         let src = "${dir.path()}/manifest.json"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_put(src, "{}")?
         let asset = match register(cas, src, "json") {
             .Ok(a) => a,
@@ -114,7 +114,7 @@ test "clean worker keeps its owned edit and reports nothing" {
         let dir = std.test.TempDir.with_prefix("confine-clean")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/owned.blood", "worker edit")?
@@ -130,7 +130,7 @@ test "tampered out-of-scope file is restored from CAS" {
         let dir = std.test.TempDir.with_prefix("confine-tamper")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/other.blood", "tampered")?
@@ -147,7 +147,7 @@ test "tampered out-of-scope file is restored even when a symlink is planted" {
         let dir = std.test.TempDir.with_prefix("confine-symlink")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/other.blood", "tampered")?
@@ -167,7 +167,7 @@ test "tampered out-of-scope file is restored even when an unsafe extension is pl
         let dir = std.test.TempDir.with_prefix("confine-unsafe-ext")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/other.blood", "tampered")?
@@ -186,7 +186,7 @@ test "planted symlink and unsafe-ext file together: out-of-scope file still rest
         let dir = std.test.TempDir.with_prefix("confine-both")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/other.blood", "tampered")?
@@ -207,7 +207,7 @@ test "out-of-scope file replaced by a symlink is removed and restored as a regul
         let dir = std.test.TempDir.with_prefix("confine-replace")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         std.sys.Fs.remove("${film}/other.blood")?
@@ -225,7 +225,7 @@ test "deleted out-of-scope file is recreated from CAS" {
         let dir = std.test.TempDir.with_prefix("confine-delete")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         std.sys.Fs.remove("${film}/other.blood")?
@@ -241,7 +241,7 @@ test "new out-of-scope file that was not in the snapshot is removed" {
         let dir = std.test.TempDir.with_prefix("confine-new")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         conf_put("${film}/intruder.blood", "new")?
@@ -258,7 +258,7 @@ test "snapshot refuses to start when film/ already holds a symlink" {
         let dir = std.test.TempDir.with_prefix("confine-precheck")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         std.sys.Fs.symlink("${dir.path()}/outside.txt", "${film}/evil.blood")?
         assert snapshot(film, cas) is .Err(_)
@@ -271,7 +271,7 @@ test "directory planted at an out-of-scope snapshot path is removed and the file
         let dir = std.test.TempDir.with_prefix("confine-dir-plant")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         std.sys.Fs.remove("${film}/other.blood")?
@@ -292,7 +292,7 @@ test "directory planted at the owned path is removed and out-of-scope file still
         let dir = std.test.TempDir.with_prefix("confine-owned-dir")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         std.sys.Fs.remove("${film}/owned.blood")?
@@ -311,7 +311,7 @@ test "empty and nested planted subdirectories are removed completely" {
         let dir = std.test.TempDir.with_prefix("confine-subdirs")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         conf_seed(film)?
         let snap = conf_snap(film, cas)
         std.sys.Fs.make_dir_all("${film}/empty_dir")?
@@ -332,7 +332,7 @@ test "allowed parent directory of a snapshot file is preserved while sibling sub
         let dir = std.test.TempDir.with_prefix("confine-keep-parent")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         std.sys.Fs.make_dir_all("${film}/sub")?
         conf_put("${film}/sub/keep.blood", "keep")?
         conf_put("${film}/owned.blood", "owned")?
@@ -350,7 +350,7 @@ test "register refuses a trailing symlink with O_NOFOLLOW and records byte_size 
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("confine-nofollow")?
         defer std.test.TempDir.close_quiet(move dir)
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         let target = "${dir.path()}/secret.txt"
         let link = "${dir.path()}/link.txt"
         conf_put(target, "secret")?
@@ -368,7 +368,7 @@ test "put_bytes atomically replaces a symlink planted at the CAS blob path" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("confine-atomic-cas")?
         defer std.test.TempDir.close_quiet(move dir)
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         let outside = "${dir.path()}/outside.txt"
         conf_put(outside, "untouched")?
         std.sys.Fs.make_dir_all(cas)?

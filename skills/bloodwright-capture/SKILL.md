@@ -1,15 +1,15 @@
 ---
 name: bloodwright-capture
-description: Write Blood capture scripts that drive a WebApp in Chrome with collective-sw/bloodwright v0.1.1 and record a 1920x1080 WebM video and PNG stills for the bdd film pipeline. Use when a task touches a bloodwright capture script, a capture .blood file under film/, the VideoRecording or ContextOptions of a capture, or the WebM and PNG outputs that bdd ingests (SPEC.md §7.1).
+description: Write Blood capture scripts that drive a WebApp in Chrome with collective-sw/bloodwright v0.1.1 and record a 1920x1080 WebM video and PNG stills for the cutaway film pipeline. Use when a task touches a bloodwright capture script, a capture .blood file under film/, the VideoRecording or ContextOptions of a capture, or the WebM and PNG outputs that cutaway ingests (SPEC.md §7.1).
 ---
 
 # bloodwright capture (v0.1.1)
 
-`bdd` records the WebApp that a demo shows. You write a capture script in Blood. It uses `collective-sw/bloodwright` v0.1.1 to open the page, perform the scripted interactions and save a WebM video and PNG stills. `bdd` then probes the target URL, normalises the video and checks the stills. Your script does not start the dev server and does not do the normalising.
+`cutaway` records the WebApp that a demo shows. You write a capture script in Blood. It uses `collective-sw/bloodwright` v0.1.1 to open the page, perform the scripted interactions and save a WebM video and PNG stills. `cutaway` then probes the target URL, normalises the video and checks the stills. Your script does not start the dev server and does not do the normalising.
 
 ## Toolchain: 0.0.23 only
 
-Bloodwright is pinned to Blood `0.0.23`. Capture scripts compile and run only through the cached Bloodshot workspace at `~/.local/share/bdd/bloodshot/`, which has its own `0.0.23` toolchain. Never build a capture script with the `blood` that compiles the `bdd` orchestrator (`0.0.25`). Scripts that do not match the pin fail at compile time.
+Bloodwright is pinned to Blood `0.0.23`. Capture scripts compile and run only through the cached Bloodshot workspace at `~/.cache/cutaway/bloodshot/`, which has its own `0.0.23` toolchain. Never build a capture script with the `blood` that compiles the `cutaway` orchestrator (`0.0.25`). Scripts that do not match the pin fail at compile time.
 
 Declare the dependency in the capture package's `package.blood`:
 
@@ -65,14 +65,14 @@ test "hero walkthrough" {
 ```
 
 - `ChromeTest` starts Chrome, or attaches to `BLOODWRIGHT_ENDPOINT` when that is set, and stops it when the block ends.
-- `dir` and `save` paths are relative to the capture folder that `bdd` gives the script. Keep the raw files there.
+- `dir` and `save` paths are relative to the capture folder that `cutaway` gives the script. Keep the raw files there.
 - `viewport` and `VideoRecording.size` both take the 1920x1080 frame. Video keeps the page's shape, so a different size gives a different frame.
 - `context.close_and_save()` writes the video. Before you close the context, `page.video()` returns an `Option<Video>`; `video.path()` gives where it will be written.
 - Set `reduced_motion` to `false` (`prefers-reduced-motion: no-preference`), so the page animates as it would for a viewer.
 
-## Readiness is bdd's job
+## Readiness is cutaway's job
 
-`bdd` checks that `--url` answers HTTP 200..399 before your script runs. If `demo.toml` sets `--start-cmd`, `bdd` boots the dev server and polls until it is ready. Do not add a `webServer` block or start the app inside the script. Use the URL that `demo.toml` gives, through `base_url`.
+`cutaway` checks that `--url` answers HTTP 200..399 before your script runs. If `demo.toml` sets `--start-cmd`, `cutaway` boots the dev server and polls until it is ready. Do not add a `webServer` block or start the app inside the script. Use the URL that `demo.toml` gives, through `base_url`.
 
 ## Locators and waits
 
@@ -87,30 +87,30 @@ Every call that talks to the browser returns `Result`. Use `?` to pass the error
 
 ## Interaction timeline
 
-`bdd` syncs the video with the narration through a timeline that the script writes next to the video: one record per scripted action, `{ action, label, t_offset_ns, x_px, y_px }`. `t_offset_ns` is measured from the first frame. Write the record yourself, next to the WebM in the capture folder. Bloodwright does not write it.
+`cutaway` syncs the video with the narration through a timeline that the script writes next to the video: one record per scripted action, `{ action, label, t_offset_ns, x_px, y_px }`. `t_offset_ns` is measured from the first frame. Write the record yourself, next to the WebM in the capture folder. Bloodwright does not write it.
 
 ## Authentication
 
 - A public URL needs nothing extra.
 - A signed-in developer Chrome: attach with `Wire.Connect(endpoint)` and the `--cdp-url` value, for example `ws://127.0.0.1:9222/devtools/browser/<id>`. Connecting does not close that Chrome.
-- Saved cookies and storage: load them with `bloodwright.load_storage_state(".bdd/auth.json")?` and pass the result as `ContextOptions.storage_state`.
+- Saved cookies and storage: load them with `bloodwright.load_storage_state(".cutaway/auth.json")?` and pass the result as `ContextOptions.storage_state`.
 
 Never print or commit cookies, tokens or storage. A recording holds what the page showed, so take care where it is sent.
 
-## What bdd does with the outputs
+## What cutaway does with the outputs
 
-- **WebM** (`raw.webm`, VP9): `bdd` runs `ffmpeg` to write a 1920x1080, 60 fps, all-intra ProRes `.mov` at `.bdd/cas/<sha256>.mov`. It verifies the file with `ffprobe` and deletes any cached `.mov` that fails the check, then rebuilds it.
-- **PNG** (`*.png`): `bdd` checks that each still is exactly 1920x1080 before it is used as a hero texture.
+- **WebM** (`raw.webm`, VP9): `cutaway` runs `ffmpeg` to write a 1920x1080, 60 fps, all-intra ProRes `.mov` at `.cutaway/cas/<sha256>.mov`. It verifies the file with `ffprobe` and deletes any cached `.mov` that fails the check, then rebuilds it.
+- **PNG** (`*.png`): `cutaway` checks that each still is exactly 1920x1080 before it is used as a hero texture.
 
 So a capture must give exactly 1920x1080 video and stills. A mismatch fails the capture. It is not silently scaled.
 
-Use the WebM from `VideoRecording`. Do not use `VideoFormat.MotionJpeg`: `bdd` ingests WebM only.
+Use the WebM from `VideoRecording`. Do not use `VideoFormat.MotionJpeg`: `cutaway` ingests WebM only.
 
 ## Common failures
 
 | Symptom | Likely cause |
 |---|---|
-| `bdd` reports the URL is not ready | The server is down, or `base_url` is wrong. Check `demo.toml`. |
+| `cutaway` reports the URL is not ready | The server is down, or `base_url` is wrong. Check `demo.toml`. |
 | The `.mov` check fails on size | `VideoRecording.size` is not 1920x1080. |
 | The `.mov` check fails on frame rate | The source is not a WebM from `VideoRecording`. |
 | The PNG check fails | The viewport or the `screenshot` clip is not 1920x1080. |

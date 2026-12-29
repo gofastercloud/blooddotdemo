@@ -6,13 +6,13 @@
 
 ## Context
 
-`bdd` spawns external coding agents (`agy` via ACP v1 stdio and headless `claude -p`) inside project workspaces that may also point at untrusted target WebApp repositories. Prompt injection from WebApp content, hostile project-level agent configs (`.claude/settings.json`, `.mcp.json`), symlink swaps, or over-eager edits can corrupt other agents' modules, escape the project directory, or execute arbitrary hooks.
+`cutaway` spawns external coding agents (`agy` via ACP v1 stdio and headless `claude -p`) inside project workspaces that may also point at untrusted target WebApp repositories. Prompt injection from WebApp content, hostile project-level agent configs (`.claude/settings.json`, `.mcp.json`), symlink swaps, or over-eager edits can corrupt other agents' modules, escape the project directory, or execute arbitrary hooks.
 
 ## Decision
 
 1. **Unified Pre/Post `owned_files` Confinement & CAS Rollback (`src/harness/driver.blood`, `src/board/cas.blood`):**
    - `open_driver` accepts only a valid `slot_id` and either `""` (read-only Critic) or a single safe relative path with an allowlisted extension (`.blood`, `.json`, `.toml`, `.md`), free of `/`, `\`, `.`, `..`, or empty segments.
-   - `guard_begin` calls `bdd.board.snapshot(film_dir, cas_dir)` **before** spawning the worker, hashing every regular file into `.bdd/cas/` using `O_NOFOLLOW` bounded reads (`FILM_MAX_FILE_BYTES = 4 MiB`, `CAS_MAX_BLOB_BYTES = 256 MiB`) and failing closed (worker never starts) if `film/` already contains symlinks, non-regular entries, unsafe extensions, or unreadable paths.
+   - `guard_begin` calls `bdd.board.snapshot(film_dir, cas_dir)` **before** spawning the worker, hashing every regular file into `.cutaway/cas/` using `O_NOFOLLOW` bounded reads (`FILM_MAX_FILE_BYTES = 4 MiB`, `CAS_MAX_BLOB_BYTES = 256 MiB`) and failing closed (worker never starts) if `film/` already contains symlinks, non-regular entries, unsafe extensions, or unreadable paths.
    - `guard_end` always runs `bdd.board.confine(film_dir, snap, owned)` **after** the worker exits, never aborting early:
      - Removes all bad entries (symlinks, FIFOs/devices, unreadable paths).
      - Removes out-of-scope files, unsafe extensions, and unapproved subdirectories post-order (`remove_tree`).
@@ -21,19 +21,19 @@
 
 2. **Headless Claude (`claude -p`) Isolation (`src/harness/claude_driver.blood`):**
    - Always passes `--setting-sources user` so untrusted repository `.claude/settings.json` hooks or `.mcp.json` files never auto-execute.
-   - Always passes explicit `--mcp-config .bdd/mcp.json` and `--allowedTools` validated by `scoped_tools`, permitting only `Read`, `Edit`, `Write`, `Bash`, and `mcp__bdd_whiteboard__*` (rejecting empty lists, `Bash(*)`, or foreign MCP servers).
+   - Always passes explicit `--mcp-config .cutaway/mcp.json` and `--allowedTools` validated by `scoped_tools`, permitting only `Read`, `Edit`, `Write`, `Bash`, and `mcp__cutaway_whiteboard__*` (rejecting empty lists, `Bash(*)`, or foreign MCP servers).
    - Stages `.claude/skills` strictly as a relative symlink to `../.agents/skills`, inspecting with `lstat` + `read_link` and refusing to replace any real file, directory, or foreign symlink (`LinkState.Foreign`).
    - Bounds prompt size to `65536` bytes (`CLAUDE_PROMPT_MAX_BYTES`) and passes `prompt` as a single argv element (no shell).
    - Fails closed if no stream-json `result` event arrives, if `is_error` is true, if `subtype != "success"`, or if `claude` exits non-zero / by signal.
 
 3. **Google Antigravity (`agy`) ACP v1 Cooperative Permission Gate (Planned `src/harness/acp_driver.blood`):**
-   - Communicates via newline-delimited UTF-8 JSON-RPC 2.0 over `stdio`; captures `stderr` to `.bdd/logs/<slot_id>.stderr.log`.
-   - Declares `mcpServers: [{ name: "bdd_whiteboard", command: "/abs/path/to/bdd", args: ["mcp-board", "--project", "/abs/path"] }]` on `session/new`.
-   - Handles `session/request_permission` fail-closed: auto-approves only reads inside the workspace/skills tree, writes strictly matching the leased `owned_file` or `.bdd/tmp/`, and allowlisted commands (`blood`, `./scripts/bloodshot`, `ffmpeg`, `afconvert`). All other requests are denied.
+   - Communicates via newline-delimited UTF-8 JSON-RPC 2.0 over `stdio`; captures `stderr` to `.cutaway/logs/<slot_id>.stderr.log`.
+   - Declares `mcpServers: [{ name: "cutaway_whiteboard", command: "/abs/path/to/cutaway", args: ["mcp-board", "--project", "/abs/path"] }]` on `session/new`.
+   - Handles `session/request_permission` fail-closed: auto-approves only reads inside the workspace/skills tree, writes strictly matching the leased `owned_file` or `.cutaway/tmp/`, and allowlisted commands (`blood`, `./scripts/bloodshot`, `ffmpeg`, `afconvert`). All other requests are denied.
 
 4. **MCP Asset & Commit Gate (`src/board/mcp_tools.blood`):**
-   - `board_register_asset` resolves paths inside the project root (no `..`), `lstat`s every path component below root (refusing symlinks and non-regular files), reads via `O_NOFOLLOW` bounded read, writes atomically to `.bdd/cas/<sha256>.<ext>`, and inserts a `cas_assets` row.
-   - `board_commit_receipt` verifies `owned_file` starts with `film/`, `artifact_sha256` is registered in `cas_assets`, and the referenced `.bdd/cas/` blob exists as a regular file on disk before calling the single-writer CAS actor.
+   - `board_register_asset` resolves paths inside the project root (no `..`), `lstat`s every path component below root (refusing symlinks and non-regular files), reads via `O_NOFOLLOW` bounded read, writes atomically to `.cutaway/cas/<sha256>.<ext>`, and inserts a `cas_assets` row.
+   - `board_commit_receipt` verifies `owned_file` starts with `film/`, `artifact_sha256` is registered in `cas_assets`, and the referenced `.cutaway/cas/` blob exists as a regular file on disk before calling the single-writer CAS actor.
 
 ## Invariants
 

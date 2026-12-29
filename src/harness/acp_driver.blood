@@ -1,12 +1,12 @@
 /// Google Antigravity (`agy`) ACP v1 JSON-RPC 2.0 session protocol and permission gate (SPEC.md §5.1).
-/// Pure `initialize` -> `session/new` (`bdd_whiteboard` MCP) -> `session/prompt` state machine and
+/// Pure `initialize` -> `session/new` (`cutaway_whiteboard` MCP) -> `session/prompt` state machine and
 /// fail-closed `session/request_permission` handler. All I/O lives in `acp_transport.blood`.
 namespace bdd.harness
 
 /// ACP protocol version requested during `initialize` (SPEC.md §5.1).
 pub const ACP_PROTOCOL_VERSION: u64 = 1
 /// MCP server name passed in `session/new` (`mcpServers[0].name`).
-pub const ACP_MCP_SERVER_NAME: str = "bdd_whiteboard"
+pub const ACP_MCP_SERVER_NAME: str = "cutaway_whiteboard"
 /// Maximum prompt text accepted for one ACP worker run, in bytes.
 pub const ACP_PROMPT_MAX_BYTES: u64 = 65536
 
@@ -53,12 +53,12 @@ pub fn initialize_request(id: u64) -> str {
         caps.field_bool("terminal", true)
         caps.field_object("mcpCapabilities") { mc => mc.field_bool("stdio", true) }
     }
-    p.field_object("clientInfo") { info => info.field_str("name", "bdd"); info.field_str("version", bdd.version()) }
+    p.field_object("clientInfo") { info => info.field_str("name", "cutaway"); info.field_str("version", bdd.version()) }
     p.end_object()
     encode_rpc_request(id, "initialize", p.finish())
 }
 
-/// Builds the JSON-RPC 2.0 `session/new` request passing `cwd` and the `bdd_whiteboard` MCP server.
+/// Builds the JSON-RPC 2.0 `session/new` request passing `cwd` and the `cutaway_whiteboard` MCP server.
 pub fn session_new_request(id: u64, cfg: AcpConfig) -> str {
     let p = std.json.Writer.new(); p.begin_object()
     p.field_str("cwd", cfg.work_dir)
@@ -248,11 +248,11 @@ priv fn write_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
 }
 priv fn is_write_path_allowed(cfg: AcpConfig, p: str) -> bool {
     if !safe_abs_path(p) { return false }
-    let tmp_dir = join_abs(cfg.work_dir, ".bdd/tmp")
+    let tmp_dir = join_abs(cfg.work_dir, ".cutaway/tmp")
     if path_within(p, tmp_dir) && p != tmp_dir { return true }
     if cfg.owned_file.len() > 0 { return p == join_abs(cfg.work_dir, cfg.owned_file) }
     // Read-only Critic: emit ParamTuned overrides via the verdict's override_json field; never
-    // write live `.bdd/params.override.json`, `.bdd/params.override.tmp.json`, or project files.
+    // write live `.cutaway/params.override.json`, `.cutaway/params.override.tmp.json`, or project files.
     false
 }
 
@@ -283,7 +283,7 @@ priv fn execute_locations_safe(cfg: AcpConfig, tc: std.json.Value) -> bool needs
 
 priv fn trusted_root_for(cfg: AcpConfig, p: str, is_write: bool) -> Option<str> {
     if is_write {
-        let tmp_dir = join_abs(cfg.work_dir, ".bdd/tmp")
+        let tmp_dir = join_abs(cfg.work_dir, ".cutaway/tmp")
         if path_within(p, tmp_dir) && p != tmp_dir { return .Some(cfg.work_dir.clone()) }
         if cfg.owned_file.len() > 0 && p == join_abs(cfg.work_dir, cfg.owned_file) { return .Some(cfg.work_dir.clone()) }
         return .None

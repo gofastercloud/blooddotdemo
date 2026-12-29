@@ -1,4 +1,4 @@
-/// SHA-256 content-addressed asset store (`.bdd/cas/<sha256>.<ext>`) and `film/` confinement guard (SPEC.md §4.1).
+/// SHA-256 content-addressed asset store (`.cutaway/cas/<sha256>.<ext>`) and `film/` confinement guard (SPEC.md §4.1).
 ///
 /// `put_bytes` and `register` write immutable blobs named by their digest. `snapshot` hashes every
 /// file under `film/` before a worker runs and stores each one in CAS. `confine` runs after the
@@ -13,7 +13,7 @@ pub const CAS_MAX_BLOB_BYTES: u64 = 268435456
 /// Maximum byte size accepted when snapshotting or checking a `film/` source file (4 MiB).
 pub const FILM_MAX_FILE_BYTES: u64 = 4194304
 
-/// An immutable blob stored under `.bdd/cas/`.
+/// An immutable blob stored under `.cutaway/cas/`.
 pub struct CasAsset { sha256: str, path: str, byte_size: u64 = 0 }
 
 /// One regular file captured before a worker ran: its path under `film/`, digest and CAS blob.

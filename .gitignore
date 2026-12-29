@@ -1,6 +1,8 @@
 # Blood compiler & store artifacts
 .blood/
 .blood-db/
+.cutaway/
+# Legacy workspace directory
 .bdd/
 target/
 dist/

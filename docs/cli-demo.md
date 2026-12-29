@@ -1,18 +1,18 @@
-# `blood-demo demo` — Flagship Showcase Renderer
+# `cutaway demo` — Flagship Showcase Renderer
 
-`blood-demo demo` renders the built-in 16:9 `hero-launch` showcase (aligned with
+`cutaway demo` renders the built-in 16:9 `hero-launch` showcase (aligned with
 `examples/hero-launch.json`) completely offline with procedural beat-synced foley
 audio (`-14.0 LUFS` / `-1.0 dBTP`) and synced `.vtt`/`.srt` captions.
 
 ## Usage
 
 ```sh
-blood-demo demo [--out <path>] [--preset <name>] [--force] [--json]
+cutaway demo [--out <path>] [--preset <name>] [--force] [--json]
 ```
 
 ## Options
 
-- `--out <path>`: Output video path (defaults to `blood-demo-launch.mp4`). Empty,
+- `--out <path>`: Output video path (defaults to `cutaway-launch.mp4`). Empty,
   directory-only, control-character, and `..` traversal paths are rejected.
 - `--preset <name>`: Delivery preset override (`master`, `web`, `social-9x16`,
   `prores`). Defaults to the storyboard's `master` 16:9 1080p60 preset.

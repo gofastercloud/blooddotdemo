@@ -4,7 +4,7 @@
 
 ## Canonical Bundle Artefact Paths
 
-Bundle relative paths are computed centrally via `blooddotdemo.encode.bundle_rel_paths` (`src/encode/publish.blood`) using `BundleArtefactFlags`:
+Bundle relative paths are computed centrally via `cutaway.encode.bundle_rel_paths` (`src/encode/publish.blood`) using `BundleArtefactFlags`:
 
 - `video`: `<bundle_name><container_ext>`
 - `webm` (when `BundleArtefactFlags.webm` is `true`): `<bundle_name>.webm`
@@ -18,5 +18,5 @@ Bundle relative paths are computed centrally via `blooddotdemo.encode.bundle_rel
 
 Within Layer 4 of [ARCHITECTURE.md](../ARCHITECTURE.md), `src/encode` may invoke pure storyboard canvas helpers from `src/verify`:
 
-- `render_storyboard_raw_frame` (`src/encode/pipeline.blood`) calls `blooddotdemo.verify.render_storyboard_canvas` to evaluate a deterministic `Storyboard` frame at `(frame_index, t_ns)` and then grades it with `blooddotdemo.render.grade_canvas(..., tone_map, .BlueNoise)` into an `Rgba8` `RawFrame`.
+- `render_storyboard_raw_frame` (`src/encode/pipeline.blood`) calls `cutaway.verify.render_storyboard_canvas` to evaluate a deterministic `Storyboard` frame at `(frame_index, t_ns)` and then grades it with `cutaway.render.grade_canvas(..., tone_map, .BlueNoise)` into an `Rgba8` `RawFrame`.
 - `src/verify` never imports `src/encode`, keeping the module dependency graph strictly acyclic.

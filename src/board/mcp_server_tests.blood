@@ -1,13 +1,13 @@
-/// Deterministic tests for `bdd mcp-board` (SPEC.md §4.3): argument wiring, validators, the tool
+/// Deterministic tests for `cutaway mcp-board` (SPEC.md §4.3): argument wiring, validators, the tool
 /// catalogue, the `register_asset` symlink refusal and the `expected_rev` receipt path.
 /// Uses real temporary directories and a temporary WAL database; no wall-clock sleeps.
 namespace bdd.board
 
-/// Creates `<root>/film`, `<root>/.bdd/cas` and a fresh, migrated whiteboard with one slot.
+/// Creates `<root>/film`, `<root>/.cutaway/cas` and a fresh, migrated whiteboard with one slot.
 priv fn mt_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all("${root}/film")?
-    std.sys.Fs.make_dir_all("${root}/.bdd/cas")?
-    let db = migrate(bsqlite.Database.open_rw("${root}/.bdd/whiteboard.db")?)?
+    std.sys.Fs.make_dir_all("${root}/.cutaway/cas")?
+    let db = migrate(bsqlite.Database.open_rw("${root}/.cutaway/whiteboard.db")?)?
     defer bsqlite.Database.close(move db)
     let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
     defer std.sync.Channel.release(move ch)
@@ -140,7 +140,7 @@ priv fn mt_sha_of(text: str) -> str {
     }
 }
 
-test "a fresh project reports the missing slot without creating .bdd" {
+test "a fresh project reports the missing slot without creating .cutaway" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("mcp-fresh")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -148,7 +148,7 @@ test "a fresh project reports the missing slot without creating .bdd" {
         let r = dispatch(root, "board_get_lease", "{\"slot_id\":\"Spec\"}")
         assert mt_failed(r)
         assert mt_text(r).contains("unknown slot")
-        assert !(std.sys.Fs.exists("${root}/.bdd") catch { _ => false })
+        assert !(std.sys.Fs.exists("${root}/.cutaway") catch { _ => false })
     }
 }
 
@@ -174,12 +174,12 @@ test "register_asset persists cas_assets row and rejects invalid meta_json" {
         assert mt_failed(dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\",\"meta_json\":\"{bad\"}"))
         let r = dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\",\"meta_json\":\"{\\\"w\\\":1920}\"}")
         assert !mt_failed(r)
-        let db = open_board_ro("${root}/.bdd/whiteboard.db")?
+        let db = open_board_ro("${root}/.cutaway/whiteboard.db")?
         defer bsqlite.Database.close(move db)
         let rows = db.query("SELECT kind, rel_path, byte_size, meta_json FROM cas_assets")?
         assert rows.len() == 1
         assert row_text(rows, 0, 0) == "StillPng"
-        assert row_text(rows, 0, 1).starts_with(".bdd/cas/")
+        assert row_text(rows, 0, 1).starts_with(".cutaway/cas/")
         assert row_int(rows, 0, 2) == 6
         assert row_text(rows, 0, 3) == "{\"w\":1920}"
     }
@@ -192,7 +192,7 @@ test "get_lease returns shots and only latest 5-field receipts per slot" {
         let root = dir.join("proj")?
         mt_project(root)?
         {
-            let db = open_board_rw("${root}/.bdd/whiteboard.db")?
+            let db = open_board_rw("${root}/.cutaway/whiteboard.db")?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('demo_a', 'p', 'http://localhost', 1800, 1)")?
             let _ = db.exec("INSERT INTO shots (shot_id, ordinal, start_frame, end_frame, shot_kind, ui_route, narration_script, visual_brief, camera_brief) VALUES ('S01', 1, 0, 300, 'Hero3DStaticScreen', '/', 'hi', 'v', 'c')")?
@@ -218,7 +218,7 @@ test "commit_receipt rejects unregistered disk blob and advances Verified/Bounce
         let root = dir.join("proj")?
         mt_project(root)?
         let sha = mt_sha_of("ghost")
-        std.sys.write_text("${root}/.bdd/cas/${sha}.png", "ghost")?
+        std.sys.write_text("${root}/.cutaway/cas/${sha}.png", "ghost")?
         let ghost_args = "{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"${sha}\",\"metrics_json\":\"{}\",\"verdict\":\"Ready\"}"
         assert mt_failed(dispatch(root, "board_commit_receipt", ghost_args))
         std.sys.write_text("${root}/film/still.png", "pixels")?
@@ -240,7 +240,7 @@ test "check_module runs ./scripts/bloodshot verify with slug and <=8KiB caps" {
         let root = dir.join("proj")?
         mt_project(root)?
         {
-            let db = open_board_rw("${root}/.bdd/whiteboard.db")?
+            let db = open_board_rw("${root}/.cutaway/whiteboard.db")?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('my_demo', 'p', 'http://localhost', 1800, 1)")?
         }

@@ -1,11 +1,11 @@
-/// `bdd` command-line argument parser (SPEC.md §9): subcommands, typed options and validation.
+/// `cutaway` command-line argument parser (SPEC.md §9): subcommands, typed options and validation.
 ///
 /// Pure by design: every entry point takes its input as a value (`argv`), so the parser needs no
 /// `std.sys.Env`, `std.sys.Fs` or clock. `main` supplies `std.os.args()`. `demo.toml` parsing
 /// lives in `src/cli/config.blood`.
 namespace bdd.cli
 
-/// The `bdd` subcommands.
+/// The `cutaway` subcommands.
 pub enum Command {
     Doctor
     Build
@@ -14,7 +14,7 @@ pub enum Command {
     McpBoard
 }
 
-/// Every option `bdd` understands, normalised into one record. Fields a subcommand does not
+/// Every option `cutaway` understands, normalised into one record. Fields a subcommand does not
 /// use keep their defaults from `defaults`.
 pub struct Invocation {
     pub command: Command
@@ -67,9 +67,9 @@ pub fn message(e: ArgError) -> str {
         .MissingCommand => "no subcommand given; expected doctor, build, preview, render or mcp-board",
         .UnknownCommand { word } => "unknown subcommand '${word}'",
         .UnknownFlag { flag } => "unknown option '${flag}'",
-        .NotForCommand { flag, command } => "option '${flag}' does not apply to 'bdd ${command}'",
+        .NotForCommand { flag, command } => "option '${flag}' does not apply to 'cutaway ${command}'",
         .MissingValue { flag } => "option '${flag}' needs a value",
-        .MissingRequired { flag, command } => "'bdd ${command}' requires ${flag}",
+        .MissingRequired { flag, command } => "'cutaway ${command}' requires ${flag}",
         .BadChoice { flag, value, allowed } => "${flag} must be one of ${allowed}, got '${value}'",
         .BadNumber { flag, value } => "${flag} needs a whole number, got '${value}'",
         .BadSet { value } => "--set needs key=value, got '${value}'",
@@ -219,7 +219,7 @@ fn known_flag(flag: str) -> bool {
     accepts(.Build, flag) || accepts(.Preview, flag) || accepts(.Render, flag)
 }
 
-/// The option set of `bdd build`.
+/// The option set of `cutaway build`.
 fn build_flag(flag: str) -> bool {
     flag == "--prompt" || flag == "--url" || flag == "--name" || flag == "--duration" || flag == "--harness" || flag == "--cdp-url" || flag == "--storage-state" || flag == "--draft-audio" || flag == "--concurrency"
 }

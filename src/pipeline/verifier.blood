@@ -12,15 +12,15 @@ namespace bdd.pipeline
 /// Relative path to the isolated Bloodshot 0.0.23 wrapper script inside the project workspace.
 pub const BLOODSHOT_SCRIPT: str = "./scripts/bloodshot"
 /// Directory receiving Tier 2 keyframe stills, relative to the project root.
-pub const STILLS_DIR: str = ".bdd/stills"
+pub const STILLS_DIR: str = ".cutaway/stills"
 /// Scratch directory for Tier 3 candidate override verification stills.
-pub const STILLS_VERIFY_TMP_DIR: str = ".bdd/stills-verify-tmp"
+pub const STILLS_VERIFY_TMP_DIR: str = ".cutaway/stills-verify-tmp"
 /// Path to the assembled Tier 2 contact sheet, relative to the project root.
-pub const CONTACT_SHEET_PATH: str = ".bdd/stills/contact_sheet.png"
+pub const CONTACT_SHEET_PATH: str = ".cutaway/stills/contact_sheet.png"
 /// Path to promoted, verified Critic parameter overrides, relative to the project root.
-pub const PARAMS_OVERRIDE_PATH: str = ".bdd/params.override.json"
+pub const PARAMS_OVERRIDE_PATH: str = ".cutaway/params.override.json"
 /// Staging path written and verified before atomic promotion to `PARAMS_OVERRIDE_PATH`.
-pub const PARAMS_OVERRIDE_TMP_PATH: str = ".bdd/params.override.tmp.json"
+pub const PARAMS_OVERRIDE_TMP_PATH: str = ".cutaway/params.override.tmp.json"
 /// Default Tier 2 keyframe sample count (ADR-002: `BLOODSHOT_SPP=8`).
 pub const DEFAULT_STILL_SPP: u64 = 8
 /// Default Tier 2 keyframe still dimensions, in pixels.
@@ -31,7 +31,7 @@ pub const DEFAULT_PICK_X: u64 = 960
 pub const DEFAULT_PICK_Y: u64 = 540
 /// Maximum targeted slot bounces before a slot fails (matches `bdd.board.MAX_BOUNCES`).
 pub const MAX_SLOT_BOUNCES: i64 = 2
-/// Maximum byte size accepted for `.bdd/params.override.json` (8 KiB).
+/// Maximum byte size accepted for `.cutaway/params.override.json` (8 KiB).
 pub const OVERRIDE_MAX_BYTES: u64 = 8192
 /// Output capture ceiling for verifier subprocess calls (64 KiB).
 pub const VERIFIER_MAX_OUTPUT_BYTES: u64 = 65536
@@ -200,7 +200,7 @@ pub fn is_valid_pick_hit(probe: PickProbe) -> bool {
     t.len() > 0 && t != "sky" && t != "background" && t != "none" && t != "miss"
 }
 
-/// Validates a candidate `.bdd/params.override.json` payload: bounded JSON object.
+/// Validates a candidate `.cutaway/params.override.json` payload: bounded JSON object.
 pub fn validate_override_json(json: str) -> Result<(), str> {
     if json.len() == 0 || json.len() > OVERRIDE_MAX_BYTES {
         return .Err("params override JSON must be 1..=${OVERRIDE_MAX_BYTES} bytes")
@@ -353,7 +353,7 @@ priv fn run_checked(cmd: std.sys.Command, label: str) -> Result<str, str> needs 
 
 /// Writes `candidate_json` atomically to the staging override path after clearing any stale file.
 priv fn stage_candidate_override(project_dir: str, candidate_json: str) -> Result<str, str> needs { std.sys.Fs } {
-    ensure_dir("${project_dir}/.bdd")?
+    ensure_dir("${project_dir}/.cutaway")?
     let temp_path = "${project_dir}/${PARAMS_OVERRIDE_TMP_PATH}"
     remove_if_exists(temp_path)?
     try {

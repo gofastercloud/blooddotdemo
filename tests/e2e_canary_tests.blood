@@ -21,21 +21,21 @@ priv const CANARY_RENDER_TIMEOUT_NS: u64 = 30000000000
 priv const CANARY_MAX_OUTPUT_BYTES: u64 = 65536
 priv const CANARY_MAX_PNG_BYTES: u64 = 4194304
 
-/// Resolves the isolated Bloodshot 0.0.23 workspace from `BDD_BLOODSHOT_WS` or the default paths.
+/// Resolves the isolated Bloodshot 0.0.23 workspace from `CUTAWAY_BLOODSHOT_WS` or the default paths.
 priv fn detect_bloodshot_ws() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     let candidates = Vec.new()
-    if std.sys.Env.var_non_empty("BDD_BLOODSHOT_WS") is .Some(ws) {
+    if std.sys.Env.var_non_empty("CUTAWAY_BLOODSHOT_WS") is .Some(ws) {
         candidates.push(ws)
     } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
         candidates.push("${home}/.local/share/bloodshot-repo")
-        candidates.push("${home}/.local/share/bdd/bloodshot")
+        candidates.push("${home}/.cache/cutaway/bloodshot")
     }
     for dir in candidates {
         if path_exists("${dir}/scripts/bloodshot")? && path_exists("${dir}/src/examples/studies")? {
             return .Ok(dir.clone())
         }
     }
-    .Err("Bloodshot workspace not found (set BDD_BLOODSHOT_WS or install ~/.local/share/bloodshot-repo)")
+    .Err("Bloodshot workspace not found (set CUTAWAY_BLOODSHOT_WS or install ~/.local/share/bloodshot-repo)")
 }
 
 /// True when `path` exists on disk (using `lstat`); propagates non-`NotFound` errors.
@@ -51,9 +51,9 @@ priv fn path_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
 
 /// Returns a unique, valid Blood identifier slug scoped to this process and temp nonce.
 priv fn unique_canary_slug() -> str needs { std.sys.Fs } {
-    let (pid, nonce) = std.sys.Fs.temp_seed("bdd_e2e_canary")
+    let (pid, nonce) = std.sys.Fs.temp_seed("cutaway_e2e_canary")
     let raw_pid = if pid < 0 { 0 } else { pid.to_u64() }
-    "bdd_e2e_canary_${raw_pid}_${nonce}"
+    "cutaway_e2e_canary_${raw_pid}_${nonce}"
 }
 
 /// Waits up to `timeout_ns` for `fd` to satisfy `interest` using `std.sys.Poll` (no sleep).
@@ -194,7 +194,7 @@ priv fn canary_lighting_src(slug: str) -> str {
 }
 
 priv fn canary_main_src(slug: str) -> str {
-    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct Rig { pub shot: ShotId, pub params: DemoParams, pub geo: DemoGeo, pub mats: DemoMaterials, pub plates: CapturePlates }\nimpl bloodshot.Painter for Rig {\n    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {\n        v.stack(\"canary\", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>\n            let t = bloodshot.secs(sample.t_ns)\n            let open = pose_camera(t)\n            let close = pose_camera(t + stage.shutter_s)\n            light_scene(mut stage.scene3d, r.geo, r.mats, r.params, open, close)\n            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.03, bloom_threshold: 1.45, bloom_intensity: 0.04, bloom_radius_px: 16.0, vignette: 0.14 })\n        }\n    }\n}\npub fn build_film(params: DemoParams) -> Result<bloodshot.Scene<Rig>, bloodshot.Error> {\n    try {\n        let g = bloodshot.Geometry3D {}\n        let geo = build_geometry(mut g)\n        let mats = build_materials(params)\n        let plates = load_plates()\n        let _ = word_cues()\n        let _ = fixture_title()\n        let _ = SCREEN_WIDTH_M\n        let _ = SCREEN_HEIGHT_M\n        let seq = bloodshot.Seq.new()\n        let _ = seq.beat(\"Hero\")\n        seq.seek(bloodshot.ms(DURATION_MS))\n        .Ok(bloodshot.Scene<Rig> { title: \"BDD Canary\", duration_ns: bloodshot.ms(DURATION_MS), rig: Rig { shot: ShotId.Hero3DStaticScreen, params, geo, mats, plates }, geometry: move g, spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: [] })\n    } catch { e => .Err(e) }\n}\npub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } {\n    bloodshot.run_parametric_cli(args, bind_controls, build_film)\n}\npub fn main() -> u8 {\n    provide { bloodshot.FilmHost } { run(std.os.args()) }\n}\n"
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct Rig { pub shot: ShotId, pub params: DemoParams, pub geo: DemoGeo, pub mats: DemoMaterials, pub plates: CapturePlates }\nimpl bloodshot.Painter for Rig {\n    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {\n        v.stack(\"canary\", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>\n            let t = bloodshot.secs(sample.t_ns)\n            let open = pose_camera(t)\n            let close = pose_camera(t + stage.shutter_s)\n            light_scene(mut stage.scene3d, r.geo, r.mats, r.params, open, close)\n            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.03, bloom_threshold: 1.45, bloom_intensity: 0.04, bloom_radius_px: 16.0, vignette: 0.14 })\n        }\n    }\n}\npub fn build_film(params: DemoParams) -> Result<bloodshot.Scene<Rig>, bloodshot.Error> {\n    try {\n        let g = bloodshot.Geometry3D {}\n        let geo = build_geometry(mut g)\n        let mats = build_materials(params)\n        let plates = load_plates()\n        let _ = word_cues()\n        let _ = fixture_title()\n        let _ = SCREEN_WIDTH_M\n        let _ = SCREEN_HEIGHT_M\n        let seq = bloodshot.Seq.new()\n        let _ = seq.beat(\"Hero\")\n        seq.seek(bloodshot.ms(DURATION_MS))\n        .Ok(bloodshot.Scene<Rig> { title: \"Cutaway Canary\", duration_ns: bloodshot.ms(DURATION_MS), rig: Rig { shot: ShotId.Hero3DStaticScreen, params, geo, mats, plates }, geometry: move g, spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: [] })\n    } catch { e => .Err(e) }\n}\npub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } {\n    bloodshot.run_parametric_cli(args, bind_controls, build_film)\n}\npub fn main() -> u8 {\n    provide { bloodshot.FilmHost } { run(std.os.args()) }\n}\n"
 }
 
 /// Writes all seven SPEC §6 film module files into the unique temporary example directory `ex_dir`.
@@ -340,7 +340,7 @@ priv fn run_canary_body(ws: str, slug: str, ex_dir: str, built_bin: str, proj: s
     }
     let shots: Vec<ShotFrameSpec> = Vec.new()
     shots.push(ShotFrameSpec { shot_id: "S01", mid_frame: 0, hero_frame: 30, is_3d: true })
-    let cfg = default_orchestrator_config(proj, slug, .Agy, "/usr/local/bin/bdd", move shots)
+    let cfg = default_orchestrator_config(proj, slug, .Agy, "/usr/local/bin/cutaway", move shots)
     match run_pipeline_with(cfg, canary_slot_ok, { _ => .Ok(CriticAction.Clean) }, { _ => .Ok(()) }, { _ => () }) {
         .Ok(.Clean { binary_link, events, cycles, .. }) => {
             let symlink_target = std.sys.Fs.read_link(binary_link) catch {
@@ -393,7 +393,7 @@ test "e2e canary builds real multi-file Bloodshot 3D package passing --lint CLEA
         // Atomic create_dir fails closed if ex_dir already exists; cleanup removes ONLY this run's dir.
         std.sys.Fs.create_dir(ex_dir)?
         let dir = try {
-            std.test.TempDir.with_prefix("bdd-e2e-canary")?
+            std.test.TempDir.with_prefix("cutaway-e2e-canary")?
         } catch {
             e => {
                 std.sys.Fs.remove_tree(ex_dir) ?? ()
@@ -401,7 +401,7 @@ test "e2e canary builds real multi-file Bloodshot 3D package passing --lint CLEA
                 return
             }
         }
-        let expected_link = "${dir.path()}/.bdd/bin/${slug}"
+        let expected_link = "${dir.path()}/.cutaway/bin/${slug}"
         let res = run_canary_body(ws, slug, ex_dir, built_bin, dir.path(), title)
         std.test.TempDir.close_quiet(move dir)
         std.sys.Fs.remove_tree(ex_dir) ?? ()

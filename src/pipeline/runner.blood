@@ -1,5 +1,5 @@
-/// Shared types, validation, streaming SHA-256 and bounded subprocess helpers for `bdd preview`
-/// and `bdd render` (SPEC.md §9.3, §9.4, ADR-002).
+/// Shared types, validation, streaming SHA-256 and bounded subprocess helpers for `cutaway preview`
+/// and `cutaway render` (SPEC.md §9.3, §9.4, ADR-002).
 ///
 /// Pure builders accept environment snapshots and paths directly so unit tests never spawn or
 /// sleep. Rendered deliverables are hashed in 1 MiB streaming chunks (never capped at 256 MiB in
@@ -7,12 +7,12 @@
 /// successful exit-0 runs are never killed or rejected for verbose progress logs.
 namespace bdd.pipeline
 
-/// Relative path to the draft 960x540@30fps MP4 written by `bdd preview --mode draft`.
-pub const DRAFT_MP4_PATH: str = ".bdd/preview-draft.mp4"
-/// Relative path to the mandatory post-render receipt written by `bdd render`.
-pub const RENDER_RECEIPT_PATH: str = ".bdd/render-receipt.json"
+/// Relative path to the draft 960x540@30fps MP4 written by `cutaway preview --mode draft`.
+pub const DRAFT_MP4_PATH: str = ".cutaway/preview-draft.mp4"
+/// Relative path to the mandatory post-render receipt written by `cutaway render`.
+pub const RENDER_RECEIPT_PATH: str = ".cutaway/render-receipt.json"
 /// Relative path to the content-addressed asset store directory.
-pub const CAS_DIR: str = ".bdd/cas"
+pub const CAS_DIR: str = ".cutaway/cas"
 /// Maximum bytes retained in memory from a subprocess log stream (64 KiB).
 pub const RUNNER_MAX_OUTPUT_BYTES: u64 = 65536
 /// Streaming chunk size used when hashing rendered deliverables (1 MiB).
@@ -35,7 +35,7 @@ pub struct BoundedAppendResult { pub bytes: std.bytes.Bytes, pub truncated: bool
 /// Captured text and truncation flag from a subprocess run.
 pub struct RunCapture { pub output: str, pub truncated: bool }
 
-/// Relative path to the verified film binary `.bdd/bin/<demo_slug>` after slug validation.
+/// Relative path to the verified film binary `.cutaway/bin/<demo_slug>` after slug validation.
 pub fn bin_path_for_slug(demo_slug: str) -> Result<str, str> {
     if !bdd.board.valid_slug(demo_slug) {
         return .Err("invalid demo_slug for runner: ${demo_slug}")

@@ -2,7 +2,7 @@
 ///
 /// Exercises config validation, framing and bounded chunked line reading, the full
 /// `initialize` -> `session/new` -> `session/prompt` handshake, cooperative `session/request_permission`
-/// policy enforcement (reads, owned writes, `.bdd/tmp/`, allowlisted commands, and fail-closed denies),
+/// policy enforcement (reads, owned writes, `.cutaway/tmp/`, allowlisted commands, and fail-closed denies),
 /// unknown request handling, and malformed frame rejection. Zero subprocesses and zero sleeps.
 /// Every test function contains direct top-level `assert(...)` calls.
 namespace bdd.harness
@@ -11,9 +11,9 @@ priv fn acp_test_cfg(move owned: str) -> AcpConfig {
     let skills = Vec.new()
     skills.push(".agents/skills/bloodshot/SKILL.md")
     AcpConfig {
-        work_dir: "/proj/.bdd/work",
+        work_dir: "/proj/.cutaway/work",
         project_dir: "/proj",
-        bdd_bin: "/usr/local/bin/bdd",
+        bdd_bin: "/usr/local/bin/cutaway",
         slot_id: "Geo",
         owned_file: owned,
         prompt: "build bevelled laptop mesh",
@@ -52,7 +52,7 @@ test "validate_acp_config accepts valid config and rejects unsafe paths, slot, o
     trav.project_dir = "/proj/../escape"
     assert(validate_acp_config(trav) is .Err(_))
     let bad_bin = acp_test_cfg("film/geo.blood")
-    bad_bin.bdd_bin = "/bin/bdd\n--evil"
+    bad_bin.bdd_bin = "/bin/cutaway\n--evil"
     assert(validate_acp_config(bad_bin) is .Err(_))
     let bad_owned = acp_test_cfg("../evil.blood")
     assert(validate_acp_config(bad_owned) is .Err(_))
@@ -74,7 +74,7 @@ test "encode_frame and stderr_log_path enforce framing invariants and path valid
     assert(encode_frame("{\"a\":\"x\ny\"}") is .Err(_))
     assert(encode_frame("{\"a\":\"x\ry\"}") is .Err(_))
     assert(encode_frame("{\"a\":\"x\0y\"}") is .Err(_))
-    assert(stderr_log_path("/proj", "Geo") == .Ok("/proj/.bdd/logs/Geo.stderr.log"))
+    assert(stderr_log_path("/proj", "Geo") == .Ok("/proj/.cutaway/logs/Geo.stderr.log"))
     assert(stderr_log_path("rel/proj", "Geo") is .Err(_))
     assert(stderr_log_path("/proj", "../x") is .Err(_))
 }
@@ -97,7 +97,7 @@ test "LineReader handles split chunks, CRLF, multi-line chunks, and enforces max
     assert(next_line(mut exact) == .Ok(.Some("12345")))
 }
 
-test "full ACP handshake sends initialize, session/new with bdd_whiteboard MCP, and session/prompt" {
+test "full ACP handshake sends initialize, session/new with cutaway_whiteboard MCP, and session/prompt" {
     let .Ok((session, init_line)) = start_acp_session(acp_test_cfg("film/geo.blood")) else {
         std.test.fail_msg("start_acp_session failed")
         return
@@ -110,10 +110,10 @@ test "full ACP handshake sends initialize, session/new with bdd_whiteboard MCP, 
     let s1 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
     let sn_v = std.json.Value.parse(acp_step_send_line(s1))?
     assert(sn_v.get("method")?.as_str() == .Some("session/new"))
-    assert(sn_v.get("params")?.get("cwd")?.as_str() == .Some("/proj/.bdd/work"))
+    assert(sn_v.get("params")?.get("cwd")?.as_str() == .Some("/proj/.cutaway/work"))
     let srv = sn_v.get("params")?.get("mcpServers")?.at(0)?
-    assert(srv.get("name")?.as_str() == .Some("bdd_whiteboard"))
-    assert(srv.get("command")?.as_str() == .Some("/usr/local/bin/bdd"))
+    assert(srv.get("name")?.as_str() == .Some("cutaway_whiteboard"))
+    assert(srv.get("command")?.as_str() == .Some("/usr/local/bin/cutaway"))
     assert(srv.get("args")?.at(0)?.as_str() == .Some("mcp-board"))
     assert(srv.get("args")?.at(1)?.as_str() == .Some("--project"))
     assert(srv.get("args")?.at(2)?.as_str() == .Some("/proj"))
@@ -130,15 +130,15 @@ test "full ACP handshake sends initialize, session/new with bdd_whiteboard MCP, 
     assert(s4 is .Finished { outcome: .Success { stop_reason: "end_turn" } })
 }
 
-test "permission gate allows workspace/skills reads, owned_file writes, .bdd/tmp writes, and allowlisted commands" {
+test "permission gate allows workspace/skills reads, owned_file writes, .cutaway/tmp writes, and allowlisted commands" {
     let cfg = acp_test_cfg("film/geo.blood")
-    let read_ws = std.json.Value.parse(acp_perm_json(10, "read", "{\"path\":\"/proj/.bdd/work/film/spec.blood\"}", "[]"))?.get("params")?
+    let read_ws = std.json.Value.parse(acp_perm_json(10, "read", "{\"path\":\"/proj/.cutaway/work/film/spec.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_ws)) == "allow:allow-1")
     let read_skill = std.json.Value.parse(acp_perm_json(11, "read", "{\"path\":\"/proj/.agents/skills/bloodshot/SKILL.md\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_skill)) == "allow:allow-1")
-    let write_owned = std.json.Value.parse(acp_perm_json(12, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    let write_owned = std.json.Value.parse(acp_perm_json(12, "edit", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_owned)) == "allow:allow-1")
-    let write_tmp = std.json.Value.parse(acp_perm_json(13, "write", "{\"path\":\"/proj/.bdd/work/.bdd/tmp/scratch.txt\"}", "[]"))?.get("params")?
+    let write_tmp = std.json.Value.parse(acp_perm_json(13, "write", "{\"path\":\"/proj/.cutaway/work/.cutaway/tmp/scratch.txt\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_tmp)) == "allow:allow-1")
     let cmd_blood = std.json.Value.parse(acp_perm_json(14, "execute", "{\"command\":\"blood test\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_blood)) == "allow:allow-1")
@@ -155,25 +155,25 @@ test "permission gate fails closed on out-of-scope paths, read-only critic write
     let ro_cfg = acp_test_cfg("")
     let read_etc = std.json.Value.parse(acp_perm_json(20, "read", "{\"path\":\"/etc/passwd\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_etc)) == "deny:deny-1")
-    let read_prefix = std.json.Value.parse(acp_perm_json(21, "read", "{\"path\":\"/proj/.bdd/work2/secret\"}", "[]"))?.get("params")?
+    let read_prefix = std.json.Value.parse(acp_perm_json(21, "read", "{\"path\":\"/proj/.cutaway/work2/secret\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_prefix)) == "deny:deny-1")
-    let read_trav = std.json.Value.parse(acp_perm_json(22, "read", "{\"path\":\"/proj/.bdd/work/../whiteboard.db\"}", "[]"))?.get("params")?
+    let read_trav = std.json.Value.parse(acp_perm_json(22, "read", "{\"path\":\"/proj/.cutaway/work/../whiteboard.db\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_trav)) == "deny:deny-1")
-    let write_other = std.json.Value.parse(acp_perm_json(23, "edit", "{\"path\":\"/proj/.bdd/work/film/materials.blood\"}", "[]"))?.get("params")?
+    let write_other = std.json.Value.parse(acp_perm_json(23, "edit", "{\"path\":\"/proj/.cutaway/work/film/materials.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_other)) == "deny:deny-1")
-    let write_ro = std.json.Value.parse(acp_perm_json(24, "write", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    let write_ro = std.json.Value.parse(acp_perm_json(24, "write", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(ro_cfg, "sess-1", write_ro)) == "deny:deny-1")
     let cmd_meta = std.json.Value.parse(acp_perm_json(25, "execute", "{\"command\":\"blood test; rm -rf /\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_meta)) == "deny:deny-1")
     let cmd_sh = std.json.Value.parse(acp_perm_json(26, "execute", "{\"command\":\"sh -c id\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_sh)) == "deny:deny-1")
-    let wrong_sid = std.json.Value.parse("{\"sessionId\":\"other\",\"toolCall\":{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.bdd/work/a\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"}]}")?
+    let wrong_sid = std.json.Value.parse("{\"sessionId\":\"other\",\"toolCall\":{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.cutaway/work/a\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"}]}")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", wrong_sid)) == "cancel")
-    let delete_kind = std.json.Value.parse(acp_perm_json(27, "delete", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    let delete_kind = std.json.Value.parse(acp_perm_json(27, "delete", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", delete_kind)) == "deny:deny-1")
     let empty_loc = std.json.Value.parse(acp_perm_json(28, "edit", "{}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", empty_loc)) == "deny:deny-1")
-    let bad_loc = std.json.Value.parse(acp_perm_json(29, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[{\"path\":\"/proj/.bdd/work/film/spec.blood\"}]"))?.get("params")?
+    let bad_loc = std.json.Value.parse(acp_perm_json(29, "edit", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[{\"path\":\"/proj/.cutaway/work/film/spec.blood\"}]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_loc)) == "deny:deny-1")
 }
 
@@ -184,7 +184,7 @@ test "handle_acp_line answers permission requests and unknown methods, and fails
     }
     let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
     let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}")
-    let perm_step = handle_acp_line(mut session, acp_perm_json(9, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))
+    let perm_step = handle_acp_line(mut session, acp_perm_json(9, "edit", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[]"))
     let perm_v = std.json.Value.parse(acp_step_send_line(perm_step))?
     assert(perm_v.get("id")?.as_u64() == .Some(9))
     assert(perm_v.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("allow-1"))
@@ -201,13 +201,13 @@ test "handle_acp_line answers permission requests and unknown methods, and fails
 
 test "permission gate closes empty/malformed locations, missing sessionId, and blood run gates" {
     let cfg = acp_test_cfg("film/geo.blood")
-    let empty_loc_obj = std.json.Value.parse(acp_perm_json(30, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[{}]"))?.get("params")?
+    let empty_loc_obj = std.json.Value.parse(acp_perm_json(30, "edit", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[{}]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", empty_loc_obj)) == "deny:deny-1")
-    let empty_loc_path = std.json.Value.parse(acp_perm_json(31, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[{\"path\":\"\"}]"))?.get("params")?
+    let empty_loc_path = std.json.Value.parse(acp_perm_json(31, "edit", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "[{\"path\":\"\"}]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", empty_loc_path)) == "deny:deny-1")
-    let bad_locs_type = std.json.Value.parse(acp_perm_json(32, "read", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "\"oops\""))?.get("params")?
+    let bad_locs_type = std.json.Value.parse(acp_perm_json(32, "read", "{\"path\":\"/proj/.cutaway/work/film/geo.blood\"}", "\"oops\""))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_locs_type)) == "deny:deny-1")
-    let missing_sid = std.json.Value.parse("{\"toolCall\":{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.bdd/work/a\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}")?
+    let missing_sid = std.json.Value.parse("{\"toolCall\":{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.cutaway/work/a\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", missing_sid)) == "deny:deny-1")
     let blood_run_str = std.json.Value.parse(acp_perm_json(33, "execute", "{\"command\":\"blood run evil.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", blood_run_str)) == "deny:deny-1")
@@ -228,21 +228,21 @@ test "permission gate closes empty/malformed locations, missing sessionId, and b
 test "critic is denied writes to live, staging, and unread candidate override paths" {
     let writer_cfg = acp_test_cfg("film/geo.blood")
     let critic_cfg = acp_test_cfg("")
-    let live_proj = std.json.Value.parse(acp_perm_json(40, "write", "{\"path\":\"/proj/.bdd/params.override.json\"}", "[]"))?.get("params")?
+    let live_proj = std.json.Value.parse(acp_perm_json(40, "write", "{\"path\":\"/proj/.cutaway/params.override.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", live_proj)) == "deny:deny-1")
-    let live_work = std.json.Value.parse(acp_perm_json(41, "write", "{\"path\":\"/proj/.bdd/work/.bdd/params.override.json\"}", "[]"))?.get("params")?
+    let live_work = std.json.Value.parse(acp_perm_json(41, "write", "{\"path\":\"/proj/.cutaway/work/.cutaway/params.override.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", live_work)) == "deny:deny-1")
-    let tmp_staging = std.json.Value.parse(acp_perm_json(42, "write", "{\"path\":\"/proj/.bdd/params.override.tmp.json\"}", "[]"))?.get("params")?
+    let tmp_staging = std.json.Value.parse(acp_perm_json(42, "write", "{\"path\":\"/proj/.cutaway/params.override.tmp.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", tmp_staging)) == "deny:deny-1")
-    let tmp_work = std.json.Value.parse(acp_perm_json(43, "write", "{\"path\":\"/proj/.bdd/work/.bdd/params.override.tmp.json\"}", "[]"))?.get("params")?
+    let tmp_work = std.json.Value.parse(acp_perm_json(43, "write", "{\"path\":\"/proj/.cutaway/work/.cutaway/params.override.tmp.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", tmp_work)) == "deny:deny-1")
-    let cand_proj = std.json.Value.parse(acp_perm_json(44, "write", "{\"path\":\"/proj/.bdd/params.override.candidate.json\"}", "[]"))?.get("params")?
+    let cand_proj = std.json.Value.parse(acp_perm_json(44, "write", "{\"path\":\"/proj/.cutaway/params.override.candidate.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", cand_proj)) == "deny:deny-1")
     assert(acp_perm_decision_tag(decide_permission(writer_cfg, "sess-1", cand_proj)) == "deny:deny-1")
-    let cand_work = std.json.Value.parse(acp_perm_json(45, "write", "{\"path\":\"/proj/.bdd/work/.bdd/params.override.candidate.json\"}", "[]"))?.get("params")?
+    let cand_work = std.json.Value.parse(acp_perm_json(45, "write", "{\"path\":\"/proj/.cutaway/work/.cutaway/params.override.candidate.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", cand_work)) == "deny:deny-1")
     assert(acp_perm_decision_tag(decide_permission(writer_cfg, "sess-1", cand_work)) == "deny:deny-1")
-    let scratch_ok = std.json.Value.parse(acp_perm_json(46, "write", "{\"path\":\"/proj/.bdd/work/.bdd/tmp/notes.json\"}", "[]"))?.get("params")?
+    let scratch_ok = std.json.Value.parse(acp_perm_json(46, "write", "{\"path\":\"/proj/.cutaway/work/.cutaway/tmp/notes.json\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(critic_cfg, "sess-1", scratch_ok)) == "allow:allow-1")
 }
 
@@ -251,24 +251,24 @@ test "decide_permission_fs refuses symlinks on reads, owned writes, and critic s
         let dir = std.test.TempDir.with_prefix("acp-symlink")?
         defer std.test.TempDir.close_quiet(move dir)
         let proj = "${dir.path()}/proj"
-        let work = "${proj}/.bdd/work"
+        let work = "${proj}/.cutaway/work"
         let outside = "${dir.path()}/outside.txt"
         std.sys.write_text(outside, "secret")?
         std.sys.Fs.make_dir_all("${work}/film")?
-        std.sys.Fs.make_dir_all("${work}/.bdd/tmp")?
-        std.sys.Fs.make_dir_all("${proj}/.bdd")?
+        std.sys.Fs.make_dir_all("${work}/.cutaway/tmp")?
+        std.sys.Fs.make_dir_all("${proj}/.cutaway")?
         std.sys.write_text("${work}/film/ok.blood", "ok")?
         std.sys.Fs.symlink(outside, "${work}/film/geo.blood")?
-        std.sys.Fs.symlink(outside, "${work}/.bdd/tmp/scratch.json")?
-        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/bdd", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
-        let ro_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/bdd", slot_id: "Critic", owned_file: "", prompt: "p", skill_refs: Vec.new() }
+        std.sys.Fs.symlink(outside, "${work}/.cutaway/tmp/scratch.json")?
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
+        let ro_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "p", skill_refs: Vec.new() }
         let read_ok = std.json.Value.parse(acp_perm_json(50, "read", "{\"path\":\"${work}/film/ok.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", read_ok)) == "allow:allow-1")
         let read_sym = std.json.Value.parse(acp_perm_json(51, "read", "{\"path\":\"${work}/film/geo.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", read_sym)) == "deny:deny-1")
         let write_sym = std.json.Value.parse(acp_perm_json(52, "edit", "{\"path\":\"${work}/film/geo.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", write_sym)) == "deny:deny-1")
-        let critic_sym = std.json.Value.parse(acp_perm_json(53, "write", "{\"path\":\"${work}/.bdd/tmp/scratch.json\"}", "[]"))?.get("params")?
+        let critic_sym = std.json.Value.parse(acp_perm_json(53, "write", "{\"path\":\"${work}/.cutaway/tmp/scratch.json\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(ro_cfg, "sess-1", critic_sym)) == "deny:deny-1")
         let .Ok((live_sess, _)) = start_acp_session(cfg) else {
             std.test.fail_msg("start_acp_session failed")
@@ -286,7 +286,7 @@ test "acp_spawn_options sets own_group and session timeout helpers bound waits" 
     let opts = acp_spawn_options()
     assert(opts.own_group)
     assert(!opts.detached)
-    let cmd = acp_command("/proj/.bdd/work", driver_argv(DriverKind.Agy, "", ""))
+    let cmd = acp_command("/proj/.cutaway/work", driver_argv(DriverKind.Agy, "", ""))
     assert(cmd.timeout_ns == ACP_SESSION_TIMEOUT_NS)
     assert(cmd.timeout_ns > 0)
     assert(remaining_timeout_ns(100, 120, 50) == 0)
@@ -298,11 +298,11 @@ test "permission gate restricts ffmpeg/afconvert to fixed info flags and validat
     let cfg = acp_test_cfg("film/geo.blood")
     let ff_exfil = std.json.Value.parse(acp_perm_json(60, "execute", "{\"command\":\"ffmpeg -i /Users/alice/.ssh/id_rsa -y /tmp/out.mp4\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_exfil)) == "deny:deny-1")
-    let ff_arr_exfil = std.json.Value.parse(acp_perm_json(61, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"/proj/.bdd/work/in.mov\",\"-y\",\"/tmp/out.mp4\"]}", "[]"))?.get("params")?
+    let ff_arr_exfil = std.json.Value.parse(acp_perm_json(61, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"/proj/.cutaway/work/in.mov\",\"-y\",\"/tmp/out.mp4\"]}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_arr_exfil)) == "deny:deny-1")
-    let ff_in_ws = std.json.Value.parse(acp_perm_json(62, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"/proj/.bdd/work/in.mov\",\"/proj/.bdd/work/.bdd/tmp/out.mp4\"]}", "[]"))?.get("params")?
+    let ff_in_ws = std.json.Value.parse(acp_perm_json(62, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"/proj/.cutaway/work/in.mov\",\"/proj/.cutaway/work/.cutaway/tmp/out.mp4\"]}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_in_ws)) == "deny:deny-1")
-    let ff_proto = std.json.Value.parse(acp_perm_json(63, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"file:/etc/passwd\",\"/proj/.bdd/work/.bdd/tmp/out.mp4\"]}", "[]"))?.get("params")?
+    let ff_proto = std.json.Value.parse(acp_perm_json(63, "execute", "{\"command\":[\"ffmpeg\",\"-i\",\"file:/etc/passwd\",\"/proj/.cutaway/work/.cutaway/tmp/out.mp4\"]}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_proto)) == "deny:deny-1")
     let ff_bare = std.json.Value.parse(acp_perm_json(64, "execute", "{\"command\":\"ffmpeg\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_bare)) == "deny:deny-1")
@@ -310,7 +310,7 @@ test "permission gate restricts ffmpeg/afconvert to fixed info flags and validat
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", ff_help)) == "allow:allow-1")
     let af_exfil = std.json.Value.parse(acp_perm_json(66, "execute", "{\"command\":\"afconvert /Users/alice/.ssh/id_rsa /tmp/out.wav\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", af_exfil)) == "deny:deny-1")
-    let af_files = std.json.Value.parse(acp_perm_json(67, "execute", "{\"command\":[\"afconvert\",\"-f\",\"WAVE\",\"/proj/.bdd/work/in.wav\",\"/proj/.bdd/work/.bdd/tmp/out.wav\"]}", "[]"))?.get("params")?
+    let af_files = std.json.Value.parse(acp_perm_json(67, "execute", "{\"command\":[\"afconvert\",\"-f\",\"WAVE\",\"/proj/.cutaway/work/in.wav\",\"/proj/.cutaway/work/.cutaway/tmp/out.wav\"]}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", af_files)) == "deny:deny-1")
     let af_hf = std.json.Value.parse(acp_perm_json(68, "execute", "{\"command\":\"afconvert -hf\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", af_hf)) == "allow:allow-1")
@@ -324,7 +324,7 @@ test "permission gate restricts ffmpeg/afconvert to fixed info flags and validat
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", blood_tilde)) == "deny:deny-1")
     let blood_short = std.json.Value.parse(acp_perm_json(73, "execute", "{\"command\":\"blood check -o/etc/passwd\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", blood_short)) == "deny:deny-1")
-    let blood_ok = std.json.Value.parse(acp_perm_json(74, "execute", "{\"command\":\"blood check /proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    let blood_ok = std.json.Value.parse(acp_perm_json(74, "execute", "{\"command\":\"blood check /proj/.cutaway/work/film/geo.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", blood_ok)) == "allow:allow-1")
     let blood_rel_ok = std.json.Value.parse(acp_perm_json(75, "execute", "{\"command\":\"blood check film/geo.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", blood_rel_ok)) == "allow:allow-1")
@@ -337,12 +337,12 @@ test "decide_permission_fs refuses symlink argv operands on execute" {
         let dir = std.test.TempDir.with_prefix("acp-exec-sym")?
         defer std.test.TempDir.close_quiet(move dir)
         let proj = "${dir.path()}/proj"
-        let work = "${proj}/.bdd/work"
+        let work = "${proj}/.cutaway/work"
         let outside = "${dir.path()}/outside.blood"
         std.sys.write_text(outside, "secret")?
         std.sys.Fs.make_dir_all("${work}/film")?
         std.sys.Fs.symlink(outside, "${work}/film/geo.blood")?
-        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/bdd", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Geo", owned_file: "film/geo.blood", prompt: "p", skill_refs: Vec.new() }
         let sym_abs = std.json.Value.parse(acp_perm_json(80, "execute", "{\"command\":\"blood check ${work}/film/geo.blood\"}", "[]"))?.get("params")?
         assert(acp_perm_decision_tag(decide_permission_fs(cfg, "sess-1", sym_abs)) == "deny:deny-1")
         let sym_rel = std.json.Value.parse(acp_perm_json(81, "execute", "{\"command\":\"blood check film/geo.blood\"}", "[]"))?.get("params")?

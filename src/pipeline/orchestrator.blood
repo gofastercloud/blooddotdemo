@@ -4,11 +4,11 @@
 /// `std.tasks.for_n_bounded`) -> Wave 3 sequential wiring (Lighting -> Compositor) -> Wave 4
 /// verification and Parameter-First Visual Critic with bounded (`<= 2`) targeted slot bounces.
 /// Emits plain structured single-line progress records (no `pkg/tui`, no `.Env`) and links
-/// `.bdd/bin/<slug>` -> `../../target/<slug>` only after Wave 4 passes cleanly.
+/// `.cutaway/bin/<slug>` -> `../../target/<slug>` only after Wave 4 passes cleanly.
 namespace bdd.pipeline
 
 /// Directory holding verified film binary symlinks, relative to the project root.
-pub const BIN_DIR: str = ".bdd/bin"
+pub const BIN_DIR: str = ".cutaway/bin"
 /// Default and maximum Wave 2 parallel worker fan-out (four specialist roles).
 pub const DEFAULT_CONCURRENCY: u64 = 4
 pub const MAX_CONCURRENCY: u64 = 4
@@ -16,7 +16,7 @@ pub const MAX_CONCURRENCY: u64 = 4
 pub const MAX_CRITIC_CYCLES: u64 = 2
 priv const PROGRESS_DETAIL_MAX_BYTES: u64 = 200
 
-/// Configuration for one `bdd build` orchestration run.
+/// Configuration for one `cutaway build` orchestration run.
 pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64 }
 /// One scheduled DAG node derived from a specialist role (SPEC.md §6).
 pub struct SlotPlan { pub wave: u64, pub role: bdd.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
@@ -41,7 +41,7 @@ priv struct Wave2Input { cfg: OrchestratorConfig, plan: SlotPlan, prompt: str, a
 
 /// Returns an `OrchestratorConfig` populated with SPEC.md §3.2 / §8 / §9.2 defaults.
 pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: bdd.harness.DriverKind, bdd_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
-    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.bdd/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES }
+    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES }
 }
 
 /// Validates slug, paths, concurrency, bounce ceiling and shot list before running any wave.
@@ -111,20 +111,20 @@ pub fn sanitise_detail(raw: str) -> str {
 pub fn format_progress_line(ev: ProgressEvent) -> str { "wave=${ev.wave} slot=${ev.slot_id} role=${ev.role} status=${status_label(ev.status)} attempt=${ev.attempt} detail=${sanitise_detail(ev.detail)}" }
 
 /// Writes one formatted progress line to stderr (`needs { std.sys.Stdio }`).
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 pub fn write_progress_stderr(ev: ProgressEvent) -> () needs { std.sys.Stdio } {
     let line = format_progress_line(ev)
     line.push("\n")
     std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) catch { _ => () }
 }
 
-/// Absolute path of the verified binary symlink `<project_dir>/.bdd/bin/<demo_slug>`.
+/// Absolute path of the verified binary symlink `<project_dir>/.cutaway/bin/<demo_slug>`.
 pub fn bin_link_path(project_dir: str, demo_slug: str) -> Result<str, str> { if !bdd.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary link: ${demo_slug}") } else { .Ok("${project_dir}/${BIN_DIR}/${demo_slug}") } }
 
-/// Relative symlink target from `.bdd/bin/<slug>` to `target/<slug>`.
+/// Relative symlink target from `.cutaway/bin/<slug>` to `target/<slug>`.
 pub fn bin_target_rel(demo_slug: str) -> Result<str, str> { if !bdd.board.valid_slug(demo_slug) { .Err("invalid demo_slug for binary target: ${demo_slug}") } else { .Ok("../../target/${demo_slug}") } }
 
-/// Links `<project_dir>/.bdd/bin/<slug>` -> `../../target/<slug>` after verifying the target is a
+/// Links `<project_dir>/.cutaway/bin/<slug>` -> `../../target/<slug>` after verifying the target is a
 /// real regular file. Idempotent when the link already matches; refuses to replace foreign entries.
 pub fn link_verified_binary(project_dir: str, demo_slug: str) -> Result<str, str> needs { std.sys.Fs } {
     if project_dir.len() == 0 || bdd.harness.has_ctrl_byte(project_dir) { return .Err("project_dir is invalid for binary linking") }
@@ -152,7 +152,7 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 }
 
 /// Executes all 4 waves against live harness drivers with bounded parallel Wave 2 fan-out.
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: no production caller until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: no production caller until cutaway build wires src/main.blood (SPEC 9.2, 10).
 pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
     let plan = build_wave_plan(cfg.shots)?
@@ -179,7 +179,7 @@ priv fn run_initial_waves(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: 
     .None
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_initial_waves_live(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     for p in plans_for_wave(plan, 1) { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }
     let w2 = plans_for_wave(plan, 2)
@@ -210,7 +210,7 @@ priv fn commit_wave2_results(cfg: OrchestratorConfig, slots: [SlotPlan], inputs:
     .None
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], results: [SlotResult], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     for i in 0..slots.len() {
         let p = slots[i]
@@ -245,7 +245,7 @@ priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: R
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
@@ -284,7 +284,7 @@ priv fn run_wave4_loop(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: Run
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_wave4_live_loop(cfg: OrchestratorConfig, plan: [SlotPlan], ver_cfg: VerifierConfig, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     loop {
         record_event(mut state, 4, "Verify", "critic", .Running, state.critic_cycles + 1, "verifying", on_progress)
@@ -330,7 +330,7 @@ priv fn rerun_from_target(cfg: OrchestratorConfig, plan: [SlotPlan], target: Slo
     run_slot_with_retries(cfg, target, mut state, run_slot, on_progress)
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn rerun_from_target_live(cfg: OrchestratorConfig, plan: [SlotPlan], target: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if target.wave == 1 { return run_initial_waves_live(cfg, plan, mut state, on_progress) }
     if target.wave == 2 {
@@ -397,7 +397,7 @@ priv fn ensure_bin_symlink(link_path: str, rel_target: str) -> Result<str, str> 
 }
 
 priv fn open_board_ro_if_present(project_dir: str) -> Result<Option<bsqlite.Database>, str> needs { std.sys.Fs } {
-    let path = "${project_dir}/.bdd/whiteboard.db"
+    let path = "${project_dir}/.cutaway/whiteboard.db"
     let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(.None), _ => return .Err("cannot inspect whiteboard database: ${path}") }
     if st.kind != std.sys.FileKind.File { return .Err("whiteboard path is not a regular file: ${path}") }
     try { .Ok(.Some(bdd.board.open_board_ro(path)?)) } catch { _ => .Err("cannot open whiteboard read-only: ${path}") }
@@ -431,9 +431,9 @@ priv fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move 
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let driver = match bdd.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.bdd/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
+    let driver = match bdd.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
     let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
     let res = match cfg.harness {
         .Claude => match bdd.harness.run_worker(move driver, cfg.work_dir.clone(), prompt.clone(), bdd.harness.default_tools()) {
@@ -446,7 +446,7 @@ priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> S
     attach_live_receipt(cfg.project_dir, p, before_id, move res)
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let acp_cfg = bdd.harness.AcpConfig { work_dir: cfg.work_dir.clone(), project_dir: cfg.project_dir.clone(), bdd_bin: cfg.bdd_bin.clone(), slot_id: p.slot_id.clone(), owned_file: p.owned_file.clone(), prompt: prompt.clone(), skill_refs: Vec.new() }
     let (session, init_line) = match bdd.harness.start_acp_session(move acp_cfg) { .Ok(pair) => pair, .Err(why) => return slot_fail(p.slot_id, why) }
@@ -464,12 +464,12 @@ priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConf
 
 priv fn slot_fail(slot_id: str, reason: str) -> SlotResult { SlotResult { slot_id: slot_id.clone(), outcome: .Failed { reason: reason.clone() }, receipt: .None, critic_json: "" } }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn acp_slot_result(slot_id: str, res: Result<bdd.harness.AcpOutcome, str>) -> SlotResult {
     match res { .Ok(.Success { stop_reason }) => SlotResult { slot_id: slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: stop_reason.clone() }, .Ok(.Failed { reason }) => slot_fail(slot_id, reason), .Err(why) => slot_fail(slot_id, why) }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let t1 = run_tier1(ver_cfg)?
     if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
@@ -480,7 +480,7 @@ priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -
     match res.outcome { .Completed => parse_critic_action(res.critic_json), .Bounced { reason } => .Err("critic bounced: ${reason}"), .Failed { reason } => .Err("critic failed: ${reason}") }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until bdd build wires src/main.blood (SPEC 9.2, 10).
+// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let out_dir = "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}"
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => return .Err("cannot create ${out_dir}") }

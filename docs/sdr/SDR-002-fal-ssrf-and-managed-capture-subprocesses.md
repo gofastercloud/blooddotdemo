@@ -6,7 +6,7 @@
 
 ## Context
 
-Two runtime edges cross process or network boundaries during `bdd build`:
+Two runtime edges cross process or network boundaries during `cutaway build`:
 1. **Fal.ai Audio Client (`src/media/fal_client.blood`):** Authenticates to `https://queue.fal.run` with `$FAL_KEY`, polls SSE status streams, parses a JSON result payload containing a temporary audio URL, and downloads up to `128 MiB` of audio bytes.
 2. **Capture & Dev-Server Subprocesses (`src/media/capture_ingest.blood`):** Optionally launches a user-supplied `--start-cmd` dev server, attaches `bloodwright`/Chromium to the target WebApp (or loopback CDP), and invokes `ffmpeg`/`ffprobe` to transcode WebM captures into all-intra ProRes `.mov` blobs.
 
@@ -28,20 +28,20 @@ Without strict egress validation, a tampered or unexpected result URL from the F
      - Disable automatic redirects or re-validate every `Location` hop against the same HTTPS host allowlist while stripping `Authorization` headers across origins.
 3. **Bounded Reads & Immediate Caching:**
    - Status streams cap at `FAL_MAX_STATUS_BYTES = 1 MiB` and `FAL_MAX_STREAM_READS = 5`.
-   - Audio downloads cap at `FAL_MAX_AUDIO_BYTES = 128 MiB`, request timeout `FAL_TIMEOUT_MS = 900 s`, and persist immediately into `.bdd/cas/<sha256>.<ext>` before temporary URLs expire.
+   - Audio downloads cap at `FAL_MAX_AUDIO_BYTES = 128 MiB`, request timeout `FAL_TIMEOUT_MS = 900 s`, and persist immediately into `.cutaway/cas/<sha256>.<ext>` before temporary URLs expire.
 
 ### Part B — Managed `own_group` Capture & Dev-Server Child Lifecycle
 
 1. **Process-Group Ownership (Required Before Live Wiring):**
    - Every spawned dev server (`--start-cmd`), `bloodwright`/Chromium capture worker, and `ffmpeg`/`ffprobe` invocation must launch in its own process group (`own_group` / `setpgid(0, 0)`).
    - Detached shell backgrounding (`sh -c "(${start_cmd}) >/dev/null 2>&1 &"`) is prohibited because it orphans grandchildren outside parent tracking.
-   - `bdd` owns a scoped teardown guard (`defer` / structured exit path): on normal completion, readiness timeout, build failure, or `SIGINT`/`SIGTERM`, it signals the entire process group (`SIGTERM` → bounded grace period → `SIGKILL` fallback) and reaps child PIDs (`waitpid`) so zero orphan servers or Chromium tabs survive.
+   - `cutaway` owns a scoped teardown guard (`defer` / structured exit path): on normal completion, readiness timeout, build failure, or `SIGINT`/`SIGTERM`, it signals the entire process group (`SIGTERM` → bounded grace period → `SIGKILL` fallback) and reaps child PIDs (`waitpid`) so zero orphan servers or Chromium tabs survive.
 2. **Bounded Execution & Atomic Media Ingest:**
    - `ffmpeg` and `ffprobe` run via `std.sys.argv_command` (no shell interpolation) with explicit timeouts and bounded stderr/stdout handling.
    - `.mov` normalisation writes to `<sha256>.partial.mov`, verifies `prores`, `1920x1080`, `60 fps` via `ffprobe`, and renames atomically into `<cas_dir>/<sha256>.mov` — cleaning up `.partial.mov` on any failure.
 3. **Loopback CDP & Auth State Hygiene:**
    - `--cdp-url` must parse to `ws://` or `wss://` on loopback (`127.0.0.1` or `[::1]`) only; remote debug endpoints are rejected fail-closed.
-   - `--storage-state` (e.g. `.bdd/auth.json`) is passed only to the capture worker, never committed to git, and never passed to `board_register_asset` or receipts.
+   - `--storage-state` (e.g. `.cutaway/auth.json`) is passed only to the capture worker, never committed to git, and never passed to `board_register_asset` or receipts.
 
 ## Current Baseline vs Required Hardening
 

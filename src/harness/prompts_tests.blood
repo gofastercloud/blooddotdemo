@@ -179,8 +179,8 @@ test "critic prompt is read-only, parameter-first, and emits override_json in Pa
     assert text.contains("verify_frame")
     assert text.contains("Rule 1 (Parameter-first)")
     assert text.contains("Rule 2 (Targeted bounce)")
-    assert text.contains("Never write .bdd/params.override.json")
-    assert text.contains(".bdd/params.override.tmp.json")
+    assert text.contains("Never write .cutaway/params.override.json")
+    assert text.contains(".cutaway/params.override.tmp.json")
     assert text.contains("verifier.blood")
     assert text.contains("--params-json")
     assert !text.contains("params.override.candidate.json")
@@ -194,7 +194,7 @@ test "producer prompt points at the director skill and the keyframe-first rule" 
             ""
         }
     }
-    assert text.contains(".agents/skills/bdd-director/SKILL.md")
+    assert text.contains(".agents/skills/cutaway-director/SKILL.md")
     assert text.contains("BLOODSHOT_SPP=8 640x360")
     assert text.contains("FilmParams --set tuning")
     assert text.contains("Never start a heavy 30 s per frame MetalRT render")
@@ -212,7 +212,7 @@ test "only the producer prompt carries the director skill pointer" {
             ""
         }
     }
-    assert !capture.contains("bdd-director")
+    assert !capture.contains("cutaway-director")
     let critic = match build_prompt(.Critic, "Critic", "S01", Vec.new()) {
         .Ok(t) => t,
         .Err(why) => {
@@ -220,7 +220,7 @@ test "only the producer prompt carries the director skill pointer" {
             ""
         }
     }
-    assert !critic.contains("bdd-director")
+    assert !critic.contains("cutaway-director")
 }
 
 test "build_prompt refuses an invalid slot id" {
@@ -240,8 +240,8 @@ test "build_prompt refuses a prompt over 8 KiB" {
 }
 
 test "open_driver accepts a valid film/-prefixed lease and a read-only lease" {
-    assert open_driver(DriverKind.Agy, "Audio", "film/audio.blood", "/p/film", "/p/.bdd/cas") is .Ok(_)
-    assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.bdd/cas") is .Ok(_)
+    assert open_driver(DriverKind.Agy, "Audio", "film/audio.blood", "/p/film", "/p/.cutaway/cas") is .Ok(_)
+    assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.cutaway/cas") is .Ok(_)
     assert owned_rel_in_film("film/audio.blood") == .Some("audio.blood")
     assert owned_rel_in_film("") == .Some("")
     assert owned_rel_in_film("audio.blood") == .None
@@ -258,13 +258,13 @@ test "open_driver refuses missing film/ prefix, traversal, absolute, unsafe-exte
 }
 
 test "driver argv keeps --setting-sources user and the whiteboard allowlist" {
-    let argv = driver_argv(DriverKind.Claude, "brief", ".bdd/mcp.json")
+    let argv = driver_argv(DriverKind.Claude, "brief", ".cutaway/mcp.json")
     assert argv.len() == 12
     assert argv[0] == "claude"
     assert argv[7] == "user"
-    assert argv[9] == ".bdd/mcp.json"
-    assert argv[11] == "Read,Edit,Write,Bash,mcp__bdd_whiteboard__*"
-    let agy = driver_argv(DriverKind.Agy, "brief", ".bdd/mcp.json")
+    assert argv[9] == ".cutaway/mcp.json"
+    assert argv[11] == "Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*"
+    let agy = driver_argv(DriverKind.Agy, "brief", ".cutaway/mcp.json")
     assert agy.len() == 2
     assert agy[1] == "acp"
     assert kind_name(DriverKind.Agy) == "agy"
@@ -275,7 +275,7 @@ test "guard accepts a clean run that edits only the owned file" {
         let dir = std.test.TempDir.with_prefix("harness-clean")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         dr_seed(film)?
         let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/owned.blood", "worker edit")?
@@ -289,7 +289,7 @@ test "guard bounces a tampered out-of-scope file and restores it from CAS" {
         let dir = std.test.TempDir.with_prefix("harness-tamper")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         dr_seed(film)?
         let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/other.blood", "tampered")?
@@ -303,7 +303,7 @@ test "guard bounces and restores when a symlink and an unsafe extension are plan
         let dir = std.test.TempDir.with_prefix("harness-planted")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         dr_seed(film)?
         let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/other.blood", "tampered")?
@@ -321,7 +321,7 @@ test "read-only lease bounces an edit to any film file and restores it" {
         let dir = std.test.TempDir.with_prefix("harness-readonly")?
         defer std.test.TempDir.close_quiet(move dir)
         let film = "${dir.path()}/film"
-        let cas = "${dir.path()}/.bdd/cas"
+        let cas = "${dir.path()}/.cutaway/cas"
         dr_seed(film)?
         let snap = dr_snap(dr_lease("", film, cas))
         dr_put("${film}/owned.blood", "critic edit")?

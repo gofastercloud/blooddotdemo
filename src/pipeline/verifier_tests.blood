@@ -2,7 +2,7 @@
 ///
 /// Covers Tier 1 command builders and lint defect parsing, Tier 2 `--stills` / `sheet` / `--pick`
 /// ray-probe checks, Tier 3 Visual Critic action parsing and bounded (`<= 2`) slot bounces, and
-/// fail-closed atomic promotion of `.bdd/params.override.json` (no unverified file left on disk).
+/// fail-closed atomic promotion of `.cutaway/params.override.json` (no unverified file left on disk).
 namespace bdd.pipeline
 
 /// True when nothing (not even a symlink) exists at `path`.
@@ -95,7 +95,7 @@ test "Tier 2 stills, sheet and pick command builders format frames and options" 
     let shots = sample_shots()
     assert format_frame_list(shots) == "f30,f90,f150,f210"
 
-    let s = match stills_cmd(cfg, shots, "/proj/.bdd/stills", "") {
+    let s = match stills_cmd(cfg, shots, "/proj/.cutaway/stills", "") {
         .Ok(c) => c,
         .Err(why) => {
             std.test.fail_msg(why)
@@ -104,12 +104,12 @@ test "Tier 2 stills, sheet and pick command builders format frames and options" 
     }
     assert s.program == "./target/demo_one"
     assert s.args[0] == "--stills"
-    assert s.args[1] == "/proj/.bdd/stills"
+    assert s.args[1] == "/proj/.cutaway/stills"
     assert s.args[2] == "--at"
     assert s.args[3] == "f30,f90,f150,f210"
     assert s.args[4] == "--json"
 
-    let sh = sheet_cmd("/proj", "/proj/.bdd/stills", "/proj/.bdd/stills/contact_sheet.png")
+    let sh = sheet_cmd("/proj", "/proj/.cutaway/stills", "/proj/.cutaway/stills/contact_sheet.png")
     assert sh.program == "./scripts/bloodshot"
     assert sh.args[0] == "sheet"
 
@@ -130,9 +130,9 @@ test "Tier 2 stills, sheet and pick command builders format frames and options" 
 test "stills_cmd rejects empty shots and zero spp" {
     let cfg = default_config("/proj", "demo_one")
     let empty: Vec<ShotFrameSpec> = Vec.new()
-    assert stills_cmd(cfg, empty, "/proj/.bdd/stills", "").is_err()
+    assert stills_cmd(cfg, empty, "/proj/.cutaway/stills", "").is_err()
     cfg.spp = 0
-    assert stills_cmd(cfg, sample_shots(), "/proj/.bdd/stills", "").is_err()
+    assert stills_cmd(cfg, sample_shots(), "/proj/.cutaway/stills", "").is_err()
 }
 
 test "parse_pick_json and is_valid_pick_hit accept screen geometry and reject sky" {
@@ -296,8 +296,8 @@ test "run_tier1 and run_tier2 fail closed when compiled film binary is absent" {
 
 test "verify_still_with_params_cmd requires params_path and passes it via --params-json" {
     let cfg = default_config("/proj", "demo_one")
-    assert verify_still_with_params_cmd(cfg, "/proj/.bdd/stills-verify-tmp", 90, "").is_err()
-    let cmd = match verify_still_with_params_cmd(cfg, "/proj/.bdd/stills-verify-tmp", 90, "/proj/.bdd/params.override.tmp.json") {
+    assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "").is_err()
+    let cmd = match verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "/proj/.cutaway/params.override.tmp.json") {
         .Ok(c) => c,
         .Err(why) => {
             std.test.fail_msg(why)
@@ -306,5 +306,5 @@ test "verify_still_with_params_cmd requires params_path and passes it via --para
     }
     assert cmd.args[0] == "--stills"
     assert cmd.args[4] == "--params-json"
-    assert cmd.args[5] == "/proj/.bdd/params.override.tmp.json"
+    assert cmd.args[5] == "/proj/.cutaway/params.override.tmp.json"
 }

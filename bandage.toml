@@ -1,4 +1,4 @@
-# Blood.Demo (`bdd`) mechanical governance rules (enforced via `bandage audit`).
+# Cutaway (`cutaway`) mechanical governance rules (enforced via `bandage audit`).
 
 [rules]
 unused-variant = "error"

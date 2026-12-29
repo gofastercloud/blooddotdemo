@@ -1,4 +1,4 @@
-/// `bdd mcp-board` tool catalogue, argument decoding and handlers (SPEC.md §4.3).
+/// `cutaway mcp-board` tool catalogue, argument decoding and handlers (SPEC.md §4.3).
 ///
 /// Five tools: `board_get_lease`, `board_register_asset`, `board_bloodshot_catalog`,
 /// `board_check_module` and `board_commit_receipt`. Every handler takes the project root and
@@ -12,7 +12,7 @@ pub fn build_catalog() -> Result<mcp.Catalog, str> {
     try {
         let tools: Vec<mcp.Tool> = Vec.new()
         tools.push(tool("board_get_lease", "Lease a slot: owned_file, expected_rev, project_meta.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
-        tools.push(tool("board_register_asset", "Hash a project-local file into .bdd/cas and return its immutable path and sha256.", "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"meta_json\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"kind\"]}")?)
+        tools.push(tool("board_register_asset", "Hash a project-local file into .cutaway/cas and return its immutable path and sha256.", "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"meta_json\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"kind\"]}")?)
         tools.push(tool("board_bloodshot_catalog", "Search the pinned Bloodshot 0.0.23 catalogue for exact signatures.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\",\"limit\"]}")?)
         tools.push(tool("board_check_module", "Run the Blood type and effect checker for a slot and return its diagnostics.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
         tools.push(tool("board_commit_receipt", "Commit a receipt iff expected_rev matches the slot's current rev.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"},\"expected_rev\":{\"type\":\"integer\"},\"artifact_sha256\":{\"type\":\"string\"},\"metrics_json\":{\"type\":\"string\"},\"verdict\":{\"type\":\"string\"}},\"required\":[\"slot_id\",\"expected_rev\",\"artifact_sha256\",\"metrics_json\",\"verdict\"]}")?)
@@ -62,12 +62,12 @@ priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs {
 
 /// Directory holding the immutable CAS blobs.
 priv fn cas_dir(project: str) -> str {
-    "${project}/.bdd/cas"
+    "${project}/.cutaway/cas"
 }
 
 /// Path to the project's SQLite WAL whiteboard database.
 priv fn db_path(project: str) -> str {
-    "${project}/.bdd/whiteboard.db"
+    "${project}/.cutaway/whiteboard.db"
 }
 
 /// Opens an existing whiteboard strictly read-only. Returns `.Ok(.None)` when not yet created.
@@ -86,10 +86,10 @@ priv fn open_reader(project: str) -> Result<Option<bsqlite.Database>, str> needs
     }
 }
 
-/// Opens the writable whiteboard handle, creating `.bdd/` and applying the idempotent v1 schema.
+/// Opens the writable whiteboard handle, creating `.cutaway/` and applying the idempotent v1 schema.
 priv fn open_writer(project: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
     try {
-        std.sys.Fs.make_dir_all("${project}/.bdd")?
+        std.sys.Fs.make_dir_all("${project}/.cutaway")?
         .Ok(open_board_rw(db_path(project))?)
     } catch {
         _ => .Err("cannot open whiteboard writer in ${project}"),
@@ -317,7 +317,7 @@ priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> ne
     }
     refuse_unsafe_path(project, abs)?
     let asset = register(cas_dir(project), abs, ext)?
-    let rel_path = ".bdd/cas/${asset.sha256}.${ext}"
+    let rel_path = ".cutaway/cas/${asset.sha256}.${ext}"
     let cmd = WriteCmd.RegisterAsset { sha256: asset.sha256.clone(), kind: kind.clone(), rel_path: rel_path.clone(), byte_size: asset.byte_size.to_i64(), meta_json: meta_json }
     match write_once(project, move cmd)? {
         .AssetRegistered { sha256: _, rel_path: _ } => .Ok("{\"sha256\":${json_str(asset.sha256)},\"path\":${json_str(asset.path)},\"rel_path\":${json_str(rel_path)},\"byte_size\":${asset.byte_size},\"kind\":${json_str(kind)}}"),
@@ -373,7 +373,7 @@ priv fn check_commit_preconditions(project: str, slot_id: str, sha: str) -> Resu
         return .Err("artifact is not registered in CAS")
     }
     let rel_path = row_text(cas_rows, 0, 0)
-    if !rel_path.starts_with(".bdd/cas/") || !valid_rel_path(rel_path) {
+    if !rel_path.starts_with(".cutaway/cas/") || !valid_rel_path(rel_path) {
         return .Err("artifact is not registered in CAS")
     }
     let st = match lstat_of("${project}/${rel_path}") {

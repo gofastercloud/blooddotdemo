@@ -1,6 +1,6 @@
-# Contributing to `blooddotdemo`
+# Contributing to `cutaway`
 
-Thank you for your interest in contributing to `blood.demo`!
+Thank you for your interest in contributing to Cutaway!
 
 ## Development Setup
 

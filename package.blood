@@ -1,5 +1,5 @@
 Package {
-    name: "bdd"
+    name: "bordersquirrel_cutaway"
     version: "0.1.0"
     toolchain: "0.0.25"
     entry: "bdd.main"
@@ -9,7 +9,7 @@ Package {
         // bandage-ignore-next-line new-access -- bsqlite is the SQLite driver for the SPEC §4.2 whiteboard: it needs Fs (WAL db file), Clock (busy_timeout) and Stdio (diagnostics); its declared caps are required by blood pkg lock.
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "toml", source: .Blood },
-        // bandage-ignore-next-line new-access -- 1P pkg/mcp is the stdio MCP server core for `bdd mcp-board` (SPEC §4.3); it declares no capabilities.
+        // bandage-ignore-next-line new-access -- 1P pkg/mcp is the stdio MCP server core for `cutaway mcp-board` (SPEC §4.3); it declares no capabilities.
         Dep { name: "mcp", source: .Blood },
         // bandage-ignore-next-line new-access -- 1P pkg/mcp/stdio is the newline-delimited stdio transport for mcp.Session (SPEC §4.3); it needs Stdio only.
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },

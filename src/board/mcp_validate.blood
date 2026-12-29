@@ -1,4 +1,4 @@
-/// Pure validators for `bdd mcp-board` tool arguments (SPEC.md §4.3).
+/// Pure validators for `cutaway mcp-board` tool arguments (SPEC.md §4.3).
 ///
 /// Every function takes plain values and returns a verdict, so the MCP boundary can reject bad
 /// input before any filesystem, SQLite or process call is made.
@@ -10,7 +10,7 @@ priv const SLOT_ID_MAX_BYTES: u64 = 255
 /// Largest `board_bloodshot_catalog` result count.
 pub const CATALOG_LIMIT_MAX: i64 = 100
 
-/// Hard byte cap per stream for subprocess output captured by `bdd mcp-board` (8 KiB).
+/// Hard byte cap per stream for subprocess output captured by `cutaway mcp-board` (8 KiB).
 pub const CMD_OUTPUT_MAX_BYTES: u64 = 8192
 
 /// Hard byte cap for the compact context returned by `board_get_lease` (8 KiB, SPEC.md §4.1).

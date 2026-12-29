@@ -1,4 +1,4 @@
-/// Entry wiring for `bdd mcp-board` (SPEC.md §4.3): argument handling and the stdio server.
+/// Entry wiring for `cutaway mcp-board` (SPEC.md §4.3): argument handling and the stdio server.
 ///
 /// The call graph is `run_mcp_board` -> `mcp_stdio.serve` -> `mcp_tools.dispatch` ->
 /// `mcp_validate` and the CAS / whiteboard writers. `main` reaches it through `run_mcp_board`.

@@ -1,4 +1,4 @@
-/// `bdd doctor` preflight (SPEC.md §9.1): macOS 15+ arm64, MetalRT, clang `-std=c23`, the cached
+/// `cutaway doctor` preflight (SPEC.md §9.1): macOS 15+ arm64, MetalRT, clang `-std=c23`, the cached
 /// Bloodshot 0.0.23 workspace, OIDN 2.5.1, Chrome, `ffmpeg`/`afconvert`, `$FAL_KEY` and a harness.
 ///
 /// Two layers keep the checks testable. `probe` is the only code that touches the host (env, files,
@@ -51,7 +51,7 @@ pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         arch: (run_stdout("uname", "-m") ?? "").trim(),
         metal_ray_tracing: metal_ray_tracing(run_stdout("system_profiler", "SPDisplaysDataType") ?? ""),
         clang_version: clang_version_from(run_stdout("clang", "--version") ?? ""),
-        bloodshot_ws: exists_at("${home}/.local/share/bdd/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}"),
+        bloodshot_ws: exists_at("${home}/.cache/cutaway/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}"),
         oidn_present: exists_at("${home}/.local/opt/oidn"),
         chrome_path: chrome,
         ffmpeg: on_path(path_var, "ffmpeg"),
@@ -68,7 +68,7 @@ pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
     out.push(DoctorCheck { name: "macOS 15+ arm64", ok: macos_ok(f.macos_version, f.arch), detail: "macOS ${f.macos_version} on ${f.arch}" })
     out.push(DoctorCheck { name: "MetalRT device", ok: f.metal_ray_tracing, detail: found(f.metal_ray_tracing, "Metal 3+ device", "no Metal 3+ device reported") })
     out.push(DoctorCheck { name: "clang -std=c23", ok: clang_ok(f.clang_version), detail: found_text(f.clang_version, "clang ${f.clang_version} (need 16+)", "clang not found on PATH") })
-    out.push(DoctorCheck { name: "Bloodshot 0.0.23 workspace", ok: f.bloodshot_ws, detail: found(f.bloodshot_ws, BLOODSHOT_TOOLCHAIN_DIR, "missing ~/.local/share/bdd/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}") })
+    out.push(DoctorCheck { name: "Bloodshot 0.0.23 workspace", ok: f.bloodshot_ws, detail: found(f.bloodshot_ws, BLOODSHOT_TOOLCHAIN_DIR, "missing ~/.cache/cutaway/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}") })
     out.push(DoctorCheck { name: "OIDN 2.5.1", ok: f.oidn_present, detail: found(f.oidn_present, "~/.local/opt/oidn", "missing ~/.local/opt/oidn") })
     out.push(DoctorCheck { name: "Chrome", ok: f.chrome_path != "", detail: found_text(f.chrome_path, f.chrome_path, "no Chrome or Chromium app found") })
     out.push(DoctorCheck { name: "ffmpeg", ok: f.ffmpeg, detail: found(f.ffmpeg, "on PATH", "not on PATH") })

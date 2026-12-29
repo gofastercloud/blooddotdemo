@@ -1,4 +1,4 @@
-/// Deterministic tests for `bdd doctor`. They judge synthetic `HostFacts` only: no `probe`, no
+/// Deterministic tests for `cutaway doctor`. They judge synthetic `HostFacts` only: no `probe`, no
 /// child process, no filesystem access and no wall-clock time.
 namespace bdd.cli
 

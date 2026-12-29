@@ -1,4 +1,4 @@
-# Canonical Blood.Demo (`bdd`) configuration schema (MVP v0.1)
+# Canonical Cutaway (`cutaway`) configuration schema (MVP v0.1)
 
 [project]
 name = "wasmshark_demo"
@@ -19,7 +19,7 @@ max_critic_bounces = 2
 viewport_width = 1920
 viewport_height = 1080
 cdp_url = ""                # optional: attach to running developer Chrome
-storage_state = ""          # optional: .bdd/auth.json cookies/localStorage
+storage_state = ""          # optional: .cutaway/auth.json cookies/localStorage
 
 [audio]
 mode = "fal"                # "fal" | "draft" | "native"

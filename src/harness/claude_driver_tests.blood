@@ -4,7 +4,7 @@
 namespace bdd.harness
 
 /// The argv a default-scoped run must produce, in order (SPEC §5.2).
-priv const WANT_TOOLS: str = "Read,Edit,Write,Bash,mcp__bdd_whiteboard__*"
+priv const WANT_TOOLS: str = "Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*"
 
 /// A string of `n` `a` bytes, for the prompt size limit.
 priv fn cd_repeat(n: u64) -> str {
@@ -79,7 +79,7 @@ test "argv carries the mandatory SPEC 5.2 flags in order" {
     assert a[6] == "--setting-sources"
     assert a[7] == "user"
     assert a[8] == "--mcp-config"
-    assert a[9] == ".bdd/mcp.json"
+    assert a[9] == ".cutaway/mcp.json"
     assert a[10] == "--allowedTools"
     assert a[11] == WANT_TOOLS
     assert r.work_dir == "/work"
@@ -168,13 +168,13 @@ test "stage_skills_from copies project skills into .agents/skills and mirrors .c
         defer std.test.TempDir.close_quiet(move dir)
         let proj = "${dir.path()}/proj"
         let work = "${dir.path()}/work"
-        std.sys.Fs.make_dir_all("${proj}/skills/bdd-director")?
-        cd_put("${proj}/skills/bdd-director/SKILL.md", "director rules")?
+        std.sys.Fs.make_dir_all("${proj}/skills/cutaway-director")?
+        cd_put("${proj}/skills/cutaway-director/SKILL.md", "director rules")?
         std.sys.Fs.make_dir_all("${proj}/.agents/skills/extra")?
         cd_put("${proj}/.agents/skills/extra/SKILL.md", "extra skill")?
         assert stage_skills_from(proj, work) is .Ok(_)
-        assert std.sys.Fs.read_text("${work}/.agents/skills/bdd-director/SKILL.md")? == "director rules"
-        assert std.sys.Fs.read_text("${work}/.claude/skills/bdd-director/SKILL.md")? == "director rules"
+        assert std.sys.Fs.read_text("${work}/.agents/skills/cutaway-director/SKILL.md")? == "director rules"
+        assert std.sys.Fs.read_text("${work}/.claude/skills/cutaway-director/SKILL.md")? == "director rules"
         assert std.sys.Fs.read_text("${work}/.agents/skills/extra/SKILL.md")? == "extra skill"
     }
 }

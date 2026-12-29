@@ -140,8 +140,8 @@ test "RegisterAsset persists cas_assets rows idempotently" {
         let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
         defer std.sync.Channel.release(move ch)
-        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".bdd/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
-        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".bdd/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".cutaway/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha.clone(), kind: "StillPng", rel_path: ".cutaway/cas/${sha}.png", byte_size: 42, meta_json: "{\"w\":1920}" })
         let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
         assert outs[0] is .AssetRegistered { sha256: _, rel_path: _ }
         assert outs[1] is .AssetRegistered { sha256: _, rel_path: _ }

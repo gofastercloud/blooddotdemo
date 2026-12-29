@@ -13,7 +13,7 @@ namespace bdd.harness
 pub enum DriverKind { Agy, Claude }
 
 /// One worker's lease: the slot it serves, the single `film/` file it may change (`""` means
-/// read-only), and the paths of `film/` and `.bdd/cas/`.
+/// read-only), and the paths of `film/` and `.cutaway/cas/`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub struct AgentDriver { kind: DriverKind, slot_id: str, owned_file: str, film_dir: str, cas_dir: str }
 
@@ -127,6 +127,6 @@ priv fn claude_argv(move prompt: str, move mcp_config: str) -> Vec<str> {
     argv.push("--mcp-config")
     argv.push(mcp_config)
     argv.push("--allowedTools")
-    argv.push("Read,Edit,Write,Bash,mcp__bdd_whiteboard__*")
+    argv.push("Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*")
     argv
 }

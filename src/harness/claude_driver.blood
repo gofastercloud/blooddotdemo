@@ -1,12 +1,12 @@
 /// Headless `claude -p` stream-json driver (SPEC.md §5.2). Builds the mandatory argv (`--setting-sources user`,
-/// `--mcp-config .bdd/mcp.json`, scoped `--allowedTools`), stages `.claude/skills` -> `.agents/skills` inside the
+/// `--mcp-config .cutaway/mcp.json`, scoped `--allowedTools`), stages `.claude/skills` -> `.agents/skills` inside the
 /// work directory, runs the worker under the `owned_files` guard from `driver.blood`, and reads the terminal
 /// stream-json `result` event. Only `spawn_claude` and the staging calls touch the process or filesystem.
 namespace bdd.harness
 
 /// The MCP config every headless worker loads, relative to its work directory (SPEC §5.2).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
-pub const CLAUDE_MCP_CONFIG: str = ".bdd/mcp.json"
+pub const CLAUDE_MCP_CONFIG: str = ".cutaway/mcp.json"
 
 /// Skills mirror inside the work directory: the link is `.claude/skills`, it points at `../.agents/skills`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
@@ -44,7 +44,7 @@ pub enum ClaudeOutcome { Success { result: str }, Failed { reason: str } }
 /// Whether a skills link is absent, already the mirror, or something foreign that must not be replaced.
 priv enum LinkState { Missing, Mirror, Foreign }
 
-/// The default `--allowedTools` scope for a worker: `Read,Edit,Write,Bash,mcp__bdd_whiteboard__*` (SPEC §5.2).
+/// The default `--allowedTools` scope for a worker: `Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*` (SPEC §5.2).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
 pub fn default_tools() -> Vec<str> {
     let tools = Vec.new()
@@ -52,7 +52,7 @@ pub fn default_tools() -> Vec<str> {
     tools.push("Edit")
     tools.push("Write")
     tools.push("Bash")
-    tools.push("mcp__bdd_whiteboard__*")
+    tools.push("mcp__cutaway_whiteboard__*")
     tools
 }
 
@@ -201,7 +201,7 @@ pub fn run_worker(move d: AgentDriver, move work_dir: str, move prompt: str, mov
 
 /// Tool names a headless worker may be granted (SPEC §5.2). MCP access is scoped to the whiteboard server only.
 priv fn tool_allowed(name: str) -> bool {
-    name == "Read" || name == "Edit" || name == "Write" || name == "Bash" || name == "mcp__bdd_whiteboard__*"
+    name == "Read" || name == "Edit" || name == "Write" || name == "Bash" || name == "mcp__cutaway_whiteboard__*"
 }
 
 /// Creates the skills source and the `.claude` parent inside `work_dir`, refusing symlinks.

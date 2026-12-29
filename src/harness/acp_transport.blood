@@ -1,11 +1,11 @@
 /// Stdio framing, bounded line reader, and live subprocess lifecycle for ACP v1 (SPEC.md §5.1).
 /// Frames UTF-8 JSON-RPC 2.0 messages as `\n`-delimited lines, captures `stderr` boundedly to
-/// `.bdd/logs/<slot_id>.stderr.log`, and calls `abort_live` (kill + reap) on every failure path.
+/// `.cutaway/logs/<slot_id>.stderr.log`, and calls `abort_live` (kill + reap) on every failure path.
 namespace bdd.harness
 
 /// Maximum byte size accepted for one JSON-RPC 2.0 frame on stdin or stdout (1 MiB).
 pub const ACP_MAX_LINE_BYTES: u64 = 1048576
-/// Maximum stderr bytes buffered per worker into `.bdd/logs/<slot_id>.stderr.log` (64 KiB).
+/// Maximum stderr bytes buffered per worker into `.cutaway/logs/<slot_id>.stderr.log` (64 KiB).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by drain_stderr until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_MAX_STDERR_BYTES: u64 = 65536
 /// Per-read stdout wait timeout while pumping an ACP session (60 s).
@@ -96,12 +96,12 @@ pub fn encode_frame(payload: str) -> Result<str, str> {
     .Ok(out)
 }
 
-/// Returns `<project_dir>/.bdd/logs/<slot_id>.stderr.log` after validating both inputs.
+/// Returns `<project_dir>/.cutaway/logs/<slot_id>.stderr.log` after validating both inputs.
 pub fn stderr_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
     if !safe_abs_path(project_dir) { return .Err("project_dir must be a safe absolute path") }
     if !bdd.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for stderr log") }
     let base = if project_dir == "/" { "" } else { project_dir.clone() }
-    .Ok("${base}/.bdd/logs/${slot_id}.stderr.log")
+    .Ok("${base}/.cutaway/logs/${slot_id}.stderr.log")
 }
 
 /// Returns the remaining timeout bounded by `cap_ns`, or `0` once `deadline_ns` has elapsed.
