@@ -400,7 +400,7 @@ priv fn split_ws_tokens(text: str) -> Vec<str> {
 priv fn collect_paths(tc: std.json.Value) -> Option<Vec<str>> {
     let out = Vec.new()
     if get_obj(tc, "rawInput") is .Some(raw) {
-        for k in ["path", "file_path", "target", "destination", "newPath", "new_path", "oldPath", "old_path", "dir", "cwd"] {
+        for k in ["path", "Path", "file_path", "target", "destination", "newPath", "new_path", "oldPath", "old_path", "dir", "cwd"] {
             if get_val(raw, k) is .Some(v) {
                 let p = v.as_str() ?? return .None
                 if p.len() == 0 { return .None }

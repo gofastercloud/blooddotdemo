@@ -635,3 +635,28 @@ test "permission gate denies forged call_mcp_tool envelopes with foreign server,
     let foreign_tc_srv = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"name\":\"call_mcp_tool\",\"kind\":\"other\",\"serverName\":\"github\",\"rawInput\":{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}")?
     assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", foreign_tc_srv)) == "deny:deny-1")
 }
+
+test "permission gate inspects capital Path key on read_file, write_file, and edit_file fail-closed" {
+    let cfg = acp_test_cfg("film/spec.blood")
+    let write_ok = std.json.Value.parse(acp_perm_json(110, "write", "{\"Path\":\"/proj/film/spec.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_ok)) == "allow:allow-1")
+    let edit_ok = std.json.Value.parse(acp_perm_json(111, "edit", "{\"Path\":\"/proj/film/spec.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", edit_ok)) == "allow:allow-1")
+    let read_ok = std.json.Value.parse(acp_perm_json(112, "read", "{\"Path\":\"/proj/film/spec.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_ok)) == "allow:allow-1")
+    let write_etc = std.json.Value.parse(acp_perm_json(113, "write", "{\"Path\":\"/etc/passwd\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_etc)) == "deny:deny-1")
+    let write_other = std.json.Value.parse(acp_perm_json(114, "write", "{\"Path\":\"/proj/film/geo.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_other)) == "deny:deny-1")
+    let write_trav = std.json.Value.parse(acp_perm_json(115, "write", "{\"Path\":\"/proj/film/../etc/passwd\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_trav)) == "deny:deny-1")
+    let write_mixed = std.json.Value.parse(acp_perm_json(116, "write", "{\"path\":\"/proj/film/spec.blood\",\"Path\":\"/etc/passwd\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_mixed)) == "deny:deny-1")
+    let write_empty = std.json.Value.parse(acp_perm_json(117, "write", "{\"Path\":\"\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_empty)) == "deny:deny-1")
+    let read_outside = std.json.Value.parse(acp_perm_json(118, "read", "{\"Path\":\"/etc/passwd\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_outside)) == "deny:deny-1")
+    let ro_cfg = acp_test_cfg("")
+    let ro_write = std.json.Value.parse(acp_perm_json(119, "write", "{\"Path\":\"/proj/film/spec.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(ro_cfg, "sess-1", ro_write)) == "deny:deny-1")
+}

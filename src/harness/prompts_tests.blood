@@ -321,6 +321,22 @@ test "enriched Wave 1-4 prompts carry verified Bloodshot reference idioms under 
     assert critic.len() <= PROMPT_MAX_BYTES
 }
 
+test "all role prompts forbid shell discovery and prescribe direct board and file workflow" {
+    let roles: Vec<Role> = [Role.Producer, Role.Capture, Role.Geo, Role.Materials, Role.Audio, Role.Lighting, Role.Compositor, Role.Critic]
+    for role in roles {
+        let shot = if role is .Producer || role is .Audio || role is .Critic { "" } else { "S01" }
+        let text = prompt_or_fail(role, role_name(role), shot)
+        assert text.contains("Do NOT invoke run_command, ls, find, or any shell commands for workspace discovery")
+        assert text.contains("shell execution is denied fail-closed and aborts the turn")
+        assert text.contains("Start directly with board_get_lease")
+        assert text.contains("query board_bloodshot_catalog")
+        assert text.contains("write ONLY this slot's owned film/<file> via write_file/edit_file")
+        assert text.contains("verify with board_check_module")
+        assert text.contains("commit with board_commit_receipt")
+        assert text.len() <= PROMPT_MAX_BYTES
+    }
+}
+
 test "open_driver accepts a valid film/-prefixed lease and a read-only lease" {
     assert open_driver(DriverKind.Agy, "Audio", "film/audio.blood", "/p/film", "/p/.cutaway/cas") is .Ok(_)
     assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.cutaway/cas") is .Ok(_)
