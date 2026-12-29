@@ -92,9 +92,13 @@ priv fn run_build(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> u8
 pub fn build_orchestrator_config(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> Result<bdd.pipeline.OrchestratorConfig, str> needs { std.sys.Fs } {
     let slug = resolve_demo_slug(project_dir, inv.name)?
     let harness = parse_driver_kind(inv.harness)?
+    let duration_frames = duration_frames_for(inv.duration_s)?
     let board_shots = load_shots_from_board(project_dir)?
-    let shots = if board_shots.len() > 0 { board_shots } else { default_shot_for_duration(inv.duration_s) }
+    let shots = if board_shots.len() > 0 { board_shots } else { default_shot_for_duration(duration_frames) }
     let cfg = bdd.pipeline.default_orchestrator_config(project_dir, slug, harness, bdd_bin, move shots)
+    cfg.prompt = inv.prompt.clone()
+    cfg.webapp_url = inv.url.clone()
+    cfg.duration_frames = duration_frames
     cfg.concurrency = inv.concurrency
     cfg.telltale_uds = inv.telltale_uds.clone()
     cfg.no_telltale = inv.no_telltale
@@ -280,10 +284,20 @@ priv fn load_shots_from_board(project_dir: str) -> Result<Vec<bdd.pipeline.ShotF
     .Ok(out)
 }
 
-/// Synthesises a default single-shot spec covering `duration_s` seconds at 60 fps when a fresh
+/// Converts `duration_s` seconds to 60 fps frame count (falling back to `DEFAULT_DURATION_FRAMES` when zero).
+priv fn duration_frames_for(duration_s: u64) -> Result<u64, str> {
+    if duration_s == 0 {
+        return .Ok(bdd.pipeline.DEFAULT_DURATION_FRAMES)
+    }
+    if duration_s > std.i64.MAX.to_u64() / 60 {
+        return .Err("duration_s exceeds supported frame range")
+    }
+    .Ok(duration_s * 60)
+}
+
+/// Synthesises a default single-shot spec covering `total_frames` when a fresh
 /// `cutaway build` has not yet populated `.cutaway/whiteboard.db`.
-priv fn default_shot_for_duration(duration_s: u64) -> Vec<bdd.pipeline.ShotFrameSpec> {
-    let total_frames: u64 = if duration_s > 0 { duration_s * 60 } else { 1800 }
+priv fn default_shot_for_duration(total_frames: u64) -> Vec<bdd.pipeline.ShotFrameSpec> {
     let hero_f: u64 = if total_frames > 0 { total_frames - 1 } else { 0 }
     let out: Vec<bdd.pipeline.ShotFrameSpec> = Vec.new()
     out.push(bdd.pipeline.ShotFrameSpec {

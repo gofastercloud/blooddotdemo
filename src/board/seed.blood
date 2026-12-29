@@ -24,9 +24,10 @@ pub fn canonical_slot_seeds() -> Vec<SlotSeed> {
 }
 
 /// Ensures `<project_dir>/.cutaway/whiteboard.db` is created, migrated, and idempotently seeded
-/// with `project_meta(demo_slug)` and `slots`. Refuses symlinked or non-regular database paths.
-pub fn ensure_whiteboard_seeded(project_dir: str, demo_slug: str, slots: [SlotSeed]) -> Result<(), str> needs { std.sys.Fs } {
-    validate_seed_inputs(project_dir, demo_slug, slots)?
+/// with `project_meta(demo_slug, prompt, webapp_url, duration_frames)` and `slots`. Refuses
+/// symlinked or non-regular database paths.
+pub fn ensure_whiteboard_seeded(project_dir: str, demo_slug: str, prompt: str, webapp_url: str, duration_frames: u64, slots: [SlotSeed]) -> Result<(), str> needs { std.sys.Fs } {
+    validate_seed_inputs(project_dir, demo_slug, webapp_url, duration_frames, slots)?
     let board_dir = "${project_dir}/.cutaway"
     ensure_real_dir(board_dir)?
     let db_file = "${board_dir}/whiteboard.db"
@@ -35,17 +36,23 @@ pub fn ensure_whiteboard_seeded(project_dir: str, demo_slug: str, slots: [SlotSe
     refuse_non_regular("${db_file}-shm")?
     let db = try { open_board_rw(db_file)? } catch { e => return .Err("cannot open whiteboard for seeding: ${bsqlite.error_text(e)}") }
     defer bsqlite.Database.close(move db)
-    upsert_project_meta(mut db, demo_slug)?
+    upsert_project_meta(mut db, demo_slug, prompt, webapp_url, duration_frames)?
     seed_slots(mut db, slots)
 }
 
-/// Validates `project_dir`, `demo_slug` and every slot descriptor before touching disk.
-priv fn validate_seed_inputs(project_dir: str, demo_slug: str, slots: [SlotSeed]) -> Result<(), str> {
+/// Validates `project_dir`, `demo_slug`, metadata fields and every slot descriptor before touching disk.
+priv fn validate_seed_inputs(project_dir: str, demo_slug: str, webapp_url: str, duration_frames: u64, slots: [SlotSeed]) -> Result<(), str> {
     if project_dir.len() == 0 || has_control_byte(project_dir) {
         return .Err("project_dir is required and must not contain control bytes")
     }
     if !valid_slug(demo_slug) {
         return .Err("invalid demo_slug for whiteboard seed: ${demo_slug}")
+    }
+    if webapp_url.len() > 0 && has_control_byte(webapp_url) {
+        return .Err("webapp_url must not contain control bytes")
+    }
+    if duration_frames > std.i64.MAX.to_u64() {
+        return .Err("duration_frames exceeds i64 maximum")
     }
     for s in slots {
         if !valid_slot_id(s.slot_id) {
@@ -103,11 +110,18 @@ priv fn refuse_non_regular(path: str) -> Result<(), str> needs { std.sys.Fs } {
     .Ok(())
 }
 
-/// Inserts a minimal `project_meta` row for `demo_slug` without overwriting an existing row.
-priv fn upsert_project_meta(mut db: bsqlite.Database, demo_slug: str) -> Result<(), str> needs { std.sys.Fs } {
-    let sql = "INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES (?, '', '', 0, 0) ON CONFLICT(demo_slug) DO NOTHING"
+/// Inserts a `project_meta` row for `demo_slug` with real prompt, webapp URL and frame duration
+/// without overwriting an existing row.
+priv fn upsert_project_meta(mut db: bsqlite.Database, demo_slug: str, prompt: str, webapp_url: str, duration_frames: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let sql = "INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES (?, ?, ?, ?, 0) ON CONFLICT(demo_slug) DO NOTHING"
+    let params = [
+        bsqlite.OwnedVal.text(demo_slug),
+        bsqlite.OwnedVal.text(prompt),
+        bsqlite.OwnedVal.text(webapp_url),
+        bsqlite.OwnedVal.Int(duration_frames.to_i64()),
+    ]
     try {
-        let _ = db.exec_params(sql, [bsqlite.OwnedVal.text(demo_slug)])?
+        let _ = db.exec_params(sql, params)?
         .Ok(())
     } catch {
         e => .Err("cannot upsert project_meta: ${bsqlite.error_text(e)}"),

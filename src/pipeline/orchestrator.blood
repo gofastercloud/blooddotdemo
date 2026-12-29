@@ -9,6 +9,8 @@ namespace bdd.pipeline
 
 /// Directory holding verified film binary symlinks, relative to the project root.
 pub const BIN_DIR: str = ".cutaway/bin"
+/// Default film duration in frames (30 s at 60 fps, SPEC.md §9.2).
+pub const DEFAULT_DURATION_FRAMES: u64 = 1800
 /// Default and maximum Wave 2 parallel worker fan-out (four specialist roles).
 pub const DEFAULT_CONCURRENCY: u64 = 4
 pub const MAX_CONCURRENCY: u64 = 4
@@ -17,7 +19,7 @@ pub const MAX_CRITIC_CYCLES: u64 = 2
 priv const PROGRESS_DETAIL_MAX_BYTES: u64 = 200
 
 /// Configuration for one `cutaway build` orchestration run.
-pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
+pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub prompt: str, pub webapp_url: str, pub duration_frames: u64, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
 /// One scheduled DAG node derived from a specialist role (SPEC.md §6).
 pub struct SlotPlan { pub wave: u64, pub role: bdd.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
 /// Lifecycle state reported on a plain single-line progress record.
@@ -41,14 +43,16 @@ priv struct Wave2Input { cfg: OrchestratorConfig, plan: SlotPlan, prompt: str, a
 
 /// Returns an `OrchestratorConfig` populated with SPEC.md §3.2 / §8 / §9.2 defaults.
 pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: bdd.harness.DriverKind, bdd_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
-    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
+    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), prompt: "", webapp_url: "", duration_frames: DEFAULT_DURATION_FRAMES, harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
 }
 
-/// Validates slug, paths, concurrency, bounce ceiling and shot list before running any wave.
+/// Validates slug, paths, metadata, concurrency, bounce ceiling and shot list before running any wave.
 pub fn validate_orchestrator_config(cfg: OrchestratorConfig) -> Result<(), str> {
     if !bdd.board.valid_slug(cfg.demo_slug) { return .Err("invalid demo_slug for orchestrator: ${cfg.demo_slug}") }
     if cfg.project_dir.len() == 0 || bdd.harness.has_ctrl_byte(cfg.project_dir) { return .Err("project_dir is required and must not contain control bytes") }
     if cfg.work_dir.len() == 0 || bdd.harness.has_ctrl_byte(cfg.work_dir) { return .Err("work_dir is required and must not contain control bytes") }
+    if cfg.webapp_url.len() > 0 && bdd.harness.has_ctrl_byte(cfg.webapp_url) { return .Err("webapp_url must not contain control bytes") }
+    if cfg.duration_frames > std.i64.MAX.to_u64() { return .Err("duration_frames exceeds i64 maximum") }
     if cfg.concurrency == 0 { return .Err("concurrency must be at least 1") }
     if cfg.max_bounces > MAX_CRITIC_CYCLES { return .Err("max_bounces must be 0..=${MAX_CRITIC_CYCLES}") }
     if cfg.telltale_uds.len() > 0 && !bdd.telemetry.valid_socket_path(cfg.telltale_uds) { return .Err("invalid telltale_uds socket path") }
@@ -160,7 +164,7 @@ pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> nee
     if run_cfg.harness is .Agy { run_cfg.bdd_bin = bdd.harness.resolve_bdd_bin_path(run_cfg.bdd_bin, run_cfg.project_dir)? }
     bdd.board.ensure_film_dir("${run_cfg.project_dir}/film")?
     bdd.harness.ensure_work_dir(run_cfg.work_dir)?
-    bdd.board.ensure_whiteboard_seeded(run_cfg.project_dir, run_cfg.demo_slug, bdd.board.canonical_slot_seeds())?
+    bdd.board.ensure_whiteboard_seeded(run_cfg.project_dir, run_cfg.demo_slug, run_cfg.prompt, run_cfg.webapp_url, run_cfg.duration_frames, bdd.board.canonical_slot_seeds())?
     let plan = build_wave_plan(run_cfg.shots)?
     let ver_cfg = default_config(run_cfg.project_dir, run_cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })
@@ -404,7 +408,7 @@ priv fn open_board_ro_if_present(project_dir: str) -> Result<Option<bsqlite.Data
     try { .Ok(.Some(bdd.board.open_board_ro(path)?)) } catch { _ => .Err("cannot open whiteboard read-only: ${path}") }
 }
 
-priv fn latest_receipt_id(project_dir: str, slot_id: str) -> Result<i64, str> needs { std.sys.Fs } {
+pub fn latest_receipt_id(project_dir: str, slot_id: str) -> Result<i64, str> needs { std.sys.Fs } {
     let .Some(db) = open_board_ro_if_present(project_dir)? else { return .Ok(0) }
     defer bsqlite.Database.close(move db)
     let rows = db.query_params("SELECT COALESCE(MAX(receipt_id), 0) FROM receipts WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)]) catch { _ => return .Err("cannot query receipt id for ${slot_id}") }
@@ -423,7 +427,7 @@ priv fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -
 
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str { match rows.cell(row, col) { .Some(v) => v.as_str() ?? "", .None => "" } }
 
-priv fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move res: SlotResult) -> SlotResult needs { std.sys.Fs } {
+pub fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move res: SlotResult) -> SlotResult needs { std.sys.Fs } {
     if p.wave >= 4 || !(res.outcome is .Completed) || res.receipt is .Some(_) { return res }
     match read_slot_receipt_after(project_dir, p.slot_id, before_id) {
         .Ok(.Some(r)) => if r.verdict == "BounceSlot" { SlotResult { slot_id: res.slot_id, outcome: .Bounced { reason: "slot ${p.slot_id} committed BounceSlot receipt" }, receipt: .None, critic_json: res.critic_json } } else { SlotResult { slot_id: res.slot_id, outcome: .Completed, receipt: .Some(r), critic_json: res.critic_json } },
@@ -494,8 +498,8 @@ priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { 
 priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
     if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if bdd.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = bdd.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } }
 }
-priv fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
+pub fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
     let shots = Vec.with_capacity(c.shots.len())
     for s in c.shots { shots.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d }) }
-    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), harness: c.harness.clone(), concurrency: c.concurrency, bdd_bin: c.bdd_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
+    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), prompt: c.prompt.clone(), webapp_url: c.webapp_url.clone(), duration_frames: c.duration_frames, harness: c.harness.clone(), concurrency: c.concurrency, bdd_bin: c.bdd_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
 }
