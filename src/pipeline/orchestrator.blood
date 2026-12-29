@@ -156,13 +156,15 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 /// Executes all 4 waves against live harness drivers with bounded parallel Wave 2 fan-out.
 pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
-    bdd.board.ensure_film_dir("${cfg.project_dir}/film")?
-    bdd.harness.ensure_work_dir(cfg.work_dir)?
-    let plan = build_wave_plan(cfg.shots)?
-    let ver_cfg = default_config(cfg.project_dir, cfg.demo_slug)
+    let run_cfg = clone_config(cfg)
+    if run_cfg.harness is .Agy { run_cfg.bdd_bin = bdd.harness.resolve_bdd_bin_path(run_cfg.bdd_bin, run_cfg.project_dir)? }
+    bdd.board.ensure_film_dir("${run_cfg.project_dir}/film")?
+    bdd.harness.ensure_work_dir(run_cfg.work_dir)?
+    let plan = build_wave_plan(run_cfg.shots)?
+    let ver_cfg = default_config(run_cfg.project_dir, run_cfg.demo_slug)
     let state = new_state(plan, { ev => write_progress_stderr(ev) })
-    if run_initial_waves_live(cfg, plan, mut state, { ev => write_progress_stderr(ev) }) is .Some(fail_out) { return .Ok(fail_out) }
-    run_wave4_live_loop(cfg, plan, ver_cfg, mut state, { ev => write_progress_stderr(ev) })
+    if run_initial_waves_live(run_cfg, plan, mut state, { ev => write_progress_stderr(ev) }) is .Some(fail_out) { return .Ok(fail_out) }
+    run_wave4_live_loop(run_cfg, plan, ver_cfg, mut state, { ev => write_progress_stderr(ev) })
 }
 
 priv fn new_state(plan: [SlotPlan], on_progress: (ProgressEvent) -> ()) -> RunState {
@@ -424,7 +426,7 @@ priv fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move 
     if p.wave >= 4 || !(res.outcome is .Completed) || res.receipt is .Some(_) { return res }
     match read_slot_receipt_after(project_dir, p.slot_id, before_id) {
         .Ok(.Some(r)) => if r.verdict == "BounceSlot" { SlotResult { slot_id: res.slot_id, outcome: .Bounced { reason: "slot ${p.slot_id} committed BounceSlot receipt" }, receipt: .None, critic_json: res.critic_json } } else { SlotResult { slot_id: res.slot_id, outcome: .Completed, receipt: .Some(r), critic_json: res.critic_json } },
-        .Ok(.None) => slot_fail(p.slot_id, "completed slot ${p.slot_id} committed no receipt"),
+        .Ok(.None) => slot_fail(p.slot_id, bdd.harness.no_receipt_reason(project_dir, p.slot_id)),
         .Err(why) => slot_fail(p.slot_id, why),
     }
 }
@@ -435,7 +437,7 @@ priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> S
     let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
     let res = match cfg.harness {
         .Claude => match bdd.harness.run_worker(move driver, cfg.work_dir.clone(), prompt.clone(), bdd.harness.default_tools()) {
-            .Ok(.Success { result }) => SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: result },
+            .Ok(.Success { result }) => { bdd.harness.write_slot_stdout_log(cfg.project_dir, p.slot_id, result); SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: result } },
             .Ok(.Failed { reason }) => slot_fail(p.slot_id, reason),
             .Err(why) => SlotResult { slot_id: p.slot_id.clone(), outcome: if why.contains("bounced") { .Bounced { reason: why } } else { .Failed { reason: why } }, receipt: .None, critic_json: "" },
         },

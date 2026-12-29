@@ -8,6 +8,9 @@ pub const ACP_MAX_LINE_BYTES: u64 = 1048576
 /// Maximum stderr bytes buffered per worker into `.cutaway/logs/<slot_id>.stderr.log` (64 KiB).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by drain_stderr until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_MAX_STDERR_BYTES: u64 = 65536
+/// Maximum stdout/transcript bytes buffered per worker into `.cutaway/logs/<slot_id>.stdout.log` (256 KiB).
+pub const ACP_MAX_STDOUT_LOG_BYTES: u64 = 262144
+priv const MAX_SYMLINK_HOPS: u64 = 8
 /// Per-read stdout wait timeout while pumping an ACP session (60 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_READ_TIMEOUT_NS: u64 = 60000000000
@@ -98,10 +101,92 @@ pub fn encode_frame(payload: str) -> Result<str, str> {
 
 /// Returns `<project_dir>/.cutaway/logs/<slot_id>.stderr.log` after validating both inputs.
 pub fn stderr_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
+    slot_log_path(project_dir, slot_id, "stderr")
+}
+
+/// Returns `<project_dir>/.cutaway/logs/<slot_id>.stdout.log` after validating both inputs.
+pub fn stdout_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
+    slot_log_path(project_dir, slot_id, "stdout")
+}
+
+priv fn slot_log_path(project_dir: str, slot_id: str, stream: str) -> Result<str, str> {
     if !safe_abs_path(project_dir) { return .Err("project_dir must be a safe absolute path") }
-    if !bdd.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for stderr log") }
+    if !bdd.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for ${stream} log") }
     let base = if project_dir == "/" { "" } else { project_dir.clone() }
-    .Ok("${base}/.cutaway/logs/${slot_id}.stderr.log")
+    .Ok("${base}/.cutaway/logs/${slot_id}.${stream}.log")
+}
+
+/// Persists bounded worker stdout or transcript text to `.cutaway/logs/<slot_id>.stdout.log`.
+pub fn write_slot_stdout_log(project_dir: str, slot_id: str, text: str) -> () needs { std.sys.Fs } {
+    let .Ok(log_path) = stdout_log_path(project_dir, slot_id) else { return () }
+    let buf = std.bytes.Bytes.new()
+    append_bounded_bytes(mut buf, std.bytes.of_str(text), ACP_MAX_STDOUT_LOG_BYTES)
+    write_log_file(log_path, buf)
+}
+
+/// Resolves `raw` (such as `cfg.bdd_bin`) to a safe absolute executable path suitable for ACP
+/// `session/new` `mcpServers[].command`. Explicit paths containing `/` are normalised and verified
+/// in place (fail-closed); empty or bare names check `argv[0]` first and then `PATH`.
+pub fn resolve_bdd_bin_path(raw: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_bdd_bin_with(raw, read_argv0_str(), project_dir)
+}
+
+/// Pure-input variant of `resolve_bdd_bin_path` accepting an explicit `arg0` for deterministic testing.
+pub fn resolve_bdd_bin_with(raw: str, arg0: str, project_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if raw.contains("/") {
+        let .Some(norm) = normalize_exec_candidate(raw, project_dir) else { return .Err("bdd_bin is not a safe executable path: ${raw}") }
+        return if is_executable_file(norm) { .Ok(norm) } else { .Err("bdd_bin is not an executable file: ${norm}") }
+    }
+    if arg0.len() > 0 {
+        if arg0.contains("/") {
+            if normalize_exec_candidate(arg0, project_dir) is .Some(norm) && is_executable_file(norm) { return .Ok(norm) }
+        } else if find_exec_on_path(arg0) is .Some(found) { return .Ok(found) }
+    }
+    let target = if raw.len() > 0 { raw.clone() } else { "cutaway" }
+    if target != arg0 {
+        if find_exec_on_path(target) is .Some(found) { return .Ok(found) }
+    }
+    .Err("cannot resolve bdd_bin '${target}' to an absolute executable path (checked argv[0] and PATH)")
+}
+
+priv fn read_argv0_str() -> str needs { std.sys.Env } {
+    let .Some(raw) = std.os.argv0_bytes() else { return "" }
+    raw.to_str() catch { _ => "" }
+}
+
+priv fn normalize_exec_candidate(cand: str, base_dir: str) -> Option<str> {
+    if cand.len() == 0 || has_ctrl_byte(cand) || cand.contains("\\") { return .None }
+    let norm = if cand.starts_with("/") { std.path.normalize(cand) }
+        else if cand.contains("/") && safe_abs_path(base_dir) { std.path.normalize(std.path.join(base_dir, cand)) }
+        else { return .None }
+    if safe_abs_path(norm) { .Some(norm) } else { .None }
+}
+
+priv fn find_exec_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.len() == 0 || name == "." || name == ".." || name.contains("/") || name.contains("\\") || has_ctrl_byte(name) { return .None }
+    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if !dir.starts_with("/") || has_ctrl_byte(dir) { continue }
+        let cand = std.path.normalize(std.path.join(dir, name))
+        if safe_abs_path(cand) && is_executable_file(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let cur = path.clone()
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        if !safe_abs_path(cur) { return false }
+        let st = std.sys.Fs.lstat(cur) catch { _ => return false }
+        if st.kind == std.sys.FileKind.Symlink {
+            let target = std.sys.Fs.read_link(cur) catch { _ => return false }
+            let base = if target.starts_with("/") { "" } else { std.path.parent(cur) catch { _ => return false } }
+            let .Some(next) = normalize_exec_candidate(if target.starts_with("/") { target } else if target.contains("/") { target } else { "./${target}" }, base) else { return false }
+            cur = next; continue
+        }
+        if st.kind != std.sys.FileKind.File { return false }
+        return st.mode == 0u16 || (st.mode.to_u64() & 0o111) != 0
+    }
+    false
 }
 
 /// Returns the remaining timeout bounded by `cap_ns`, or `0` once `deadline_ns` has elapsed.
@@ -251,10 +336,16 @@ pub fn abort_live(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
 pub fn run_exchange(move child: std.sys.IoChild, move session: AcpSession, init_line: str, log_path: str) -> Result<AcpOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let reader = new_line_reader(ACP_MAX_LINE_BYTES)
     let stderr_buf = std.bytes.Bytes.new()
+    let stdout_buf = std.bytes.Bytes.new()
+    let stdout_path = stdout_path_for_stderr(log_path)
     let deadline_ns = std.sys.Clock.now() + ACP_SESSION_TIMEOUT_NS
-    let step = pump_exchange(mut child, mut reader, mut session, init_line, mut stderr_buf, deadline_ns)
+    let step = pump_exchange(mut child, mut reader, mut session, init_line, mut stderr_buf, mut stdout_buf, deadline_ns)
+    if has_trailing(reader) {
+        append_bounded_bytes(mut stdout_buf, reader.buf.view_of(), ACP_MAX_STDOUT_LOG_BYTES)
+    }
     drain_stderr(mut child, mut stderr_buf)
-    write_stderr_log(log_path, stderr_buf)
+    write_log_file(log_path, stderr_buf)
+    write_log_file(stdout_path, stdout_buf)
     match step {
         .Finished { outcome } => finish_live(move child, move outcome),
         .Failed { reason } => {
@@ -266,6 +357,12 @@ pub fn run_exchange(move child: std.sys.IoChild, move session: AcpSession, init_
             .Err("ACP exchange ended in non-terminal state")
         }
     }
+}
+
+priv fn stdout_path_for_stderr(log_path: str) -> str {
+    if !log_path.ends_with(".stderr.log") { return "" }
+    let base = log_path[0..(log_path.len() - 11)].clone()
+    "${base}.stdout.log"
 }
 
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
@@ -286,7 +383,8 @@ priv fn finish_live(move child: std.sys.IoChild, move outcome: AcpOutcome) -> Re
 }
 
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut session: AcpSession, init_line: str, mut stderr_buf: std.bytes.Bytes, deadline_ns: u64) -> AcpStep needs { std.sys.Clock, std.sys.Fs } {
+priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut session: AcpSession, init_line: str, mut stderr_buf: std.bytes.Bytes, mut stdout_buf: std.bytes.Bytes, deadline_ns: u64) -> AcpStep needs { std.sys.Clock, std.sys.Fs } {
+    append_transcript_line(mut stdout_buf, "-> ", init_line)
     if write_frame(mut child, init_line) is .Err(why) { return .Failed { reason: why } }
     for _ in 0..ACP_MAX_EXCHANGE_STEPS {
         drain_stderr(mut child, mut stderr_buf)
@@ -294,8 +392,12 @@ priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut se
             .Ok(text) => text,
             .Err(why) => return .Failed { reason: why },
         }
+        append_transcript_line(mut stdout_buf, "<- ", line)
         match handle_acp_line_fs(mut session, line) {
-            .Send { line: reply } => if write_frame(mut child, reply) is .Err(why) { return .Failed { reason: why } },
+            .Send { line: reply } => {
+                append_transcript_line(mut stdout_buf, "-> ", reply)
+                if write_frame(mut child, reply) is .Err(why) { return .Failed { reason: why } }
+            }
             .Wait => (),
             .Finished { outcome } => return .Finished { outcome: outcome },
             .Failed { reason } => return .Failed { reason: reason },
@@ -343,17 +445,25 @@ priv fn drain_stderr(mut child: std.sys.IoChild, mut log_buf: std.bytes.Bytes) -
         chunk.clear()
         let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0) catch { _ => return () }
         if n == 0 { return () }
-        let view = chunk.view_of()
-        if log_buf.len() < ACP_MAX_STDERR_BYTES {
-            let room = ACP_MAX_STDERR_BYTES - log_buf.len()
-            let take = if view.len() < room { view.len() } else { room }
-            for i in 0..take { log_buf.push_byte(view[i]) }
-        }
+        append_bounded_bytes(mut log_buf, chunk.view_of(), ACP_MAX_STDERR_BYTES)
     }
 }
 
+priv fn append_transcript_line(mut log_buf: std.bytes.Bytes, prefix: str, line: str) -> () {
+    append_bounded_bytes(mut log_buf, std.bytes.of_str(prefix), ACP_MAX_STDOUT_LOG_BYTES)
+    append_bounded_bytes(mut log_buf, std.bytes.of_str(line), ACP_MAX_STDOUT_LOG_BYTES)
+    append_bounded_bytes(mut log_buf, std.bytes.of_str("\n"), ACP_MAX_STDOUT_LOG_BYTES)
+}
+
+priv fn append_bounded_bytes(mut log_buf: std.bytes.Bytes, data: [u8], max_bytes: u64) -> () {
+    if log_buf.len() >= max_bytes || data.len() == 0 { return () }
+    let room = max_bytes - log_buf.len()
+    let take = if data.len() < room { data.len() } else { room }
+    for i in 0..take { log_buf.push_byte(data[i]) }
+}
+
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-priv fn write_stderr_log(log_path: str, data: std.bytes.Bytes) -> () needs { std.sys.Fs } {
+priv fn write_log_file(log_path: str, data: std.bytes.Bytes) -> () needs { std.sys.Fs } {
     if log_path.len() == 0 { return () }
     try {
         std.sys.Fs.make_dir_all(std.path.parent(log_path)?)?

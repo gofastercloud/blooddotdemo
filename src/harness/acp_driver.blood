@@ -148,14 +148,25 @@ pub fn handle_acp_line_fs(mut s: AcpSession, line: str) -> AcpStep needs { std.s
     }
 }
 
+/// Formats the failure reason when a completed slot committed no receipt, naming its stdout log if present.
+pub fn no_receipt_reason(project_dir: str, slot_id: str) -> str needs { std.sys.Fs } {
+    let base = "completed slot ${slot_id} committed no receipt"
+    if stdout_log_path(project_dir, slot_id) is .Ok(log_path) {
+        let st = std.sys.Fs.lstat(log_path) catch { _ => return base }
+        if st.kind == std.sys.FileKind.File { return "${base} (see ${log_path})" }
+    }
+    base
+}
+
 /// Runs one `agy acp` worker with staged skills and `owned_files` CAS confinement (SPEC.md §4.1, §5.1).
 // bandage-ignore-next-line unused-function -- Wave 1 scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if kind_name(d.kind) != "agy" { return .Err("run_acp_worker needs an agy lease") }
     if cfg.slot_id != d.slot_id || cfg.owned_file != d.owned_file { return .Err("ACP config does not match driver lease") }
     let log_path = stderr_log_path(cfg.project_dir, cfg.slot_id)?
     let work_dir = cfg.work_dir.clone()
     let project_dir = cfg.project_dir.clone()
+    cfg.bdd_bin = resolve_bdd_bin_path(cfg.bdd_bin, project_dir)?
     let (session, init_line) = start_acp_session(move cfg)?
     stage_skills_from(project_dir, work_dir.clone())?
     let lease = AgentDriver { kind: DriverKind.Agy, slot_id: d.slot_id.clone(), owned_file: d.owned_file.clone(), film_dir: d.film_dir.clone(), cas_dir: d.cas_dir.clone() }

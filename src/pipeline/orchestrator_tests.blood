@@ -474,3 +474,65 @@ test "ensure_work_dir creates missing .cutaway/work cleanly and refuses unsafe p
         assert bdd.harness.ensure_work_dir("${file_proj}/.cutaway/work") is .Err(_)
     }
 }
+
+test "no_receipt_reason and attach_live_receipt reference stdout log when a slot commits no receipt" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("orch-noreceipt-log")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        let spec_plan = slot_plan_for(.Producer, "")
+        // Without a stdout log, the base reason is returned without a broken path hint.
+        let bare = bdd.harness.no_receipt_reason(root, "Spec")
+        assert bare == "completed slot Spec committed no receipt"
+        // Once a stdout log exists, attach_live_receipt surfaces its path on missing receipt.
+        bdd.harness.write_slot_stdout_log(root, "Spec", "-> init\n<- end_turn\n")
+        let expected_log = "${root}/.cutaway/logs/Spec.stdout.log"
+        assert std.sys.Fs.read_text(expected_log)?.contains("end_turn")
+        let failed = attach_live_receipt(root, spec_plan, 0, SlotResult { slot_id: "Spec", outcome: .Completed, receipt: .None, critic_json: "" })
+        match failed.outcome {
+            .Failed { reason } => {
+                assert reason.contains("committed no receipt")
+                assert reason.contains(expected_log)
+            }
+            _ => std.test.fail_msg("expected Failed outcome naming stdout log"),
+        }
+    }
+}
+
+test "Spec board_register_asset and board_commit_receipt wire cleanly into attach_live_receipt" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("orch-spec-mcp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        std.sys.Fs.make_dir_all("${root}/film")?
+        std.sys.Fs.make_dir_all("${root}/.cutaway/cas")?
+        {
+            let db = bdd.board.open_board_rw("${root}/.cutaway/whiteboard.db")?
+            defer bsqlite.Database.close(move db)
+            let ch: std.sync.Channel<bdd.board.WriteCmd> = std.sync.Channel.new<bdd.board.WriteCmd>(bdd.board.QUEUE_CAPACITY)
+            defer std.sync.Channel.release(move ch)
+            let _ = bdd.board.submit(ch, bdd.board.WriteCmd.SeedSlot { slot_id: "Spec", domain: "Spec", owned_file: "film/spec.blood" })
+            let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+        }
+        std.sys.write_text("${root}/film/spec.blood", "namespace film\n")?
+        std.sys.write_text("${root}/film/still.png", "pixels")?
+        let reg = bdd.board.dispatch(root, "board_register_asset", "{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}")
+        assert !mcp.Tool.Result.is_error(reg)
+        let sha = match bdd.board.sha256_hex(std.bytes.of_str("pixels")) { .Ok(h) => h, .Err(_) => "" }
+        let commit_args = "{\"slot_id\":\"Spec\",\"expected_rev\":1,\"artifact_sha256\":\"${sha}\",\"metrics_json\":\"{\\\"shots\\\":1}\",\"verdict\":\"Ready\"}"
+        let committed = bdd.board.dispatch(root, "board_commit_receipt", commit_args)
+        assert !mcp.Tool.Result.is_error(committed)
+        let spec_plan = slot_plan_for(.Producer, "")
+        let hydrated = attach_live_receipt(root, spec_plan, 0, SlotResult { slot_id: "Spec", outcome: .Completed, receipt: .None, critic_json: "" })
+        match hydrated.receipt {
+            .Some(r) => {
+                assert hydrated.outcome is .Completed
+                assert r.domain == "Edit"
+                assert r.artifact_sha256 == sha
+                assert r.verdict == "Ready"
+                assert bdd.harness.format_receipt(r) is .Ok(_)
+            }
+            .None => std.test.fail_msg("expected hydrated Spec receipt from board_commit_receipt"),
+        }
+    }
+}

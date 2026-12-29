@@ -428,3 +428,153 @@ test "spawn_acp preserves real std.sys.spawn_io error details instead of swallow
     assert(denied_msg.contains("Permission denied"))
     assert(denied_msg.contains(missing))
 }
+
+test "stdout_log_path and write_slot_stdout_log validate paths and persist bounded output" {
+    assert(stdout_log_path("/proj", "Spec") == .Ok("/proj/.cutaway/logs/Spec.stdout.log"))
+    assert(stdout_log_path("rel/proj", "Spec") is .Err(_))
+    assert(stdout_log_path("/proj", "../Spec") is .Err(_))
+    provide { std.sys.MemFs } {
+        write_slot_stdout_log("/proj", "Spec", "hello transcript\n")
+        assert(std.sys.Fs.read_text("/proj/.cutaway/logs/Spec.stdout.log")? == "hello transcript\n")
+        write_slot_stdout_log("rel/proj", "Spec", "ignored")
+    }
+}
+
+test "resolve_bdd_bin_path resolves explicit paths, relative paths, argv0, and PATH executables" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("acp-bdd-bin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let bin_dir = "${dir.path()}/bin"
+        std.sys.Fs.make_dir_all("${proj}/target")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let abs_bin = "${bin_dir}/cutaway"
+        let rel_bin = "${proj}/target/cutaway"
+        let sym_bin = "${bin_dir}/cutaway-link"
+        let nonexec_bin = "${bin_dir}/not-exec"
+        mk_exec_file(abs_bin, 0o755)?
+        mk_exec_file(rel_bin, 0o755)?
+        std.sys.Fs.symlink(abs_bin, sym_bin)?
+        mk_exec_file(nonexec_bin, 0o644)?
+        provide { std.sys.Env.Test } {
+            assert(resolve_bdd_bin_path(abs_bin.clone(), proj.clone()) == .Ok(abs_bin.clone()))
+            assert(resolve_bdd_bin_path(sym_bin.clone(), proj.clone()) == .Ok(sym_bin.clone()))
+            assert(resolve_bdd_bin_path("./target/cutaway", proj.clone()) == .Ok(rel_bin.clone()))
+            assert(resolve_bdd_bin_path(nonexec_bin, proj.clone()) is .Err(_))
+            assert(resolve_bdd_bin_path("${dir.path()}/missing", proj.clone()) is .Err(_))
+            // Bare name resolves via argv[0] when executable (symlink or relative path).
+            std.sys.Env.Test.set("PATH", "")
+            assert(resolve_bdd_bin_with("cutaway", sym_bin.clone(), proj.clone()) == .Ok(sym_bin))
+            assert(resolve_bdd_bin_with("cutaway", "./target/cutaway", proj.clone()) == .Ok(rel_bin))
+            // Bare name falls back to PATH when argv[0] is also bare.
+            std.sys.Env.Test.set("PATH", bin_dir.clone())
+            assert(resolve_bdd_bin_with("cutaway", "cutaway", proj.clone()) == .Ok(abs_bin.clone()))
+            assert(resolve_bdd_bin_path("cutaway", proj.clone()) == .Ok(abs_bin))
+            // Fails closed when neither argv[0] nor PATH yields an executable.
+            std.sys.Env.Test.set("PATH", "")
+            assert(resolve_bdd_bin_path("cutaway", proj) is .Err(_))
+        }
+    }
+}
+
+test "run_exchange persists ACP session transcript to .cutaway/logs/<slot>.stdout.log on success and truncation" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("acp-transcript")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let work = "${proj}/.cutaway/work"
+        std.sys.Fs.make_dir_all(work)?
+        let bdd_exe = "${dir.path()}/cutaway-exe"
+        mk_exec_file(bdd_exe, 0o755)?
+        let mock_agy = "${dir.path()}/mock-agy"
+        let script = "#!/bin/sh\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-t\"}}'\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-t\"}}'\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n"
+        std.sys.write_text(mock_agy, script)?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", mock_agy.clone()]))?
+        let cfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: bdd_exe.clone(), slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
+        let .Ok((session, init_line)) = start_acp_session(cfg) else {
+            std.test.fail_msg("start_acp_session failed")
+            return
+        }
+        let .Ok(err_log) = stderr_log_path(proj.clone(), "Spec") else { std.test.fail_msg("stderr_log_path failed"); return }
+        let .Ok(out_log) = stdout_log_path(proj.clone(), "Spec") else { std.test.fail_msg("stdout_log_path failed"); return }
+        let .Ok(child) = spawn_acp(work.clone(), [mock_agy]) else { std.test.fail_msg("spawn_acp failed"); return }
+        let res = run_exchange(move child, move session, init_line, err_log)
+        assert(res is .Ok(.Success { stop_reason: "end_turn" }))
+        let transcript = std.sys.Fs.read_text(out_log.clone())?
+        assert(transcript.contains("-> "))
+        assert(transcript.contains("session/new"))
+        assert(transcript.contains("cutaway_whiteboard"))
+        assert(transcript.contains(bdd_exe))
+        assert(transcript.contains("<- "))
+        assert(transcript.contains("session/update"))
+        assert(transcript.contains("end_turn"))
+        // Truncated stdout still persists partial bytes to stdout.log on failure.
+        let mock_trunc = "${dir.path()}/mock-trunc"
+        std.sys.write_text(mock_trunc, "#!/bin/sh\nIFS= read -r _\nprintf '%s' '{\"partial\":true'\n")?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", mock_trunc.clone()]))?
+        let tcfg = AcpConfig { work_dir: work.clone(), project_dir: proj.clone(), bdd_bin: bdd_exe, slot_id: "Geo", owned_file: "film/geo.blood", prompt: "write geo", skill_refs: Vec.new() }
+        let .Ok((tsess, tinit)) = start_acp_session(tcfg) else {
+            std.test.fail_msg("start_acp_session failed")
+            return
+        }
+        let .Ok(t_err_log) = stderr_log_path(proj.clone(), "Geo") else { std.test.fail_msg("stderr_log_path failed"); return }
+        let .Ok(t_out_log) = stdout_log_path(proj, "Geo") else { std.test.fail_msg("stdout_log_path failed"); return }
+        let .Ok(tchild) = spawn_acp(work, [mock_trunc]) else { std.test.fail_msg("spawn_acp failed"); return }
+        assert(run_exchange(move tchild, move tsess, tinit, t_err_log) is .Err(_))
+        let partial = std.sys.Fs.read_text(t_out_log)?
+        assert(partial.contains("{\"partial\":true"))
+    }
+}
+
+test "Spec prompt and mcp-board catalog schema wire board_commit_receipt cleanly" {
+    let prompt = match build_prompt(.Producer, "Spec", "", Vec.new()) {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: prompt, skill_refs: Vec.new() }
+    let .Ok((session, _)) = start_acp_session(cfg) else {
+        std.test.fail_msg("start_acp_session failed for Spec prompt")
+        return
+    }
+    let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let sp_step = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-spec\"}}")
+    let sp_v = std.json.Value.parse(acp_step_send_line(sp_step))?
+    let text = sp_v.get("params")?.get("prompt")?.at(0)?.get("text")?.as_str() ?? ""
+    assert(text.contains("Slot: Spec"))
+    assert(text.contains("film/spec.blood"))
+    assert(text.contains("board_get_lease"))
+    assert(text.contains("expected_rev"))
+    assert(text.contains("board_check_module"))
+    assert(text.contains("board_commit_receipt"))
+    assert(text.contains("artifact_sha256"))
+    assert(text.contains("metrics_json"))
+    assert(text.contains("verdict"))
+    let .Ok(catalog) = bdd.board.build_catalog() else {
+        std.test.fail_msg("build_catalog failed")
+        return
+    }
+    let found_schema = ""
+    for t in mcp.Catalog.tools(catalog) {
+        if t.name == "board_commit_receipt" {
+            found_schema = mcp.Schema.as_str(t.input_schema).to_owned()
+        }
+    }
+    assert(found_schema.len() > 0)
+    let schema_v = std.json.Value.parse(found_schema)?
+    let props = schema_v.get("properties")?
+    assert(props.get("slot_id")?.get("type")?.as_str() == .Some("string"))
+    assert(props.get("expected_rev")?.get("type")?.as_str() == .Some("integer"))
+    assert(props.get("artifact_sha256")?.get("type")?.as_str() == .Some("string"))
+    assert(props.get("metrics_json")?.get("type")?.as_str() == .Some("string"))
+    assert(props.get("verdict")?.get("type")?.as_str() == .Some("string"))
+    let req = schema_v.get("required")?
+    assert(req.len() == 5)
+    assert(req.at(0)?.as_str() == .Some("slot_id"))
+    assert(req.at(1)?.as_str() == .Some("expected_rev"))
+    assert(req.at(2)?.as_str() == .Some("artifact_sha256"))
+    assert(req.at(3)?.as_str() == .Some("metrics_json"))
+    assert(req.at(4)?.as_str() == .Some("verdict"))
+}
