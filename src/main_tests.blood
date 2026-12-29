@@ -1,6 +1,111 @@
-/// Smoke tests for the `bdd` MVP v0.1 scaffold.
+/// Unit tests for `bdd` CLI entry point, config resolution and subcommand routing (SPEC.md §9).
 namespace bdd
+
+priv fn mk_board_with_demo(dir: str, slug: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sys.Fs.make_dir_all("${dir}/.bdd") catch { _ => () }
+    let db = bdd.board.open_board_rw("${dir}/.bdd/whiteboard.db")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('${slug}', 'test prompt', 'http://127.0.0.1:4173', 1800, 1)")?
+    let _ = db.exec("INSERT INTO shots (shot_id, ordinal, start_frame, end_frame, shot_kind, ui_route, narration_script, visual_brief, camera_brief) VALUES ('S01', 1, 0, 120, 'Hero3DStaticScreen', '/', 'hi', 'v', 'c')")?
+    let _ = db.exec("INSERT INTO shots (shot_id, ordinal, start_frame, end_frame, shot_kind, ui_route, narration_script, visual_brief, camera_brief) VALUES ('S02', 2, 120, 240, 'FullBleedCapture', '/flow', 'go', 'v', 'c')")?
+}
 
 test "version returns 0.1.0" {
     assert(version() == "0.1.0")
+}
+
+test "build_orchestrator_config resolves name from demo.toml and defaults shot from duration" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/demo.toml", std.bytes.of_str("[project]\nname = \"wasmshark_demo\"\n"))?
+        let inv = bdd.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173", "--duration", "10s", "--harness", "claude", "--concurrency", "2"])?
+        let cfg = build_orchestrator_config("/proj", "/usr/local/bin/bdd", inv)
+        let ok = match cfg {
+            .Ok(c) => c.demo_slug == "wasmshark_demo" && c.harness is .Claude && c.concurrency == 2 && c.shots.len() == 1 && c.shots[0].shot_id == "S01" && c.shots[0].mid_frame == 300 && c.shots[0].hero_frame == 599,
+            .Err(_) => false,
+        }
+        assert ok
+    }
+}
+
+test "build_orchestrator_config prefers CLI --name and loads board shots" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bdd-main-orch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        mk_board_with_demo(dir.path(), "board_slug")?
+        let inv = bdd.cli.parse(["build", "--name", "cli_slug", "--prompt", "hi", "--url", "http://127.0.0.1:4173"])?
+        let cfg = build_orchestrator_config(dir.path(), "/usr/local/bin/bdd", inv)
+        let ok = match cfg {
+            .Ok(c) => c.demo_slug == "cli_slug" && c.shots.len() == 2 && c.shots[0].is_3d && c.shots[0].mid_frame == 60 && c.shots[0].hero_frame == 119 && !c.shots[1].is_3d && c.shots[1].mid_frame == 180 && c.shots[1].hero_frame == 239,
+            .Err(_) => false,
+        }
+        assert ok
+    }
+}
+
+test "build_orchestrator_config fails closed when no demo name is available" {
+    provide { std.sys.MemFs } {
+        let inv = bdd.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173"])?
+        let cfg = build_orchestrator_config("/empty", "/usr/local/bin/bdd", inv)
+        assert cfg is .Err(_)
+    }
+}
+
+test "build_preview_config reads slug and shots from whiteboard and honours flags" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bdd-main-prev")?
+        defer std.test.TempDir.close_quiet(move dir)
+        mk_board_with_demo(dir.path(), "preview_demo")?
+        let inv = bdd.cli.parse(["preview", "--mode", "keyframes", "--shot", "S01", "--spp", "4", "--size", "320x180", "--set", "exposure=1.2", "--save-params"])?
+        let cfg = build_preview_config(dir.path(), inv)
+        let ok = match cfg {
+            .Ok(c) => c.demo_slug == "preview_demo" && c.mode is .Keyframes && c.shot == "S01" && c.spp == 4 && c.size == "320x180" && c.save_params && c.sets.len() == 1 && c.shots.len() == 2,
+            .Err(_) => false,
+        }
+        assert ok
+    }
+}
+
+test "build_render_config selects default output extension per preset" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/demo.toml", std.bytes.of_str("[project]\nname = \"render_demo\"\n"))?
+        let inv_prores = bdd.cli.parse(["render", "--preset", "prores", "--spp", "32", "--bounces", "6", "--denoise", "builtin", "--from", "f10", "--to", "f120"])?
+        let cfg_prores = build_render_config("/proj", inv_prores)
+        let prores_ok = match cfg_prores {
+            .Ok(c) => c.demo_slug == "render_demo" && c.output_path == "dist/render_demo.mov" && c.preset is .Prores && c.denoise is .Builtin && c.spp == 32 && c.bounces == 6 && c.from_frame == 10 && c.to_frame == 120 && c.to_given,
+            .Err(_) => false,
+        }
+        let inv_custom = bdd.cli.parse(["render", "dist/custom.mp4"])?
+        let cfg_custom = build_render_config("/proj", inv_custom)
+        let custom_ok = match cfg_custom {
+            .Ok(c) => c.output_path == "dist/custom.mp4" && c.preset is .Print,
+            .Err(_) => false,
+        }
+        assert prores_ok
+        assert custom_ok
+    }
+}
+
+test "route_in fails closed with exit 2 for missing demo config across build, preview and render" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert route_in("/empty", "/bin/bdd", ["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173"]) == 2u8
+        assert route_in("/empty", "/bin/bdd", ["preview", "--mode", "keyframes"]) == 2u8
+        assert route_in("/empty", "/bin/bdd", ["render", "--preset", "print"]) == 2u8
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("bdd build:")
+        assert err_text.contains("bdd preview:")
+        assert err_text.contains("bdd render:")
+    }
+}
+
+test "resolve_project_dir and resolve_bdd_bin normalise paths and fall back safely" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PWD", "/work/demo/sub/..")
+        assert resolve_project_dir() == "/work/demo"
+        // `std.sys.Env.Test` omits `arg0_bytes`, so `std.os.argv0_bytes()` returns `.None` here.
+        assert resolve_bdd_bin("/work/demo") == "bdd"
+        std.sys.Env.Test.set("PWD", "relative")
+        assert resolve_project_dir() == "."
+    }
 }
