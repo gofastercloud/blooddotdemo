@@ -145,6 +145,43 @@ test "critic prompt is read-only and names no owned film file" {
     assert !text.contains("Edit ONLY film/")
 }
 
+test "producer prompt points at the director skill and the keyframe-first rule" {
+    let text = match build_prompt(.Producer, "Producer", "S01", Vec.new()) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+    assert text.contains("skills/bdd-director/SKILL.md")
+    assert text.contains("BLOODSHOT_SPP=8 640x360")
+    assert text.contains("FilmParams --set tuning")
+    assert text.contains("Never start a heavy 30 s per frame MetalRT render")
+    assert text.contains("Edit ONLY film/spec.blood")
+    assert text.len() <= PROMPT_MAX_BYTES
+}
+
+test "only the producer prompt carries the director skill pointer" {
+    let rs = Vec.new()
+    rs.push(sample_receipt())
+    let capture = match build_prompt(.Capture, "Capture", "S01", rs) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+    assert !capture.contains("bdd-director")
+    let critic = match build_prompt(.Critic, "Critic", "S01", Vec.new()) {
+        .Ok(t) => t,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        }
+    }
+    assert !critic.contains("bdd-director")
+}
+
 test "build_prompt refuses an invalid slot id" {
     assert build_prompt(.Geo, "bad slot!", "S01", Vec.new()) is .Err(_)
     assert build_prompt(.Geo, "Geo", "", Vec.new()) is .Err(_)

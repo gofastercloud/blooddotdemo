@@ -133,8 +133,25 @@ priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
     let text = role_brief(role)
     text.push("\n\nSlot: ${slot_id}   Shot: ${shot_id}   Wave: ${wave_of(role)}   Domain: ${domain_of(role)}\n")
     text.push("Scope: ${scope}\n")
+    text.push(director_note(role))
     text.push(RULES)
     text
+}
+
+/// Pointer to the director skill for the Wave 1 Producer, empty for every other role. The skill
+/// itself is read from disk, not inlined, so the prompt stays within `PROMPT_MAX_BYTES`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
+priv fn director_note(role: Role) -> str {
+    match role {
+        .Producer => "Director skill: read skills/bdd-director/SKILL.md before you choose modes. Pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Iterate keyframe-first: verify CLEAN, CPU scout, BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
+        .Capture => "",
+        .Geo => "",
+        .Materials => "",
+        .Audio => "",
+        .Lighting => "",
+        .Compositor => "",
+        .Critic => "",
+    }
 }
 
 /// The role-specific brief (SPEC §3.2, §6, §8).
