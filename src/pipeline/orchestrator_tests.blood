@@ -1,0 +1,399 @@
+/// Deterministic unit tests for the 4-Wave multi-agent DAG orchestrator (SPEC.md §3.2, §8, §9.2).
+///
+/// Uses `std.sys.MemFs`, `std.tasks.Tasks.Deterministic` and pure injectable callbacks: zero
+/// wall-clock sleeps, zero timing assertions, zero live agents and zero `pub` items.
+namespace bdd.pipeline
+
+/// Canonical valid 64-char SHA-256 digest used for synthetic slot receipts in tests.
+priv const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// Builds a minimal two-shot list (one 3D, one 2D).
+priv fn orch_sample_shots() -> Vec<ShotFrameSpec> {
+    let shots = Vec.new()
+    shots.push(ShotFrameSpec { shot_id: "S01", mid_frame: 30, hero_frame: 90, is_3d: true })
+    shots.push(ShotFrameSpec { shot_id: "S02", mid_frame: 150, hero_frame: 210, is_3d: false })
+    shots
+}
+
+/// Builds a valid 5-field receipt for `p`.
+priv fn fake_receipt(p: SlotPlan, verdict: str) -> bdd.harness.Receipt {
+    bdd.harness.Receipt {
+        shot_id: p.shot_id.clone(),
+        domain: bdd.harness.domain_of(p.role),
+        artifact_sha256: TEST_SHA.clone(),
+        metrics_json: "{\"ok\":true}",
+        verdict: verdict.clone(),
+    }
+}
+
+/// Returns a passing `SlotResult` with a valid receipt.
+priv fn ok_slot(p: SlotPlan, _prompt: str, _attempt: u64) -> SlotResult {
+    SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .Some(fake_receipt(p, "Ready")), critic_json: "" }
+}
+
+/// Seeds `<project>/target/<slug>` as a regular file inside `MemFs`.
+priv fn seed_target_bin(project: str, slug: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${project}/target")?
+    std.sys.Fs.write_atomic("${project}/target/${slug}", std.bytes.of_str("binary"))?
+}
+
+/// Counts events in `events` matching `slot_id` and `status_word`.
+priv fn count_events(events: [ProgressEvent], slot_id: str, status_word: str) -> u64 {
+    let count: u64 = 0
+    for ev in events {
+        if ev.slot_id == slot_id && status_label(ev.status) == status_word {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Index of the first event matching `slot_id` and `status_word`, or `events.len()` if absent.
+priv fn first_event_index(events: [ProgressEvent], slot_id: str, status_word: str) -> u64 {
+    for i in 0..events.len() {
+        if events[i].slot_id == slot_id && status_label(events[i].status) == status_word {
+            return i
+        }
+    }
+    events.len()
+}
+
+/// True when nothing (not even a symlink) exists at `path`.
+priv fn orch_path_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => true,
+        err => fail err,
+    }
+}
+
+test "validate_orchestrator_config accepts valid config and rejects bad inputs" {
+    let cfg = default_orchestrator_config("/proj", "wasmshark_demo", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    assert validate_orchestrator_config(cfg) is .Ok(())
+
+    let bad_slug = default_orchestrator_config("/proj", "../evil", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    assert validate_orchestrator_config(bad_slug) is .Err(_)
+
+    let zero_conc = default_orchestrator_config("/proj", "demo_one", .Claude, "/usr/local/bin/bdd", orch_sample_shots())
+    zero_conc.concurrency = 0
+    assert validate_orchestrator_config(zero_conc) is .Err(_)
+
+    let too_many_bounces = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+    too_many_bounces.max_bounces = MAX_CRITIC_CYCLES + 1
+    assert validate_orchestrator_config(too_many_bounces) is .Err(_)
+
+    let empty_shots = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", Vec.new())
+    assert validate_orchestrator_config(empty_shots) is .Err(_)
+}
+
+test "build_wave_plan produces canonical 4-wave 8-slot DAG order" {
+    let plan = match build_wave_plan(orch_sample_shots()) {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert plan.len() == 8
+    assert plan[0].wave == 1 && plan[0].slot_id == "Spec" && plan[0].owned_file == "film/spec.blood" && plan[0].shot_id == ""
+    assert plan[1].wave == 2 && plan[1].slot_id == "Capture" && plan[1].shot_id == "S01"
+    assert plan[2].wave == 2 && plan[2].slot_id == "Geo" && plan[2].shot_id == "S01"
+    assert plan[3].wave == 2 && plan[3].slot_id == "Materials" && plan[3].shot_id == "S01"
+    assert plan[4].wave == 2 && plan[4].slot_id == "Audio" && plan[4].shot_id == ""
+    assert plan[5].wave == 3 && plan[5].slot_id == "Lighting" && plan[5].shot_id == "S01"
+    assert plan[6].wave == 3 && plan[6].slot_id == "Composite" && plan[6].shot_id == "S01"
+    assert plan[7].wave == 4 && plan[7].slot_id == "Verify" && plan[7].owned_file == "" && plan[7].shot_id == ""
+    assert find_slot_plan(plan, "Geo") is .Some(_)
+    assert find_slot_plan(plan, "Unknown") is .None
+    assert effective_concurrency(0) == 1
+    assert effective_concurrency(2) == 2
+    assert effective_concurrency(9) == MAX_CONCURRENCY
+}
+
+test "format_progress_line emits single-line plain structured output without control bytes" {
+    let ev = ProgressEvent { wave: 2, slot_id: "Geo", role: "geo", status: .Ready, attempt: 1, detail: "line1\nline2\r\ttab" }
+    let line = format_progress_line(ev)
+    assert !line.contains("\n")
+    assert !line.contains("\r")
+    assert !line.contains("\t")
+    assert line.starts_with("wave=2 slot=Geo role=geo status=ready attempt=1 detail=")
+    assert line.contains("line1 line2  tab")
+}
+
+test "link_verified_binary creates relative symlink idempotently and fails closed" {
+    provide { std.sys.MemFs } {
+        let project = "/proj"
+        seed_target_bin(project, "demo_one")?
+
+        let created = link_verified_binary(project, "demo_one")
+        assert created is .Ok("/proj/.bdd/bin/demo_one")
+        assert std.sys.Fs.read_link("/proj/.bdd/bin/demo_one")? == "../../target/demo_one"
+        // Second call is idempotent.
+        assert link_verified_binary(project, "demo_one") is .Ok("/proj/.bdd/bin/demo_one")
+
+        // Missing target fails closed without creating a dangling symlink.
+        assert link_verified_binary(project, "missing_bin") is .Err(_)
+        assert orch_path_absent("/proj/.bdd/bin/missing_bin")?
+
+        // Foreign symlink is refused rather than overwritten.
+        seed_target_bin(project, "foreign_bin")?
+        std.sys.Fs.symlink("../../target/other", "/proj/.bdd/bin/foreign_bin")?
+        assert link_verified_binary(project, "foreign_bin") is .Err(_)
+        assert std.sys.Fs.read_link("/proj/.bdd/bin/foreign_bin")? == "../../target/other"
+
+        // Traversal slug is refused.
+        assert link_verified_binary(project, "../evil") is .Err(_)
+    }
+}
+
+test "run_pipeline_with executes Wave 1 -> 2 -> 3 -> 4 in order and links binary" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_one")?
+        let cfg = default_orchestrator_config("/proj", "demo_one", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let seen = Vec.new()
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt =>
+                if !prompt.contains("Slot: ${p.slot_id}") {
+                    SlotResult { slot_id: p.slot_id.clone(), outcome: .Failed { reason: "missing Slot header" }, receipt: .None, critic_json: "" }
+                } else {
+                    ok_slot(p, prompt, attempt)
+                }
+            },
+            { cycle =>
+                if cycle != 0 {
+                    .Err("expected cycle 0")
+                } else {
+                    .Ok(CriticAction.Clean)
+                }
+            },
+            { _ => .Ok(()) },
+            { ev => seen.push(ev.clone()) },
+        )
+        match out {
+            .Ok(.Clean { binary_link, contact_sheet, params_applied, events, cycles }) => {
+                assert binary_link == "/proj/.bdd/bin/demo_one"
+                assert contact_sheet == "/proj/.bdd/stills/contact_sheet.png"
+                assert !params_applied
+                assert cycles == 1
+                assert seen.len() == events.len()
+                // Strict wave barriers: Spec ready before Wave 2 starts; all Wave 2 ready before Lighting; Lighting ready before Composite.
+                let spec_ready = first_event_index(events, "Spec", "ready")
+                assert spec_ready < first_event_index(events, "Capture", "running")
+                assert spec_ready < first_event_index(events, "Geo", "running")
+                assert spec_ready < first_event_index(events, "Materials", "running")
+                assert spec_ready < first_event_index(events, "Audio", "running")
+                let light_run = first_event_index(events, "Lighting", "running")
+                assert first_event_index(events, "Capture", "ready") < light_run
+                assert first_event_index(events, "Geo", "ready") < light_run
+                assert first_event_index(events, "Materials", "ready") < light_run
+                assert first_event_index(events, "Audio", "ready") < light_run
+                assert first_event_index(events, "Lighting", "ready") < first_event_index(events, "Composite", "running")
+                assert first_event_index(events, "Composite", "ready") < first_event_index(events, "Verify", "running")
+                assert count_events(events, "Verify", "verified") == 1
+                assert std.sys.Fs.read_link("/proj/.bdd/bin/demo_one")? == "../../target/demo_one"
+            }
+            _ => std.test.fail_msg("expected Clean pipeline outcome"),
+        }
+    }
+}
+
+test "run_pipeline_with promotes ParamTuned override before linking binary" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_tuned")?
+        let cfg = default_orchestrator_config("/proj", "demo_tuned", .Claude, "/usr/local/bin/bdd", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.ParamTuned { override_json: "{\"exposure\":0.3}", shot_id: "S01", verify_frame: 90 }) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        match out {
+            .Ok(.Clean { binary_link, params_applied, .. }) => {
+                assert binary_link == "/proj/.bdd/bin/demo_tuned"
+                assert params_applied
+                assert std.sys.Fs.read_text("/proj/${PARAMS_OVERRIDE_PATH}")? == "{\"exposure\":0.3}"
+            }
+            _ => std.test.fail_msg("expected Clean outcome with promoted override"),
+        }
+    }
+}
+
+test "run_pipeline_with bounces targeted slot and reruns downstream Wave 3 only" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_bounce")?
+        let cfg = default_orchestrator_config("/proj", "demo_bounce", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { cycle =>
+                if cycle == 0 {
+                    .Ok(CriticAction.BounceSlot { slot_id: "Geo", reason: "bevel clipped" })
+                } else {
+                    .Ok(CriticAction.Clean)
+                }
+            },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        match out {
+            .Ok(.Clean { binary_link, events, cycles, .. }) => {
+                assert binary_link == "/proj/.bdd/bin/demo_bounce"
+                assert cycles == 2
+                assert count_events(events, "Geo", "bounced") == 1
+                assert count_events(events, "Geo", "ready") == 2
+                assert count_events(events, "Lighting", "ready") == 2
+                assert count_events(events, "Composite", "ready") == 2
+                // Unrelated Wave 2 slots do not re-run.
+                assert count_events(events, "Capture", "ready") == 1
+                assert count_events(events, "Materials", "ready") == 1
+                assert count_events(events, "Audio", "ready") == 1
+            }
+            _ => std.test.fail_msg("expected Clean outcome after one targeted bounce"),
+        }
+    }
+}
+
+test "run_pipeline_with fails closed when bounce limit is exceeded without linking binary" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_fail")?
+        let cfg = default_orchestrator_config("/proj", "demo_fail", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.BounceSlot { slot_id: "Geo", reason: "still clipped" }) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        match out {
+            .Ok(.Failed { wave, slot_id, reason, events }) => {
+                assert wave == 4
+                assert slot_id == "Geo"
+                assert reason.contains("bounce limit")
+                assert count_events(events, "Geo", "bounced") == MAX_CRITIC_CYCLES
+                assert orch_path_absent("/proj/.bdd/bin/demo_fail")?
+            }
+            _ => std.test.fail_msg("expected Failed outcome after exceeding bounce limit"),
+        }
+    }
+}
+
+test "run_pipeline_with retries bounced Wave 2 slot and rejects missing receipt" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_retry")?
+        let cfg = default_orchestrator_config("/proj", "demo_retry", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt =>
+                if p.slot_id == "Geo" && attempt == 1 {
+                    SlotResult { slot_id: p.slot_id.clone(), outcome: .Bounced { reason: "rolled back" }, receipt: .None, critic_json: "" }
+                } else {
+                    ok_slot(p, prompt, attempt)
+                }
+            },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        match out {
+            .Ok(.Clean { events, .. }) => {
+                assert count_events(events, "Geo", "bounced") == 1
+                assert count_events(events, "Geo", "ready") == 1
+            }
+            _ => std.test.fail_msg("expected Clean outcome after Wave 2 bounce retry"),
+        }
+
+        let no_receipt_cfg = default_orchestrator_config("/proj", "demo_noreceipt", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let no_rec_out = run_pipeline_with(
+            no_receipt_cfg,
+            { _c, p, _prompt, _attempt => SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: "" } },
+            { _ => .Ok(CriticAction.Clean) },
+            { _ => .Ok(()) },
+            { _ => () },
+        )
+        assert no_rec_out is .Ok(.Failed { wave: 1, slot_id: "Spec", .. })
+        assert orch_path_absent("/proj/.bdd/bin/demo_noreceipt")?
+    }
+}
+
+test "run_pipeline_with fails closed on failed override verification" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        seed_target_bin("/proj", "demo_badovr")?
+        let cfg = default_orchestrator_config("/proj", "demo_badovr", .Agy, "/usr/local/bin/bdd", orch_sample_shots())
+        let out = run_pipeline_with(
+            cfg,
+            { _c, p, prompt, attempt => ok_slot(p, prompt, attempt) },
+            { _ => .Ok(CriticAction.ParamTuned { override_json: "{\"exposure\":9.9}", shot_id: "S01", verify_frame: 90 }) },
+            { _ => .Err("override still failed") },
+            { _ => () },
+        )
+        assert out is .Ok(.Failed { wave: 4, slot_id: "Verify", .. })
+        assert orch_path_absent("/proj/${PARAMS_OVERRIDE_PATH}")?
+        assert orch_path_absent("/proj/.bdd/bin/demo_badovr")?
+    }
+}
+
+priv fn seed_live_receipt(root: str, slot_id: str, domain: str, verdict: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("${root}/.bdd")?
+    let db = bdd.board.open_board_rw("${root}/.bdd/whiteboard.db")?
+    defer bsqlite.Database.close(move db)
+    let ch: std.sync.Channel<bdd.board.WriteCmd> = std.sync.Channel.new<bdd.board.WriteCmd>(bdd.board.QUEUE_CAPACITY)
+    defer std.sync.Channel.release(move ch)
+    let _ = bdd.board.submit(ch, bdd.board.WriteCmd.SeedSlot { slot_id: slot_id.clone(), domain: domain.clone(), owned_file: "film/materials.blood" })
+    let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+    let rev_rows = db.query_params("SELECT rev FROM slots WHERE slot_id = ?", [bsqlite.OwnedVal.text(slot_id)])?
+    let rev = match rev_rows.cell(0, 0) { .Some(bsqlite.OwnedVal.Int(n)) => n, _ => 1 }
+    let _ = bdd.board.submit(ch, bdd.board.WriteCmd.CommitReceipt { slot_id: slot_id.clone(), expected_rev: rev, artifact_sha256: TEST_SHA.clone(), metrics_json: "{\"ok\":true}", verdict: verdict.clone(), created_at_ms: 1 })
+    let _ = bdd.board.drain(mut db, ch, Vec.new<bdd.board.WriteOutcome>())
+}
+
+test "attach_live_receipt hydrates fresh whiteboard receipts and fails closed otherwise" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("orch-receipt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("proj")?
+        let mat_plan = slot_plan_for(.Materials, "S01")
+        let critic_plan = slot_plan_for(.Critic, "S01")
+
+        // Missing whiteboard DB fails closed for Wave 1/2/3 but leaves Wave 4 Critic intact.
+        let bare = SlotResult { slot_id: "Materials", outcome: .Completed, receipt: .None, critic_json: "" }
+        assert attach_live_receipt(root, mat_plan, 0, bare).outcome is .Failed { .. }
+        let critic_res = SlotResult { slot_id: "Verify", outcome: .Completed, receipt: .None, critic_json: "{\"verdict\":\"Clean\"}" }
+        let critic_out = attach_live_receipt(root, critic_plan, 0, critic_res)
+        assert critic_out.outcome is .Completed && critic_out.receipt is .None && critic_out.critic_json == "{\"verdict\":\"Clean\"}"
+
+        // Freshly committed receipt is hydrated and its slots.domain normalised to ParamDomain.
+        seed_live_receipt(root, "Materials", "Materials", "Ready")?
+        let before: i64 = match latest_receipt_id(root, "Materials") { .Ok(n) => n, .Err(_) => { assert false; 0 } }
+        assert before >= 1
+        let hydrated = attach_live_receipt(root, mat_plan, 0, SlotResult { slot_id: "Materials", outcome: .Completed, receipt: .None, critic_json: "" })
+        match hydrated.receipt {
+            .Some(r) => {
+                assert hydrated.outcome is .Completed
+                assert r.domain == "Look"
+                assert r.artifact_sha256 == TEST_SHA
+                assert r.verdict == "Ready"
+                assert bdd.harness.format_receipt(r) is .Ok(_)
+            }
+            .None => std.test.fail_msg("expected hydrated receipt from whiteboard.db"),
+        }
+
+        // Stale receipt (receipt_id <= before) fails closed.
+        let stale = attach_live_receipt(root, mat_plan, before, SlotResult { slot_id: "Materials", outcome: .Completed, receipt: .None, critic_json: "" })
+        assert stale.outcome is .Failed { .. }
+
+        // A BounceSlot receipt committed by a Wave 1/2/3 worker surfaces as .Bounced, never .Completed.
+        seed_live_receipt(root, "Materials", "Materials", "BounceSlot")?
+        let bounced = attach_live_receipt(root, mat_plan, before, SlotResult { slot_id: "Materials", outcome: .Completed, receipt: .None, critic_json: "" })
+        assert bounced.outcome is .Bounced { .. }
+
+        // Symlinked whiteboard.db fails closed.
+        let sym_root = dir.join("sym")?
+        std.sys.Fs.make_dir_all("${sym_root}/.bdd")?
+        std.sys.Fs.symlink("${root}/.bdd/whiteboard.db", "${sym_root}/.bdd/whiteboard.db")?
+        assert latest_receipt_id(sym_root, "Materials") is .Err(_)
+    }
+}
