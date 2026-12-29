@@ -259,7 +259,7 @@ test "check_module runs ./scripts/bloodshot verify with slug and <=8KiB caps" {
 }
 
 test "serve answers initialize, refuses a traversal path and rejects unknown methods" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n")
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"board_register_asset\",\"arguments\":{\"local_path\":\"../secret.png\",\"kind\":\"ScreenshotPng\"}}}\n")
@@ -279,5 +279,40 @@ test "route drives mcp-board and fails closed on unbuilt subcommands" {
         assert bdd.route(["render", "--spp", "4"]) == 2u8
         assert bdd.route(["nonsense"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_bytes().len() > 0
+    }
+}
+
+test "check_module and bloodshot_catalog resolve scripts/bloodshot via MemFs and Env.Test" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "demo"
+        mt_project(root)?
+        {
+            let db = open_board_rw("${root}/.cutaway/whiteboard.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO project_meta (demo_slug, prompt, webapp_url, duration_frames, created_at_ms) VALUES ('my_demo', 'p', 'http://localhost', 1800, 1)")?
+        }
+        // (1) HOME cache fallback when neither project script nor CUTAWAY_BLOODSHOT_DIR exists.
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.cache/cutaway/bloodshot/scripts")?
+        std.sys.write_text("/home/tester/.cache/cutaway/bloodshot/scripts/bloodshot", "#!/bin/sh\n")?
+        let r_home = dispatch(root, "board_check_module", "{\"slot_id\":\"Spec\"}")
+        assert mt_failed(r_home)
+        assert mt_text(r_home) == "cannot run /home/tester/.cache/cutaway/bloodshot/scripts/bloodshot"
+        let c_home = dispatch(root, "board_bloodshot_catalog", "{\"query\":\"Camera3D\",\"limit\":3}")
+        assert mt_failed(c_home)
+        assert mt_text(c_home) == "cannot run /home/tester/.cache/cutaway/bloodshot/scripts/bloodshot"
+        // (2) CUTAWAY_BLOODSHOT_DIR overrides HOME cache.
+        std.sys.Env.Test.set("CUTAWAY_BLOODSHOT_DIR", "/opt/bloodshot")
+        std.sys.Fs.make_dir_all("/opt/bloodshot/scripts")?
+        std.sys.write_text("/opt/bloodshot/scripts/bloodshot", "#!/bin/sh\n")?
+        let r_env = dispatch(root, "board_check_module", "{\"slot_id\":\"Spec\"}")
+        assert mt_failed(r_env)
+        assert mt_text(r_env) == "cannot run /opt/bloodshot/scripts/bloodshot"
+        // (3) Project-local script returns ./scripts/bloodshot (never demo/scripts/bloodshot).
+        std.sys.Fs.make_dir_all("${root}/scripts")?
+        std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\n")?
+        let r_local = dispatch(root, "board_check_module", "{\"slot_id\":\"Spec\"}")
+        assert mt_failed(r_local)
+        assert mt_text(r_local) == "cannot run ./scripts/bloodshot"
     }
 }

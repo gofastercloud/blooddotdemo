@@ -1,0 +1,16 @@
+/// Resolves the Bloodshot helper script path (`scripts/bloodshot`) when `cutaway` runs outside
+/// the Bloodshot repository (SPEC.md §3.1).
+///
+/// Precedence:
+///   1. `<project_dir>/scripts/bloodshot` -> `"./scripts/bloodshot"` (relative to the child's
+///      `cwd`, never a caller-cwd-relative `<project_dir>/scripts/bloodshot`).
+///   2. `$CUTAWAY_BLOODSHOT_DIR/scripts/bloodshot` -> absolute normalised path when present.
+///   3. `$HOME/.cache/cutaway/bloodshot/scripts/bloodshot` -> absolute normalised path when present.
+///   4. Fallback default `"./scripts/bloodshot"`.
+namespace bdd.pipeline
+
+/// Resolves the `scripts/bloodshot` executable path to invoke with `cwd = project_dir`.
+/// Delegates to `bdd.board.resolve_bloodshot_script` to avoid a `bdd.board -> bdd.pipeline` cycle.
+pub fn resolve_bloodshot_script(project_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    bdd.board.resolve_bloodshot_script(project_dir)
+}

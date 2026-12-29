@@ -23,7 +23,7 @@ pub fn build_catalog() -> Result<mcp.Catalog, str> {
 }
 
 /// Runs one tool call against the project at `project` and wraps the outcome as an MCP result.
-pub fn dispatch(project: str, name: str, args: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn dispatch(project: str, name: str, args: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     match run_tool(project, name, args) {
         .Ok(text) => mcp.Tool.Result.text(text),
         .Err(why) => mcp.Tool.Result.error(why),
@@ -40,7 +40,7 @@ priv fn tool(name: str, desc: str, schema: str) -> Result<mcp.Tool, str> {
 }
 
 /// Decodes the arguments and routes the call to its handler.
-priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn run_tool(project: str, name: str, args: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let obj = parse_args(args)?
     if name == "board_get_lease" {
         return get_lease(project, obj)
@@ -222,21 +222,22 @@ priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs {
     .Ok("${head}${shots_json},\"receipts\":${receipts_json}}")
 }
 
-/// `board_bloodshot_catalog`: runs `./scripts/bloodshot catalog <query> --limit N --json`
+/// `board_bloodshot_catalog`: runs the resolved `scripts/bloodshot catalog <query> --limit N --json`
 /// with a timeout and `<= 8 KiB` capture cap.
-priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Process } {
+priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let text = arg_str(obj, "query")?
     let limit = arg_i64(obj, "limit")?
     if !valid_limit(limit) || !valid_catalog_query(text) {
         return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
     }
-    let out = run_in(project, "./scripts/bloodshot", ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS)?
+    let script = resolve_bloodshot_script(project)
+    let out = run_in(project, script, ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS)?
     finish_run(out)
 }
 
-/// `board_check_module`: runs the isolated 0.0.23 `./scripts/bloodshot verify <slug>` with a
+/// `board_check_module`: runs the isolated 0.0.23 `scripts/bloodshot verify <slug>` with a
 /// timeout and `<= 8 KiB` per-stream output cap (SPEC.md §3.1, §4.3, §8).
-priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let slot_id = arg_str(obj, "slot_id")?
     let db = open_slot_reader(project, slot_id)?
     defer bsqlite.Database.close(move db)
@@ -249,7 +250,8 @@ priv fn check_module(project: str, obj: std.json.Value) -> Result<str, str> need
     if !valid_slug(slug) {
         return .Err("invalid demo_slug")
     }
-    let out = run_in(project, "./scripts/bloodshot", ["verify", slug.clone()], VERIFY_TIMEOUT_NS)?
+    let script = resolve_bloodshot_script(project)
+    let out = run_in(project, script, ["verify", slug.clone()], VERIFY_TIMEOUT_NS)?
     let code = exit_code(out.status)
     let stdout = bytes_to_capped_str(out.stdout, CMD_OUTPUT_MAX_BYTES)
     let stderr = bytes_to_capped_str(out.stderr, CMD_OUTPUT_MAX_BYTES)

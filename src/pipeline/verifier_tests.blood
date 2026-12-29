@@ -445,3 +445,29 @@ test "run_tier1 short-circuits on static pre-lint defects with frame -1" {
     assert frame == -1
     assert slot == "Lighting"
 }
+
+test "resolve_bloodshot_script prefers local relative, CUTAWAY_BLOODSHOT_DIR, HOME cache, then default" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        assert resolve_bloodshot_script("demo") == "./scripts/bloodshot"
+        std.sys.Fs.make_dir_all("/u/.cache/cutaway/bloodshot/scripts")?
+        std.sys.write_text("/u/.cache/cutaway/bloodshot/scripts/bloodshot", "sh")?
+        assert resolve_bloodshot_script("demo") == "/u/.cache/cutaway/bloodshot/scripts/bloodshot"
+        std.sys.Env.Test.set("CUTAWAY_BLOODSHOT_DIR", "/opt/bs")
+        assert resolve_bloodshot_script("demo") == "/u/.cache/cutaway/bloodshot/scripts/bloodshot"
+        std.sys.Fs.make_dir_all("/opt/bs/scripts")?
+        std.sys.write_text("/opt/bs/scripts/bloodshot", "sh")?
+        assert resolve_bloodshot_script("demo") == "/opt/bs/scripts/bloodshot"
+        std.sys.Fs.make_dir_all("/work/rel-bs/scripts")?
+        std.sys.write_text("/work/rel-bs/scripts/bloodshot", "sh")?
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Env.Test.set("CUTAWAY_BLOODSHOT_DIR", "rel-bs")
+        assert resolve_bloodshot_script("demo") == "/work/rel-bs/scripts/bloodshot"
+        let qa = qa_cmd("demo", "dist/demo_one.mp4")
+        assert qa is .Ok(_)
+        match qa { .Ok(c) => assert c.program == "/work/rel-bs/scripts/bloodshot", .Err(_) => assert false }
+        std.sys.Fs.make_dir_all("demo/scripts")?
+        std.sys.write_text("demo/scripts/bloodshot", "sh")?
+        assert resolve_bloodshot_script("demo") == "./scripts/bloodshot"
+    }
+}

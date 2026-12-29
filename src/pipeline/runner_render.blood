@@ -196,12 +196,13 @@ pub fn render_cmd(cfg: RenderConfig, params_path: str, base_env: [(str, str)]) -
     .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), RENDER_TIMEOUT_NS))
 }
 
-/// Builds the mandatory post-render `./scripts/bloodshot qa <output> --json` command.
-pub fn qa_cmd(project_dir: str, output_path: str) -> Result<std.sys.Command, str> {
+/// Builds the mandatory post-render `scripts/bloodshot qa <output> --json` command.
+pub fn qa_cmd(project_dir: str, output_path: str) -> Result<std.sys.Command, str> needs { std.sys.Env, std.sys.Fs } {
     if !valid_output_path(output_path) {
         return .Err("invalid output path for QA gate: ${output_path}")
     }
-    .Ok(runner_cmd(project_dir, BLOODSHOT_SCRIPT.clone(), ["qa", output_path.clone(), "--json"], .None, QA_TIMEOUT_NS))
+    let script = resolve_bloodshot_script(project_dir)
+    .Ok(runner_cmd(project_dir, script, ["qa", output_path.clone(), "--json"], .None, QA_TIMEOUT_NS))
 }
 
 /// Parses QA JSON and evaluates WCAG 2.3.1 flash, BS.1770-4 loudness, true peak and clip gates.

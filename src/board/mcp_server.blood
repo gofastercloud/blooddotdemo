@@ -5,7 +5,7 @@
 namespace bdd.board
 
 /// Runs the whiteboard MCP server over stdio for the project given by `--project` (default `.`).
-pub fn run_mcp_board(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn run_mcp_board(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     serve(project_arg(argv))
 }
 
@@ -17,4 +17,64 @@ pub fn project_arg(argv: [str]) -> str {
         }
     }
     "."
+}
+
+/// Environment variable overriding the cached Bloodshot workspace directory.
+priv const BLOODSHOT_DIR_ENV: str = "CUTAWAY_BLOODSHOT_DIR"
+/// Home-relative path to the cached Bloodshot 0.0.23 workspace.
+priv const BLOODSHOT_CACHE_REL: str = ".cache/cutaway/bloodshot"
+/// Default child-cwd-relative Bloodshot helper script path.
+priv const BLOODSHOT_SCRIPT: str = "./scripts/bloodshot"
+/// Script path relative to a Bloodshot workspace root.
+priv const BLOODSHOT_SCRIPT_SUBPATH: str = "scripts/bloodshot"
+
+/// Resolves the `scripts/bloodshot` executable path to invoke with `cwd = project_dir`
+/// (SPEC.md §3.1). Shared with `bdd.pipeline` so `bdd.board` stays free of pipeline cycles.
+///
+/// Precedence:
+///   1. `<project_dir>/scripts/bloodshot` -> `"./scripts/bloodshot"` (never caller-cwd-relative).
+///   2. `$CUTAWAY_BLOODSHOT_DIR/scripts/bloodshot` -> absolute normalised path when present.
+///   3. `$HOME/.cache/cutaway/bloodshot/scripts/bloodshot` -> absolute normalised path when present.
+///   4. Fallback default `"./scripts/bloodshot"`.
+pub fn resolve_bloodshot_script(project_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if project_dir.len() > 0 && exists_at(std.path.join(project_dir, BLOODSHOT_SCRIPT_SUBPATH)) {
+        return BLOODSHOT_SCRIPT.clone()
+    }
+    if std.sys.Env.var_non_empty(BLOODSHOT_DIR_ENV) is .Some(dir) {
+        if abs_script_in_dir(dir) is .Some(script) && exists_at(script) {
+            return script
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) && home.starts_with("/") {
+        let cached = std.path.normalize(std.path.join(std.path.join(home, BLOODSHOT_CACHE_REL), BLOODSHOT_SCRIPT_SUBPATH))
+        if exists_at(cached) {
+            return cached
+        }
+    }
+    BLOODSHOT_SCRIPT.clone()
+}
+
+/// Converts a raw workspace directory into a normalised absolute `<dir>/scripts/bloodshot` path.
+priv fn abs_script_in_dir(raw_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if raw_dir.len() == 0 || raw_dir.starts_with("-") {
+        return .None
+    }
+    if raw_dir.starts_with("/") {
+        return .Some(std.path.normalize(std.path.join(raw_dir, BLOODSHOT_SCRIPT_SUBPATH)))
+    }
+    let abs_dir = match std.sys.Env.var_non_empty("PWD") {
+        .Some(pwd) if pwd.starts_with("/") => std.path.normalize(std.path.join(pwd, raw_dir)),
+        _ => std.path.resolve(raw_dir) catch { _ => return .None },
+    }
+    if !abs_dir.starts_with("/") {
+        return .None
+    }
+    .Some(std.path.normalize(std.path.join(abs_dir, BLOODSHOT_SCRIPT_SUBPATH)))
+}
+
+/// True when `path` exists (following symlinks so symlinked workspace caches resolve).
+priv fn exists_at(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        _ => false,
+    }
 }

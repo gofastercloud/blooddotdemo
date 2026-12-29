@@ -288,14 +288,15 @@ pub fn apply_tier3_override(config: VerifierConfig, candidate_json: str, frame: 
     apply_tier3_override_with(config.project_dir, candidate_json) { temp_path => verify_candidate_still(config, frame, temp_path) }
 }
 
-/// Runs Tier 1: static pre-lint on `film/*.blood`, `./scripts/bloodshot verify`, and `--lint --json`.
-pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std.sys.Fs, std.sys.Process } {
+/// Runs Tier 1: static pre-lint on `film/*.blood`, resolved `scripts/bloodshot verify`, and `--lint --json`.
+pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let pre = prelint_film_dir(config.project_dir)?
     if !pre.ok {
         let pre_defects = prelint_to_lint_defects(pre.findings)
         return .Ok(Tier1Report { ok: false, defects: pre_defects, bounce_slot: owner_slot_for_defect(pre_defects[0].kind) })
     }
-    let _ = run_checked(bloodshot_verify_cmd(config.project_dir, config.demo_slug)?, "bloodshot verify")?
+    let script = resolve_bloodshot_script(config.project_dir)
+    let _ = run_checked(with_program(bloodshot_verify_cmd(config.project_dir, config.demo_slug)?, script), "bloodshot verify")?
     let defects = parse_lint_defects(run_checked(lint_cmd(config.project_dir, config.demo_slug)?, "lint")?)?
     if defects.len() > 0 {
         return .Ok(Tier1Report { ok: false, defects: defects, bounce_slot: owner_slot_for_defect(defects[0].kind) })
@@ -304,19 +305,20 @@ pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std
 }
 
 /// Runs Tier 2: `--stills`, `sheet`, image probe, and per-3D-shot `scout` + multi-point `--pick`.
-pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2Report, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2Report, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let stills_dir = "${config.project_dir}/${STILLS_DIR}"
     let sheet_path = "${config.project_dir}/${CONTACT_SHEET_PATH}"
     ensure_dir(stills_dir)?
+    let script = resolve_bloodshot_script(config.project_dir)
     let _ = run_checked(stills_cmd(config, shots, stills_dir, "")?, "stills")?
-    let _ = run_checked(sheet_cmd(config.project_dir, stills_dir, sheet_path), "sheet")?
-    let img_probe = parse_image_probe_json(CONTACT_SHEET_PATH, run_checked(image_probe_cmd(config.project_dir, CONTACT_SHEET_PATH)?, "image probe")?)?
+    let _ = run_checked(with_program(sheet_cmd(config.project_dir, stills_dir, sheet_path), script), "sheet")?
+    let img_probe = parse_image_probe_json(CONTACT_SHEET_PATH, run_checked(with_program(image_probe_cmd(config.project_dir, CONTACT_SHEET_PATH)?, script), "image probe")?)?
     let failed = if !img_probe.ok { "contact_sheet" } else { "" }
     let probes = Vec.new()
     let points = default_pick_points(config)
     for i in 0..shots.len() {
         if !shots[i].is_3d { continue }
-        let scout = parse_scout_json(run_checked(scout_cmd(config.project_dir, config.demo_slug, shots[i].hero_frame)?, "scout")?)?
+        let scout = parse_scout_json(run_checked(with_program(scout_cmd(config.project_dir, config.demo_slug, shots[i].hero_frame)?, script), "scout")?)?
         if failed.len() == 0 && !scout.ok { failed = shots[i].shot_id.clone() }
         for j in 0..points.len() {
             let raw = run_checked(pick_point_cmd(config, points[j], shots[i].hero_frame)?, "pick")?
@@ -329,9 +331,10 @@ pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2
     .Ok(Tier2Report { ok: failed.len() == 0, stills_dir: stills_dir, contact_sheet: sheet_path, probes: probes, failed_probe: failed })
 }
 
-/// Runs `./scripts/bloodshot qa <media_path> --dialogue --sync --flicker --json`.
-pub fn run_qa_checks(project_dir: str, media_path: str) -> Result<QaChecksReport, str> needs { std.sys.Process } {
-    parse_qa_checks_json(run_checked(qa_checks_cmd(project_dir, media_path)?, "qa checks")?)
+/// Runs resolved `scripts/bloodshot qa <media_path> --dialogue --sync --flicker --json`.
+pub fn run_qa_checks(project_dir: str, media_path: str) -> Result<QaChecksReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let script = resolve_bloodshot_script(project_dir)
+    parse_qa_checks_json(run_checked(with_program(qa_checks_cmd(project_dir, media_path)?, script), "qa checks")?)
 }
 
 /// Evaluates one Tier 3 Visual Critic action under the parameter-first and `<= 2` bounce rules.
@@ -355,6 +358,11 @@ priv fn target_cmd(project_dir: str, demo_slug: str, extra: [str], timeout_ns: u
     let argv: Vec<str> = [target_binary_path(demo_slug)?]
     for a in extra { argv.push(a.clone()) }
     .Ok(make_cmd(project_dir, argv, timeout_ns))
+}
+
+priv fn with_program(move cmd: std.sys.Command, program: str) -> std.sys.Command {
+    cmd.program = program.clone()
+    cmd
 }
 
 priv fn make_cmd(cwd: str, args: [str], timeout_ns: u64) -> std.sys.Command {
