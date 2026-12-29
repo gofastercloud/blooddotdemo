@@ -41,6 +41,8 @@ pub struct Invocation {
     pub from_frame: u64
     pub to_frame: u64
     pub to_given: bool
+    pub telltale_uds: str
+    pub no_telltale: bool
 }
 
 /// Why an argument vector or `demo.toml` was rejected. `message` renders each case for the user.
@@ -172,6 +174,8 @@ pub fn defaults(move command: Command) -> Invocation {
         from_frame: 0,
         to_frame: 0,
         to_given: false,
+        telltale_uds: "",
+        no_telltale: false,
     }
 }
 
@@ -188,7 +192,7 @@ fn flag_value(tok: str) -> str {
 
 /// Flags that take no value. A switch may still take an explicit `=true|false` state.
 fn is_switch(flag: str) -> bool {
-    flag == "--draft-audio" || flag == "--save-params"
+    flag == "--draft-audio" || flag == "--save-params" || flag == "--no-telltale"
 }
 
 /// Turns the inline value of a switch (`--draft-audio=false`) into `"true"` or `"false"`.
@@ -206,12 +210,17 @@ fn switch_state(flag: str, value: str) -> str fails { ArgError } {
 /// Flags that belong to `command`. Used to reject options a subcommand does not accept.
 fn accepts(command: Command, flag: str) -> bool {
     match command {
-        .Build => build_flag(flag),
-        .Preview => flag == "--mode" || flag == "--shot" || flag == "--spp" || flag == "--size" || flag == "--set" || flag == "--save-params",
-        .Render => flag == "--preset" || flag == "--spp" || flag == "--bounces" || flag == "--denoise" || flag == "--from" || flag == "--to",
+        .Build => build_flag(flag) || telltale_flag(flag),
+        .Preview => flag == "--mode" || flag == "--shot" || flag == "--spp" || flag == "--size" || flag == "--set" || flag == "--save-params" || telltale_flag(flag),
+        .Render => flag == "--preset" || flag == "--spp" || flag == "--bounces" || flag == "--denoise" || flag == "--from" || flag == "--to" || telltale_flag(flag),
         .Doctor => false,
         .McpBoard => false,
     }
+}
+
+/// Optional Telltale UDS telemetry flags accepted by build, preview and render.
+fn telltale_flag(flag: str) -> bool {
+    flag == "--telltale-uds" || flag == "--no-telltale"
 }
 
 /// True when some subcommand accepts `flag`, so an unrecognised option reports `UnknownFlag`.
@@ -255,6 +264,8 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
         inv.to_frame = frame_index(flag, value)?
         inv.to_given = true
     }
+    if flag == "--telltale-uds" { inv.telltale_uds = value.clone() }
+    if flag == "--no-telltale" { inv.no_telltale = value == "true" }
     inv
 }
 

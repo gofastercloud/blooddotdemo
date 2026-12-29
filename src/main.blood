@@ -30,14 +30,20 @@ pub fn route(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.F
                 .Err(why) => fail_msg("cutaway build", why, 2),
                 .Ok(_) => fail_msg("cutaway build", "task scheduler capability required (use route_in)", 2),
             },
-            _ => route_non_build(".", inv, argv),
+            .Render => match build_render_config(".", inv) {
+                .Err(why) => fail_msg("cutaway render", why, 2),
+                .Ok(_) => fail_msg("cutaway render", "network/unix capability required (use route_in)", 2),
+            },
+            .Doctor => bdd.cli.run(),
+            .McpBoard => bdd.board.run_mcp_board(argv),
+            .Preview => run_preview_cmd(".", inv),
         },
     }
 }
 
 /// Routes one parsed argv against explicit `project_dir` and `bdd_bin` paths with live task
 /// scheduling enabled for `cutaway build`.
-pub fn route_in(project_dir: str, bdd_bin: str, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn route_in(project_dir: str, bdd_bin: str, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     // `mcp-board` owns its own `--project` option, so it is routed before the strict CLI parser.
     if argv.len() > 0 && argv[0] == "mcp-board" {
         return bdd.board.run_mcp_board(argv)
@@ -52,7 +58,7 @@ pub fn route_in(project_dir: str, bdd_bin: str, argv: Vec<str>) -> u8 needs { st
 }
 
 /// Dispatches subcommands that do not require the `std.tasks.Tasks` scheduler.
-priv fn route_non_build(project_dir: str, inv: bdd.cli.Invocation, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn route_non_build(project_dir: str, inv: bdd.cli.Invocation, argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     match inv.command {
         .Doctor => bdd.cli.run(),
         .McpBoard => bdd.board.run_mcp_board(argv),
@@ -64,7 +70,7 @@ priv fn route_non_build(project_dir: str, inv: bdd.cli.Invocation, argv: Vec<str
 
 /// Runs `cutaway build`: resolves slug/harness/shots, invokes the 4-wave orchestrator, and prints
 /// the verified binary, contact sheet, and follow-up `cutaway preview` / `cutaway render` commands.
-priv fn run_build(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_build(project_dir: str, bdd_bin: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     let cfg = match build_orchestrator_config(project_dir, bdd_bin, inv) {
         .Ok(c) => c,
         .Err(why) => return fail_msg("cutaway build", why, 2),
@@ -90,6 +96,8 @@ pub fn build_orchestrator_config(project_dir: str, bdd_bin: str, inv: bdd.cli.In
     let shots = if board_shots.len() > 0 { board_shots } else { default_shot_for_duration(inv.duration_s) }
     let cfg = bdd.pipeline.default_orchestrator_config(project_dir, slug, harness, bdd_bin, move shots)
     cfg.concurrency = inv.concurrency
+    cfg.telltale_uds = inv.telltale_uds.clone()
+    cfg.no_telltale = inv.no_telltale
     let _ = bdd.pipeline.validate_orchestrator_config(cfg)?
     .Ok(cfg)
 }
@@ -132,7 +140,7 @@ pub fn build_preview_config(project_dir: str, inv: bdd.cli.Invocation) -> Result
 }
 
 /// Runs `cutaway render` (MetalRT + OIDN + deep AgX + AVAssetWriter + mandatory `bloodshot qa` gate).
-priv fn run_render_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run_render_cmd(project_dir: str, inv: bdd.cli.Invocation) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let cfg = match build_render_config(project_dir, inv) {
         .Ok(c) => c,
         .Err(why) => return fail_msg("cutaway render", why, 2),
@@ -161,6 +169,8 @@ pub fn build_render_config(project_dir: str, inv: bdd.cli.Invocation) -> Result<
     cfg.from_frame = inv.from_frame
     cfg.to_frame = inv.to_frame
     cfg.to_given = inv.to_given
+    cfg.telltale_uds = inv.telltale_uds.clone()
+    cfg.no_telltale = inv.no_telltale
     let _ = bdd.pipeline.validate_render_config(cfg)?
     .Ok(cfg)
 }

@@ -17,7 +17,7 @@ pub const MAX_CRITIC_CYCLES: u64 = 2
 priv const PROGRESS_DETAIL_MAX_BYTES: u64 = 200
 
 /// Configuration for one `cutaway build` orchestration run.
-pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64 }
+pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub harness: bdd.harness.DriverKind, pub concurrency: u64, pub bdd_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
 /// One scheduled DAG node derived from a specialist role (SPEC.md §6).
 pub struct SlotPlan { pub wave: u64, pub role: bdd.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
 /// Lifecycle state reported on a plain single-line progress record.
@@ -41,7 +41,7 @@ priv struct Wave2Input { cfg: OrchestratorConfig, plan: SlotPlan, prompt: str, a
 
 /// Returns an `OrchestratorConfig` populated with SPEC.md §3.2 / §8 / §9.2 defaults.
 pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: bdd.harness.DriverKind, bdd_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
-    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES }
+    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, bdd_bin: bdd_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
 }
 
 /// Validates slug, paths, concurrency, bounce ceiling and shot list before running any wave.
@@ -51,6 +51,7 @@ pub fn validate_orchestrator_config(cfg: OrchestratorConfig) -> Result<(), str> 
     if cfg.work_dir.len() == 0 || bdd.harness.has_ctrl_byte(cfg.work_dir) { return .Err("work_dir is required and must not contain control bytes") }
     if cfg.concurrency == 0 { return .Err("concurrency must be at least 1") }
     if cfg.max_bounces > MAX_CRITIC_CYCLES { return .Err("max_bounces must be 0..=${MAX_CRITIC_CYCLES}") }
+    if cfg.telltale_uds.len() > 0 && !bdd.telemetry.valid_socket_path(cfg.telltale_uds) { return .Err("invalid telltale_uds socket path") }
     if cfg.shots.len() == 0 { return .Err("at least one shot is required for the 4-wave pipeline") }
     for s in cfg.shots { if !bdd.board.valid_slot_id(s.shot_id) { return .Err("invalid shot_id in orchestrator config: ${s.shot_id}") } }
     .Ok(())
@@ -111,7 +112,6 @@ pub fn sanitise_detail(raw: str) -> str {
 pub fn format_progress_line(ev: ProgressEvent) -> str { "wave=${ev.wave} slot=${ev.slot_id} role=${ev.role} status=${status_label(ev.status)} attempt=${ev.attempt} detail=${sanitise_detail(ev.detail)}" }
 
 /// Writes one formatted progress line to stderr (`needs { std.sys.Stdio }`).
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 pub fn write_progress_stderr(ev: ProgressEvent) -> () needs { std.sys.Stdio } {
     let line = format_progress_line(ev)
     line.push("\n")
@@ -152,8 +152,7 @@ pub fn run_pipeline_with(cfg: OrchestratorConfig, run_slot: fn(OrchestratorConfi
 }
 
 /// Executes all 4 waves against live harness drivers with bounded parallel Wave 2 fan-out.
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: no production caller until cutaway build wires src/main.blood (SPEC 9.2, 10).
-pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_pipeline(cfg: OrchestratorConfig) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
     validate_orchestrator_config(cfg)?
     let plan = build_wave_plan(cfg.shots)?
     let ver_cfg = default_config(cfg.project_dir, cfg.demo_slug)
@@ -179,15 +178,20 @@ priv fn run_initial_waves(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: 
     .None
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn run_initial_waves_live(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_initial_waves_live(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
+    let w1_start = std.sys.Clock.now()
     for p in plans_for_wave(plan, 1) { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }
+    emit_wave_ms(cfg, 1, w1_start)
+    let w2_start = std.sys.Clock.now()
     let w2 = plans_for_wave(plan, 2)
     let inputs = match prepare_wave2_inputs(cfg, w2, mut state, on_progress) { .Ok(v) => v, .Err(out) => return .Some(out) }
     let eff = effective_concurrency(cfg.concurrency)
     let results = std.tasks.for_n_bounded(inputs.len(), if eff == 0 { 1 } else { eff }) { i => run_harness_slot(inputs[i].cfg, inputs[i].plan, inputs[i].prompt) }
     if commit_wave2_live(cfg, w2, inputs, results, mut state, on_progress) is .Some(e) { return .Some(e) }
+    emit_wave_ms(cfg, 2, w2_start)
+    let w3_start = std.sys.Clock.now()
     for p in plans_for_wave(plan, 3) { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }
+    emit_wave_ms(cfg, 3, w3_start)
     .None
 }
 
@@ -210,10 +214,9 @@ priv fn commit_wave2_results(cfg: OrchestratorConfig, slots: [SlotPlan], inputs:
     .None
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], results: [SlotResult], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], results: [SlotResult], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     for i in 0..slots.len() {
-        let p = slots[i]
+        let p = slots[i]; emit_capture_receipt(cfg, p, results[i])
         match handle_slot_outcome(cfg, p, results[i], inputs[i].attempt, mut state, on_progress) { .Ok(retry) => if retry { if run_live_slot_retries(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) } }, .Err(e) => return .Some(e) }
     }
     .None
@@ -245,15 +248,12 @@ priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: R
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let prompt = match bdd.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
-        match handle_slot_outcome(cfg, p, run_harness_slot(cfg, p, prompt), attempt, mut state, on_progress) {
-            .Ok(retry) => if !retry { return .None },
-            .Err(e) => return .Some(e),
-        }
+        let res = run_harness_slot(cfg, p, prompt); emit_capture_receipt(cfg, p, res)
+        match handle_slot_outcome(cfg, p, res, attempt, mut state, on_progress) { .Ok(retry) => if !retry { return .None }, .Err(e) => return .Some(e) }
     }
 }
 
@@ -276,29 +276,24 @@ priv fn run_wave4_loop(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: Run
                 .Ok(_) => { state.params_applied = true; return finish_clean(cfg, mut state, on_progress, "param_tuned") }
                 .Err(why) => return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)),
             },
-            .BounceSlot { slot_id, reason } => {
-                let target = match check_critic_bounce(cfg, plan, slot_id, reason, mut state, on_progress) { .Ok(t) => t, .Err(e) => return .Ok(e) }
-                if rerun_from_target(cfg, plan, target, mut state, run_slot, on_progress) is .Some(e) { return .Ok(e) }
-            }
+            .BounceSlot { slot_id, reason } => { let target = match check_critic_bounce(cfg, plan, slot_id, reason, mut state, on_progress) { .Ok(t) => t, .Err(e) => return .Ok(e) }; if rerun_from_target(cfg, plan, target, mut state, run_slot, on_progress) is .Some(e) { return .Ok(e) } }
         }
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn run_wave4_live_loop(cfg: OrchestratorConfig, plan: [SlotPlan], ver_cfg: VerifierConfig, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_wave4_live_loop(cfg: OrchestratorConfig, plan: [SlotPlan], ver_cfg: VerifierConfig, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<PipelineOutcome, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
     loop {
+        let w4_start = std.sys.Clock.now()
         record_event(mut state, 4, "Verify", "critic", .Running, state.critic_cycles + 1, "verifying", on_progress)
-        let action = match run_live_verify_step(cfg, ver_cfg) { .Ok(a) => a, .Err(why) => return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)) }
+        let action = match run_live_verify_step(cfg, ver_cfg) { .Ok(a) => a, .Err(why) => { emit_wave_ms(cfg, 4, w4_start); return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)) } }
+        emit_wave_ms(cfg, 4, w4_start)
         match action {
             .Clean => return finish_clean(cfg, mut state, on_progress, "clean"),
             .ParamTuned { override_json, shot_id: _, verify_frame: _ } => match apply_tier3_override_with(cfg.project_dir, override_json, { tp => verify_override_live(ver_cfg, tp) }) {
                 .Ok(_) => { state.params_applied = true; return finish_clean(cfg, mut state, on_progress, "param_tuned") }
                 .Err(why) => return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)),
             },
-            .BounceSlot { slot_id, reason } => {
-                let target = match check_critic_bounce(cfg, plan, slot_id, reason, mut state, on_progress) { .Ok(t) => t, .Err(e) => return .Ok(e) }
-                if rerun_from_target_live(cfg, plan, target, mut state, on_progress) is .Some(e) { return .Ok(e) }
-            }
+            .BounceSlot { slot_id, reason } => { let target = match check_critic_bounce(cfg, plan, slot_id, reason, mut state, on_progress) { .Ok(t) => t, .Err(e) => return .Ok(e) }; if rerun_from_target_live(cfg, plan, target, mut state, on_progress) is .Some(e) { return .Ok(e) } }
         }
     }
 }
@@ -330,8 +325,7 @@ priv fn rerun_from_target(cfg: OrchestratorConfig, plan: [SlotPlan], target: Slo
     run_slot_with_retries(cfg, target, mut state, run_slot, on_progress)
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn rerun_from_target_live(cfg: OrchestratorConfig, plan: [SlotPlan], target: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn rerun_from_target_live(cfg: OrchestratorConfig, plan: [SlotPlan], target: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
     if target.wave == 1 { return run_initial_waves_live(cfg, plan, mut state, on_progress) }
     if target.wave == 2 {
         if run_live_slot_retries(cfg, target, mut state, on_progress) is .Some(e) { return .Some(e) }
@@ -431,7 +425,6 @@ priv fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move 
     }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let driver = match bdd.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
     let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
@@ -446,7 +439,6 @@ priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> S
     attach_live_receipt(cfg.project_dir, p, before_id, move res)
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let acp_cfg = bdd.harness.AcpConfig { work_dir: cfg.work_dir.clone(), project_dir: cfg.project_dir.clone(), bdd_bin: cfg.bdd_bin.clone(), slot_id: p.slot_id.clone(), owned_file: p.owned_file.clone(), prompt: prompt.clone(), skill_refs: Vec.new() }
     let (session, init_line) = match bdd.harness.start_acp_session(move acp_cfg) { .Ok(pair) => pair, .Err(why) => return slot_fail(p.slot_id, why) }
@@ -464,14 +456,13 @@ priv fn run_acp_slot(move driver: bdd.harness.AgentDriver, cfg: OrchestratorConf
 
 priv fn slot_fail(slot_id: str, reason: str) -> SlotResult { SlotResult { slot_id: slot_id.clone(), outcome: .Failed { reason: reason.clone() }, receipt: .None, critic_json: "" } }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn acp_slot_result(slot_id: str, res: Result<bdd.harness.AcpOutcome, str>) -> SlotResult {
     match res { .Ok(.Success { stop_reason }) => SlotResult { slot_id: slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: stop_reason.clone() }, .Ok(.Failed { reason }) => slot_fail(slot_id, reason), .Err(why) => slot_fail(slot_id, why) }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
-priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let t1 = run_tier1(ver_cfg)?
+    let _ = bdd.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
     if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
     let t2 = run_tier2(ver_cfg, cfg.shots)?
     if !t2.ok { return .Ok(CriticAction.BounceSlot { slot_id: "Lighting", reason: "3D pick probe missed geometry on ${t2.failed_probe}" }) }
@@ -480,7 +471,6 @@ priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -
     match res.outcome { .Completed => parse_critic_action(res.critic_json), .Bounced { reason } => .Err("critic bounced: ${reason}"), .Failed { reason } => .Err("critic failed: ${reason}") }
 }
 
-// bandage-ignore-next-line unused-function -- Wave 2 orchestrator: reached only from run_pipeline until cutaway build wires src/main.blood (SPEC 9.2, 10).
 priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let out_dir = "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}"
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => return .Err("cannot create ${out_dir}") }
@@ -491,8 +481,13 @@ priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<
 
 priv fn clone_plan(p: SlotPlan) -> SlotPlan { SlotPlan { wave: p.wave, role: p.role.clone(), slot_id: p.slot_id.clone(), shot_id: p.shot_id.clone(), owned_file: p.owned_file.clone(), slot_domain: p.slot_domain.clone() } }
 
+priv fn telltale_cfg(cfg: OrchestratorConfig) -> bdd.telemetry.TelltaleConfig { bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
+priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let now_ns = std.sys.Clock.now(); let _ = bdd.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, if now_ns >= start_ns { (now_ns - start_ns) / 1000000 } else { 0 }) }
+priv fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResult) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if p.slot_id == "Capture" && res.outcome is .Completed { if res.receipt is .Some(r) { if bdd.telemetry.parse_capture_frames_json(r.metrics_json) is .Some(frames) { let _ = bdd.telemetry.emit_capture_frames(telltale_cfg(cfg), cfg.demo_slug, frames) } } }
+}
 priv fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
     let shots = Vec.with_capacity(c.shots.len())
     for s in c.shots { shots.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d }) }
-    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), harness: c.harness.clone(), concurrency: c.concurrency, bdd_bin: c.bdd_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces }
+    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), harness: c.harness.clone(), concurrency: c.concurrency, bdd_bin: c.bdd_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
 }

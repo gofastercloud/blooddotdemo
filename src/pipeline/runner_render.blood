@@ -35,6 +35,8 @@ pub struct RenderConfig {
     pub lufs_max: f64
     pub true_peak_max_db: f64
     pub flash_hz_max: f64
+    pub telltale_uds: str
+    pub no_telltale: bool
 }
 
 /// Parsed and threshold-checked result of `./scripts/bloodshot qa <output> --json`.
@@ -124,6 +126,8 @@ pub fn default_render_config(project_dir: str, demo_slug: str, output_path: str)
         lufs_max: DEFAULT_LUFS_MAX,
         true_peak_max_db: DEFAULT_TRUE_PEAK_MAX_DB,
         flash_hz_max: DEFAULT_FLASH_HZ_MAX,
+        telltale_uds: "",
+        no_telltale: false,
     }
 }
 
@@ -278,7 +282,7 @@ pub fn collect_cas_digests(project_dir: str) -> Result<Vec<CasDigest>, str> need
 
 /// Runs MetalRT render, mandatory `bloodshot qa` gate, streaming SHA-256 digests and writes
 /// `.cutaway/render-receipt.json` atomically only when QA passes.
-pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let _ = validate_render_config(cfg)?
     ensure_dir("${cfg.project_dir}/.cutaway")?
     let abs_out = if cfg.output_path.starts_with("/") { cfg.output_path.clone() } else { "${cfg.project_dir}/${cfg.output_path}" }
@@ -290,6 +294,9 @@ pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.s
     let cap = runner_run_checked(cmd, "bloodshot render", RUNNER_MAX_OUTPUT_BYTES, true)?
     let qa_cap = runner_run_checked(qa_cmd(cfg.project_dir, cfg.output_path)?, "bloodshot qa", RUNNER_MAX_OUTPUT_BYTES, false)?
     let qa = parse_and_check_qa(qa_cap.output, cfg)?
+    let gpu_info = extract_gpu_info(cap.output)
+    let tt_cfg = bdd.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale)
+    let _ = bdd.telemetry.emit_render_metrics(tt_cfg, cfg.demo_slug, preset_label(cfg.preset), cfg.spp, gpu_info, qa.integrated_lufs, qa.flashes_per_s)
     if !qa.ok {
         return .Err("post-render QA gate failed: ${qa.failures[0]}")
     }
@@ -305,7 +312,7 @@ pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.s
         spp: cfg.spp,
         bounces: cfg.bounces,
         denoise: denoise_label(cfg.denoise),
-        gpu_info: extract_gpu_info(cap.output),
+        gpu_info: gpu_info,
         qa: qa,
         cas_digests: collect_cas_digests(cfg.project_dir)?,
         output_truncated: cap.truncated,

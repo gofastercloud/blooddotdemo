@@ -1,0 +1,146 @@
+/// Deterministic unit tests for the optional native Telltale UDS metrics emitter.
+///
+/// Uses pure helpers, `std.sys.Env.Empty` and `std.sys.MemFs`: zero wall-clock sleeps, zero
+/// timing assertions, zero external daemons and zero `pub` items.
+namespace bdd.telemetry
+
+test "resolve_socket_path honours --no-telltale, --telltale-uds, TELLTALE_UDS and defaults" {
+    let candidates = ["/run/user/1000/telltale.sock", "/tmp/telltale.sock"]
+
+    // Disabled overrides explicit CLI flag, env var and existing socket.
+    let disabled = config_from_cli("/custom/telltale.sock", true)
+    assert resolve_socket_path(disabled, .Some("/env/telltale.sock"), candidates) { _ => true } is .None
+
+    // Explicit CLI flag wins over env var and auto-discovery.
+    let cli = config_from_cli("/custom/telltale.sock", false)
+    assert resolve_socket_path(cli, .Some("/env/telltale.sock"), candidates) { _ => true } is .Some("/custom/telltale.sock")
+
+    // Env var wins over auto-discovery.
+    let def = config_from_cli("", false)
+    assert resolve_socket_path(def, .Some("/env/telltale.sock"), candidates) { _ => true } is .Some("/env/telltale.sock")
+
+    // Auto-discovery picks first existing candidate, and returns None when absent.
+    assert resolve_socket_path(def, .None, candidates) { p => p == "/tmp/telltale.sock" } is .Some("/tmp/telltale.sock")
+    assert resolve_socket_path(def, .None, candidates) { _ => false } is .None
+}
+
+test "valid_socket_path rejects empty, control bytes and overlong paths" {
+    assert valid_socket_path("/tmp/telltale.sock")
+    assert !valid_socket_path("")
+    assert !valid_socket_path("/tmp/bad\nsock")
+    let long_path = "/"
+    for _ in 0..120 {
+        long_path.push("a")
+    }
+    assert !valid_socket_path(long_path)
+}
+
+test "candidate_socket_paths orders XDG_RUNTIME_DIR, TMPDIR, /tmp and HOME cache without duplicates" {
+    let list = candidate_socket_paths(.Some("/run/u"), .Some("/tmp"), .Some("/Users/dev"))
+    assert list.len() == 3
+    assert list[0] == "/run/u/telltale.sock"
+    assert list[1] == "/tmp/telltale.sock"
+    assert list[2] == "/Users/dev/.cache/telltale/telltale.sock"
+}
+
+test "encode_ingest_json serialises all seven cutaway metrics as valid JSON" {
+    let samples = [
+        wave_duration_sample("demo_a", 2, 1450),
+        capture_frames_sample("demo_a", 300),
+        lint_defects_sample("demo_a", 1),
+        render_frame_ms_sample("demo_a", "print", 42.5),
+        render_spp_sample("demo_a", "print", 64),
+        qa_lufs_sample("demo_a", "print", -16.5),
+        qa_flashes_sample("demo_a", "print", 0.5),
+    ]
+    let json = encode_ingest_json(samples, 1700000000000)
+    let parsed = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+    assert parsed.is_object()
+    let arr = parsed.get("samples") catch { _ => std.json.Value.Null }
+    assert arr.is_array()
+    assert arr.len() == 7
+    assert json.contains("cutaway_wave_duration_ms")
+    assert json.contains("cutaway_capture_frames_total")
+    assert json.contains("cutaway_lint_defects_total")
+    assert json.contains("cutaway_render_frame_ms")
+    assert json.contains("cutaway_render_spp")
+    assert json.contains("cutaway_qa_lufs")
+    assert json.contains("cutaway_qa_flashes_per_s")
+}
+
+test "encode_ingest_json skips -inf LUFS, +inf and NaN while preserving valid batch samples" {
+    let samples = [
+        qa_lufs_sample("silent_demo", "print", std.f64.NEG_INFINITY),
+        render_spp_sample("silent_demo", "print", 64),
+        render_frame_ms_sample("silent_demo", "print", std.f64.INFINITY),
+        qa_flashes_sample("silent_demo", "print", std.f64.NAN),
+        wave_duration_sample("silent_demo", 4, 250),
+    ]
+    let json = encode_ingest_json(samples, 1700000000123)
+    assert !json.contains("inf")
+    assert !json.contains("NaN")
+    assert !json.contains("[,")
+    let parsed = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+    assert parsed.is_object()
+    let arr = parsed.get("samples") catch { _ => std.json.Value.Null }
+    assert arr.is_array()
+    assert arr.len() == 2
+    assert json.contains("cutaway_render_spp")
+    assert json.contains("cutaway_wave_duration_ms")
+
+    // All non-finite batch encodes cleanly as an empty samples array.
+    let only_bad = [qa_lufs_sample("silent_demo", "print", std.f64.NEG_INFINITY)]
+    assert encode_ingest_json(only_bad, 1) == "{\"samples\":[]}"
+}
+
+test "encode_ingest_json drops non-cutaway names and escapes label strings" {
+    let samples = [
+        sample("foreign_metric", 1.0, []),
+        sample(METRIC_WAVE_DURATION_MS, 10.0, [label("demo", "a\"b\\c")]),
+    ]
+    let json = encode_ingest_json(samples, 42)
+    let parsed = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+    assert parsed.is_object()
+    let arr = parsed.get("samples") catch { _ => std.json.Value.Null }
+    assert arr.len() == 1
+    assert !json.contains("foreign_metric")
+}
+
+test "build_http_ingest_request and is_http_ok format and validate HTTP/1.1 ingest frames" {
+    let body = "{\"samples\":[]}"
+    let req = build_http_ingest_request(body)
+    assert req.starts_with("POST /v1/ingest HTTP/1.1\r\n")
+    assert req.contains("Content-Type: application/json\r\n")
+    assert req.contains("Content-Length: ${body.len()}\r\n")
+    assert req.ends_with("\r\n\r\n${body}")
+    assert is_http_ok("HTTP/1.1 200 OK\r\n\r\n")
+    assert is_http_ok("HTTP/1.1 204 No Content\r\n\r\n")
+    assert !is_http_ok("HTTP/1.1 500 Internal Server Error\r\n\r\n")
+    assert !is_http_ok("")
+}
+
+test "parse_gpu_frame_ms and parse_capture_frames_json parse valid values and ignore invalid ones" {
+    assert match parse_gpu_frame_ms("BLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120") { .Some(v) => v == 120.0, .None => false }
+    assert match parse_gpu_frame_ms("gpu_ms=16.5 ok") { .Some(v) => v == 16.5, .None => false }
+    assert parse_gpu_frame_ms("gpu_ms=-2.0") is .None
+    assert parse_gpu_frame_ms("gpu_ms=abc") is .None
+    assert parse_gpu_frame_ms("no timing") is .None
+    assert parse_capture_frames_json("{\"frames\":180}") is .Some(180)
+    assert parse_capture_frames_json("{\"frame_count\":90}") is .Some(90)
+    assert parse_capture_frames_json("{\"ok\":true}") is .None
+    assert parse_capture_frames_json("not-json") is .None
+}
+
+test "emit_batch and post_ingest_uds degrade silently to false when disabled or absent" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let off = config_from_cli("/tmp/missing-cutaway-telltale.sock", true)
+        assert !emit_wave_duration(off, "demo_a", 1, 50)
+        assert !emit_capture_frames(off, "demo_a", 10)
+        assert !emit_lint_defects(off, "demo_a", 0)
+        assert !emit_render_metrics(off, "demo_a", "print", 64, "", -16.0, 1.0)
+        // Missing socket path degrades silently without error.
+        let missing = config_from_cli("/tmp/definitely-no-telltale-sock-325.sock", false)
+        assert !emit_batch(missing, [wave_duration_sample("demo_a", 1, 10)])
+        assert !post_ingest_uds("/tmp/definitely-no-telltale-sock-325.sock", "{\"samples\":[{\"name\":\"cutaway_wave_duration_ms\",\"value\":1,\"timestamp_ms\":1,\"labels\":{}}]}")
+    }
+}

@@ -1,0 +1,355 @@
+/// Optional native Telltale Unix-domain socket (UDS) metrics emitter (`cutaway_*` namespace).
+///
+/// Discovers the endpoint from `--telltale-uds`, `$TELLTALE_UDS`, or default `telltale.sock`
+/// locations, and posts RFC 8259 JSON batches to `POST /v1/ingest` over `std.sys.Unix` and
+/// `std.sys.Net`. When disabled (`--no-telltale`), absent, unreachable, or given non-finite
+/// values, emission degrades silently to a no-op without failing the calling pipeline stage.
+namespace bdd.telemetry
+
+/// Environment variable overriding the default `telltale.sock` endpoint path.
+pub const ENV_TELLTALE_UDS: str = "TELLTALE_UDS"
+/// Socket filename searched across runtime, temp and cache directories.
+pub const SOCKET_NAME: str = "telltale.sock"
+/// HTTP ingest endpoint exposed by Telltale over UDS.
+pub const INGEST_PATH: str = "/v1/ingest"
+/// System temporary socket fallback path.
+pub const DEFAULT_SOCKET_TMP: str = "/tmp/telltale.sock"
+
+/// Canonical `cutaway_*` metric names emitted to Telltale.
+pub const METRIC_WAVE_DURATION_MS: str = "cutaway_wave_duration_ms"
+pub const METRIC_CAPTURE_FRAMES_TOTAL: str = "cutaway_capture_frames_total"
+pub const METRIC_LINT_DEFECTS_TOTAL: str = "cutaway_lint_defects_total"
+pub const METRIC_RENDER_FRAME_MS: str = "cutaway_render_frame_ms"
+pub const METRIC_RENDER_SPP: str = "cutaway_render_spp"
+pub const METRIC_QA_LUFS: str = "cutaway_qa_lufs"
+pub const METRIC_QA_FLASHES_PER_S: str = "cutaway_qa_flashes_per_s"
+
+priv const EMPTY_BATCH_JSON: str = "{\"samples\":[]}"
+priv const MAX_RESPONSE_BYTES: u64 = 1024
+priv const MAX_RECV_READS: u64 = 16
+
+/// Operator configuration controlling optional Telltale emission.
+pub struct TelltaleConfig {
+    pub socket_path: str
+    pub enabled: bool
+}
+
+/// One key/value metric label attached to a sample.
+pub struct MetricLabel {
+    pub key: str
+    pub value: str
+}
+
+/// One metric sample emitted under the `cutaway_*` namespace.
+pub struct MetricSample {
+    pub name: str
+    pub value: f64
+    pub labels: Vec<MetricLabel>
+}
+
+/// Builds a `TelltaleConfig` from parsed CLI flags (`--telltale-uds`, `--no-telltale`).
+pub fn config_from_cli(telltale_uds: str, no_telltale: bool) -> TelltaleConfig {
+    TelltaleConfig { socket_path: telltale_uds.clone(), enabled: !no_telltale }
+}
+
+/// Convenience constructor for a metric label.
+pub fn label(key: str, value: str) -> MetricLabel {
+    MetricLabel { key: key.clone(), value: value.clone() }
+}
+
+/// Convenience constructor for a metric sample.
+pub fn sample(name: str, value: f64, move labels: Vec<MetricLabel>) -> MetricSample {
+    MetricSample { name: name.clone(), value: value, labels: labels }
+}
+
+/// Builds a `cutaway_wave_duration_ms` sample.
+pub fn wave_duration_sample(demo_slug: str, wave: u64, duration_ms: u64) -> MetricSample {
+    sample(METRIC_WAVE_DURATION_MS, duration_ms.to_f64(), [label("demo", demo_slug), label("wave", "${wave}")])
+}
+
+/// Builds a `cutaway_capture_frames_total` sample.
+pub fn capture_frames_sample(demo_slug: str, frames: u64) -> MetricSample {
+    sample(METRIC_CAPTURE_FRAMES_TOTAL, frames.to_f64(), [label("demo", demo_slug)])
+}
+
+/// Builds a `cutaway_lint_defects_total` sample.
+pub fn lint_defects_sample(demo_slug: str, defects: u64) -> MetricSample {
+    sample(METRIC_LINT_DEFECTS_TOTAL, defects.to_f64(), [label("demo", demo_slug)])
+}
+
+/// Builds a `cutaway_render_frame_ms` sample.
+pub fn render_frame_ms_sample(demo_slug: str, preset: str, frame_ms: f64) -> MetricSample {
+    sample(METRIC_RENDER_FRAME_MS, frame_ms, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_render_spp` sample.
+pub fn render_spp_sample(demo_slug: str, preset: str, spp: u64) -> MetricSample {
+    sample(METRIC_RENDER_SPP, spp.to_f64(), [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_qa_lufs` sample.
+pub fn qa_lufs_sample(demo_slug: str, preset: str, lufs: f64) -> MetricSample {
+    sample(METRIC_QA_LUFS, lufs, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// Builds a `cutaway_qa_flashes_per_s` sample.
+pub fn qa_flashes_sample(demo_slug: str, preset: str, flashes_per_s: f64) -> MetricSample {
+    sample(METRIC_QA_FLASHES_PER_S, flashes_per_s, [label("demo", demo_slug), label("preset", preset)])
+}
+
+/// True when `path` is non-empty, contains no control bytes, and fits inside `sockaddr_un`.
+pub fn valid_socket_path(path: str) -> bool {
+    let max_len = std.os.UNIX_PATH_MAX
+    if path.len() == 0 || (max_len > 0 && path.len() > max_len) {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds ordered default candidate socket paths from standard environment directories.
+pub fn candidate_socket_paths(xdg_runtime: Option<str>, tmp_dir: Option<str>, home_dir: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if xdg_runtime is .Some(dir) {
+        push_if_valid(mut out, join_socket_path(dir, SOCKET_NAME))
+    }
+    if tmp_dir is .Some(dir) {
+        push_if_valid(mut out, join_socket_path(dir, SOCKET_NAME))
+    }
+    push_if_valid(mut out, DEFAULT_SOCKET_TMP.clone())
+    if home_dir is .Some(dir) {
+        push_if_valid(mut out, join_socket_path(join_socket_path(dir, ".cache/telltale"), SOCKET_NAME))
+    }
+    out
+}
+
+/// Resolves the Telltale UDS path using precedence:
+/// `--no-telltale` > `--telltale-uds` > `$TELLTALE_UDS` > first existing candidate socket.
+pub fn resolve_socket_path(cfg: TelltaleConfig, env_uds: Option<str>, candidates: [str], exists: (str) -> bool) -> Option<str> {
+    if !cfg.enabled {
+        return .None
+    }
+    if cfg.socket_path.len() > 0 {
+        return if valid_socket_path(cfg.socket_path) { .Some(cfg.socket_path.clone()) } else { .None }
+    }
+    if env_uds is .Some(path) {
+        if path.len() > 0 {
+            return if valid_socket_path(path) { .Some(path.clone()) } else { .None }
+        }
+    }
+    for c in candidates {
+        if valid_socket_path(c) && exists(c) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Discovers the Telltale socket path from the host environment and filesystem.
+pub fn discover_socket_path(cfg: TelltaleConfig) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !cfg.enabled {
+        return .None
+    }
+    let env_uds = std.sys.Env.var_non_empty(ENV_TELLTALE_UDS)
+    let candidates = candidate_socket_paths(
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"),
+        std.sys.Env.var_non_empty("TMPDIR"),
+        std.sys.Env.var_non_empty("HOME"),
+    )
+    resolve_socket_path(cfg, env_uds, candidates) { p =>
+        std.sys.Fs.exists(p) catch { _ => false }
+    }
+}
+
+/// Extracts `gpu_ms=<value>` from a `BLOODSHOT_GPU_INFO` log line when present, non-negative and finite.
+pub fn parse_gpu_frame_ms(gpu_info: str) -> Option<f64> {
+    for tok in gpu_info.split(" ") {
+        if tok.starts_with("gpu_ms=") {
+            let raw = tok[7..tok.len()].trim()
+            let val = std.num.parse_f64(raw) catch { _ => return .None }
+            if std.f64.is_finite(val) && val >= 0.0 {
+                return .Some(val)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Extracts a captured frame count from a Capture receipt's `metrics_json` when present.
+pub fn parse_capture_frames_json(metrics_json: str) -> Option<u64> {
+    let obj = std.json.Value.parse(metrics_json) catch { _ => return .None }
+    if !obj.is_object() {
+        return .None
+    }
+    match obj.get_view("frames") {
+        .Some(v) => match v.as_u64() { .Some(n) => return .Some(n), .None => {} },
+        .None => {},
+    }
+    match obj.get_view("frame_count") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Encodes a metric batch as RFC 8259 JSON for `POST /v1/ingest`.
+/// Skips non-finite (`NaN`, `+inf`, `-inf`) and non-`cutaway_*` samples so a silent audio
+/// `LUFS = -inf` sample never invalidates the JSON or drops the remaining finite batch samples.
+pub fn encode_ingest_json(samples: [MetricSample], timestamp_ms: i64) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"samples\":[")
+    let emitted: u64 = 0
+    for s in samples {
+        if !s.name.starts_with("cutaway_") || !std.f64.is_finite(s.value) {
+            continue
+        }
+        if emitted > 0 {
+            buf.push_str(",")
+        }
+        encode_sample(mut buf, s, timestamp_ms)
+        emitted += 1
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { _ => EMPTY_BATCH_JSON.clone() }
+}
+
+/// Builds an HTTP/1.1 `POST /v1/ingest` request frame for UDS delivery.
+pub fn build_http_ingest_request(body: str) -> str {
+    "POST ${INGEST_PATH} HTTP/1.1\r\nHost: telltale\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// True when an HTTP/1.x response status line indicates a `2xx` success.
+pub fn is_http_ok(response: str) -> bool {
+    let lines = response.lines()
+    if lines.len() == 0 {
+        return false
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/1.") {
+        return false
+    }
+    let code = std.num.parse_u64(parts[1]) catch { _ => return false }
+    code >= 200 && code < 300
+}
+
+/// Posts `body` to `POST /v1/ingest` over Unix socket `socket_path`.
+/// Fails silently with `false` when the socket is missing, invalid, refused, or non-2xx.
+pub fn post_ingest_uds(socket_path: str, body: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    if !valid_socket_path(socket_path) || body.len() == 0 || body == EMPTY_BATCH_JSON {
+        return false
+    }
+    let fd = std.sys.Unix.connect(socket_path) catch { _ => return false }
+    let req = std.bytes.of_str(build_http_ingest_request(body))
+    let sent = try {
+        std.sys.Net.send(fd, req)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    let _ = try {
+        std.sys.Net.shutdown_write(fd)?
+        ()
+    } catch {
+        _ => (),
+    }
+    let resp = std.bytes.Bytes.new()
+    for _ in 0..MAX_RECV_READS {
+        if resp.len() >= MAX_RESPONSE_BYTES {
+            break
+        }
+        let n = std.sys.Net.recv_upto(fd, mut resp, MAX_RESPONSE_BYTES - resp.len()) catch { _ => break }
+        if n == 0 {
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    is_http_ok(resp.to_str() catch { _ => "" })
+}
+
+/// Emits a batch of `cutaway_*` samples when Telltale is enabled and reachable; otherwise no-op.
+pub fn emit_batch(cfg: TelltaleConfig, samples: [MetricSample]) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if !cfg.enabled || samples.len() == 0 {
+        return false
+    }
+    let .Some(sock) = discover_socket_path(cfg) else {
+        return false
+    }
+    let ts_ms = std.time.wall_ns() / 1000000
+    let body = encode_ingest_json(samples, ts_ms)
+    if body == EMPTY_BATCH_JSON {
+        return false
+    }
+    post_ingest_uds(sock, body)
+}
+
+/// Emits a single `cutaway_wave_duration_ms` sample (no-op when Telltale is absent or disabled).
+pub fn emit_wave_duration(cfg: TelltaleConfig, demo_slug: str, wave: u64, duration_ms: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    emit_batch(cfg, [wave_duration_sample(demo_slug, wave, duration_ms)])
+}
+
+/// Emits a single `cutaway_capture_frames_total` sample (no-op when Telltale is absent or disabled).
+pub fn emit_capture_frames(cfg: TelltaleConfig, demo_slug: str, frames: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    emit_batch(cfg, [capture_frames_sample(demo_slug, frames)])
+}
+
+/// Emits a single `cutaway_lint_defects_total` sample (no-op when Telltale is absent or disabled).
+pub fn emit_lint_defects(cfg: TelltaleConfig, demo_slug: str, defects: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    emit_batch(cfg, [lint_defects_sample(demo_slug, defects)])
+}
+
+/// Emits render and QA metrics in one batch (non-finite `lufs` such as `-inf` is skipped safely).
+pub fn emit_render_metrics(cfg: TelltaleConfig, demo_slug: str, preset: str, spp: u64, gpu_info: str, lufs: f64, flashes_per_s: f64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let samples: Vec<MetricSample> = Vec.new()
+    samples.push(render_spp_sample(demo_slug, preset, spp))
+    if parse_gpu_frame_ms(gpu_info) is .Some(ms) {
+        samples.push(render_frame_ms_sample(demo_slug, preset, ms))
+    }
+    samples.push(qa_lufs_sample(demo_slug, preset, lufs))
+    samples.push(qa_flashes_sample(demo_slug, preset, flashes_per_s))
+    emit_batch(cfg, samples)
+}
+
+priv fn encode_sample(mut buf: std.bytes.Bytes, s: MetricSample, timestamp_ms: i64) {
+    buf.push_str("{\"name\":")
+    std.json.push_str(mut buf, s.name)
+    buf.push_str(",\"value\":${s.value},\"timestamp_ms\":${timestamp_ms},\"labels\":{")
+    let lbl_count: u64 = 0
+    for lbl in s.labels {
+        if lbl.key.len() == 0 {
+            continue
+        }
+        if lbl_count > 0 {
+            buf.push_str(",")
+        }
+        std.json.push_str(mut buf, lbl.key)
+        buf.push_str(":")
+        std.json.push_str(mut buf, lbl.value)
+        lbl_count += 1
+    }
+    buf.push_str("}}")
+}
+
+priv fn join_socket_path(dir: str, leaf: str) -> str {
+    if dir.len() == 0 {
+        return ""
+    }
+    if dir.ends_with("/") {
+        return "${dir}${leaf}"
+    }
+    "${dir}/${leaf}"
+}
+
+priv fn push_if_valid(mut out: Vec<str>, path: str) {
+    if valid_socket_path(path) && !out.contains(path) {
+        out.push(path.clone())
+    }
+}

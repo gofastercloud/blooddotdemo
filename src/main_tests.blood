@@ -88,7 +88,7 @@ test "build_render_config selects default output extension per preset" {
 }
 
 test "route_in fails closed with exit 2 for missing demo config across build, preview and render" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Unix.Live, std.tasks.Tasks.Deterministic } {
         assert route_in("/empty", "/bin/cutaway", ["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173"]) == 2u8
         assert route_in("/empty", "/bin/cutaway", ["preview", "--mode", "keyframes"]) == 2u8
         assert route_in("/empty", "/bin/cutaway", ["render", "--preset", "print"]) == 2u8
@@ -96,6 +96,41 @@ test "route_in fails closed with exit 2 for missing demo config across build, pr
         assert err_text.contains("cutaway build:")
         assert err_text.contains("cutaway preview:")
         assert err_text.contains("cutaway render:")
+    }
+}
+
+test "build_orchestrator_config and build_render_config forward --telltale-uds and --no-telltale" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/demo.toml", std.bytes.of_str("[project]\nname = \"tt_demo\"\n"))?
+
+        let build_inv = bdd.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173", "--telltale-uds", "/tmp/custom-tt.sock", "--no-telltale"])?
+        let orch_cfg = build_orchestrator_config("/proj", "/usr/local/bin/cutaway", build_inv)
+        assert match orch_cfg {
+            .Ok(c) => c.telltale_uds == "/tmp/custom-tt.sock" && c.no_telltale,
+            .Err(_) => false,
+        }
+
+        let build_def_inv = bdd.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173", "--telltale-uds=/tmp/eq-tt.sock"])?
+        let orch_def = build_orchestrator_config("/proj", "/usr/local/bin/cutaway", build_def_inv)
+        assert match orch_def {
+            .Ok(c) => c.telltale_uds == "/tmp/eq-tt.sock" && !c.no_telltale,
+            .Err(_) => false,
+        }
+
+        let render_inv = bdd.cli.parse(["render", "--telltale-uds", "/tmp/render-tt.sock", "--no-telltale"])?
+        let render_cfg = build_render_config("/proj", render_inv)
+        assert match render_cfg {
+            .Ok(c) => c.telltale_uds == "/tmp/render-tt.sock" && c.no_telltale,
+            .Err(_) => false,
+        }
+
+        let render_def_inv = bdd.cli.parse(["render", "--telltale-uds=/tmp/render-eq.sock"])?
+        let render_def = build_render_config("/proj", render_def_inv)
+        assert match render_def {
+            .Ok(c) => c.telltale_uds == "/tmp/render-eq.sock" && !c.no_telltale,
+            .Err(_) => false,
+        }
     }
 }
 
