@@ -91,7 +91,7 @@ pub fn decide_permission(cfg: AcpConfig, expected_session: str, params: std.json
     let kind = opt_str(tc, "kind")
     let ok = if kind == "read" { read_permitted(cfg, tc) }
         else if kind == "edit" || kind == "write" { write_permitted(cfg, tc) }
-        else if kind == "execute" { command_permitted(cfg, tc) }
+        else if kind == "execute" { if is_mcp_envelope(tc) { mcp_tool_permitted(cfg, tc) } else { command_permitted(cfg, tc) } }
         else if kind == "" || kind == "other" || kind == "fetch" || kind == "mcp" { mcp_tool_permitted(cfg, tc) }
         else { false }
     if ok { allow_decision(params) } else { deny_decision(params) }
@@ -255,7 +255,7 @@ priv fn is_allowed_mcp_arg(tool: str, k: str) -> bool {
 }
 priv fn tool_paths_symlink_safe(cfg: AcpConfig, tc: std.json.Value, kind: str) -> bool needs { std.sys.Fs } {
     if kind == "edit" || kind == "write" { return paths_symlink_safe(cfg, tc, true) }
-    if kind == "execute" { return execute_locations_safe(cfg, tc) }
+    if kind == "execute" { return if is_mcp_envelope(tc) { mcp_tool_permitted(cfg, tc) && opt_paths_symlink_safe(cfg, tc) } else { execute_locations_safe(cfg, tc) } }
     if kind == "read" { return paths_symlink_safe(cfg, tc, false) || (match collect_paths(tc) { .Some(ps) if ps.len() == 0 => mcp_tool_permitted(cfg, tc), _ => false }) }
     opt_paths_symlink_safe(cfg, tc)
 }

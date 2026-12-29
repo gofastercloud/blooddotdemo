@@ -660,3 +660,43 @@ test "permission gate inspects capital Path key on read_file, write_file, and ed
     let ro_write = std.json.Value.parse(acp_perm_json(119, "write", "{\"Path\":\"/proj/film/spec.blood\"}", "[]"))?.get("params")?
     assert(acp_perm_decision_tag(decide_permission(ro_cfg, "sess-1", ro_write)) == "deny:deny-1")
 }
+
+test "permission gate allows agy acp 1.6.2 call_mcp_tool with kind execute and fails closed on foreign server, shell run_command, and symlinks" {
+    let cfg = acp_test_cfg("film/spec.blood")
+    let lease_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"
+    let exec_mcp = std.json.Value.parse(acp_call_mcp_json(120, "execute", lease_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", exec_mcp)) == "allow:allow-1")
+    let foreign_env = "{\"ServerName\":\"other_server\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"}}"
+    let exec_foreign = std.json.Value.parse(acp_call_mcp_json(121, "execute", foreign_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", exec_foreign)) == "deny:deny-1")
+    let extra_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_get_lease\",\"Arguments\":{\"slot_id\":\"Spec\"},\"command\":\"blood test\"}"
+    let exec_extra = std.json.Value.parse(acp_call_mcp_json(122, "execute", extra_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", exec_extra)) == "deny:deny-1")
+    let bad_tool_env = "{\"ServerName\":\"cutaway_whiteboard\",\"ToolName\":\"board_drop_db\",\"Arguments\":{\"slot_id\":\"Spec\"}}"
+    let exec_bad_tool = std.json.Value.parse(acp_call_mcp_json(123, "execute", bad_tool_env))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", exec_bad_tool)) == "deny:deny-1")
+    let run_cmd_sh = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"toolCallId\":\"tc-124\",\"name\":\"run_command\",\"kind\":\"execute\",\"title\":\"run_command\",\"rawInput\":{\"command\":\"sh -c id\"}},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", run_cmd_sh)) == "deny:deny-1")
+    let run_cmd_cl = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"toolCallId\":\"tc-125\",\"name\":\"run_command\",\"kind\":\"execute\",\"title\":\"run_command\",\"rawInput\":{\"CommandLine\":\"ls -la\"}},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", run_cmd_cl)) == "deny:deny-1")
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("acp-exec-mcp-fs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let work = "${proj}/.cutaway/work"
+        let outside = "${dir.path()}/outside.blood"
+        std.sys.write_text(outside, "secret")?
+        std.sys.Fs.make_dir_all("${work}/film")?
+        std.sys.Fs.symlink(outside, "${work}/film/link.blood")?
+        let fs_cfg = AcpConfig { work_dir: work.clone(), project_dir: proj, bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
+        assert(acp_perm_decision_tag(decide_permission_fs(fs_cfg, "sess-1", exec_mcp)) == "allow:allow-1")
+        let sym_mcp = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":{\"toolCallId\":\"tc-126\",\"name\":\"call_mcp_tool\",\"kind\":\"execute\",\"title\":\"call_mcp_tool\",\"rawInput\":${lease_env},\"locations\":[{\"path\":\"${work}/film/link.blood\"}]},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}")?
+        assert(acp_perm_decision_tag(decide_permission_fs(fs_cfg, "sess-1", sym_mcp)) == "deny:deny-1")
+        let .Ok((live_sess, _)) = start_acp_session(fs_cfg) else { std.test.fail_msg("start_acp_session failed"); return }
+        let _ = handle_acp_line_fs(mut live_sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+        let _ = handle_acp_line_fs(mut live_sess, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}")
+        let step = handle_acp_line_fs(mut live_sess, acp_call_mcp_json(127, "execute", lease_env))
+        let resp_v = std.json.Value.parse(acp_step_send_line(step))?
+        assert(resp_v.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("allow-1"))
+    }
+}
