@@ -1,0 +1,427 @@
+/// End-to-end localhost static fixture WebApp canary (SPEC.md §10).
+///
+/// Serves a static HTML fixture over real loopback TCP with finite poll timeouts, emits a real
+/// multi-file Bloodshot 0.0.23 film package into a unique temporary directory under the detected
+/// Bloodshot workspace, compiles it via `./scripts/bloodshot verify <slug>`, asserts the compiled
+/// binary reports `--lint --json` CLEAN (0 defects), checks deterministic frame-hash equality
+/// across two real `--still` renders, and drives the 4-wave orchestrator to link the verified
+/// binary. Zero prebuilt binaries copied, zero stub scripts, zero wall-clock sleeps and zero `pub`
+/// items.
+namespace bdd.pipeline
+
+priv const CANARY_HTML: str = "<!doctype html><html><head><title>WASMShark Demo</title></head><body><h1>WASMShark</h1></body></html>"
+priv const CANARY_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const FIXTURE_ACCEPT_TIMEOUT_NS: u64 = 3000000000
+priv const FIXTURE_SHORT_TIMEOUT_NS: u64 = 50000000
+priv const FIXTURE_IO_TIMEOUT_NS: u64 = 2000000000
+priv const FIXTURE_MAX_BYTES: u64 = 8192
+priv const CANARY_VERIFY_TIMEOUT_NS: u64 = 180000000000
+priv const CANARY_LINT_TIMEOUT_NS: u64 = 30000000000
+priv const CANARY_RENDER_TIMEOUT_NS: u64 = 30000000000
+priv const CANARY_MAX_OUTPUT_BYTES: u64 = 65536
+priv const CANARY_MAX_PNG_BYTES: u64 = 4194304
+
+/// Resolves the isolated Bloodshot 0.0.23 workspace from `BDD_BLOODSHOT_WS` or the default paths.
+priv fn detect_bloodshot_ws() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates = Vec.new()
+    if std.sys.Env.var_non_empty("BDD_BLOODSHOT_WS") is .Some(ws) {
+        candidates.push(ws)
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        candidates.push("${home}/.local/share/bloodshot-repo")
+        candidates.push("${home}/.local/share/bdd/bloodshot")
+    }
+    for dir in candidates {
+        if path_exists("${dir}/scripts/bloodshot")? && path_exists("${dir}/src/examples/studies")? {
+            return .Ok(dir.clone())
+        }
+    }
+    .Err("Bloodshot workspace not found (set BDD_BLOODSHOT_WS or install ~/.local/share/bloodshot-repo)")
+}
+
+/// True when `path` exists on disk (using `lstat`); propagates non-`NotFound` errors.
+priv fn path_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(false),
+        std.sys.IoError { kind: _, path: bad } => .Err("cannot inspect ${bad}"),
+    }
+}
+
+/// Returns a unique, valid Blood identifier slug scoped to this process and temp nonce.
+priv fn unique_canary_slug() -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bdd_e2e_canary")
+    let raw_pid = if pid < 0 { 0 } else { pid.to_u64() }
+    "bdd_e2e_canary_${raw_pid}_${nonce}"
+}
+
+/// Waits up to `timeout_ns` for `fd` to satisfy `interest` using `std.sys.Poll` (no sleep).
+priv fn poll_fd_ready(fd: std.os.BorrowedFd, interest: std.sys.Interest, timeout_ns: u64) -> Result<bool, str> needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { _ => return .Err("poll open failed") }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, interest) catch {
+        _ => return .Err("poll register failed"),
+    }
+    let events = Vec.new()
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        _ => return .Err("poll wait failed"),
+    }
+    .Ok(ready > 0)
+}
+
+/// True when `data` contains the HTTP header terminator `\r\n\r\n`.
+priv fn has_crlf_crlf(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    for i in 0..(data.len() - 3) {
+        if data[i] == 13u8 && data[i + 1] == 10u8 && data[i + 2] == 13u8 && data[i + 3] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads up to `max_bytes` from `fd` with a finite poll timeout before every read.
+priv fn read_http_bounded(fd: std.os.Fd, timeout_ns: u64, max_bytes: u64, stop_after_headers: bool) -> Result<str, str> needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if buf.len() >= max_bytes { break }
+        if !poll_fd_ready(fd.borrow(), std.sys.Interest.of(.Readable), timeout_ns)? {
+            return .Err("fixture HTTP read timed out")
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, max_bytes - buf.len()) catch {
+            _ => return .Err("fixture HTTP recv failed"),
+        }
+        if n == 0 { break }
+        if stop_after_headers && has_crlf_crlf(buf.view_of()) { break }
+    }
+    try { .Ok(buf.to_str()?) } catch { _ => .Err("fixture HTTP payload is not valid UTF-8") }
+}
+
+/// Accepts one connection within `accept_timeout_ns`, sends HTTP 200 with `body`, and closes.
+priv fn serve_fixture_once(listener: std.os.Fd, body: str, accept_timeout_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    if !poll_fd_ready(listener.borrow(), std.sys.Interest.of(.Readable), accept_timeout_ns)? {
+        return .Err("fixture listener accept timed out")
+    }
+    let conn = std.sys.Net.accept_nonblocking(listener) catch {
+        _ => return .Err("fixture accept failed"),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = read_http_bounded(conn, FIXTURE_IO_TIMEOUT_NS, 4096, true)?
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(conn, std.bytes.of_str(resp)) catch {
+        _ => return .Err("fixture send failed"),
+    }
+    std.sys.Net.shutdown_write(conn) catch {
+        _ => return .Err("fixture shutdown_write failed"),
+    }
+    .Ok(())
+}
+
+/// Extracts the text between `<title>` and `</title>`, failing closed when absent.
+priv fn extract_html_title(html: str) -> Result<str, str> {
+    let open = "<title>"
+    let start = html.find(open) catch { _ => return .Err("fixture HTML missing <title>") }
+    let after = html[start + open.len()..html.len()].clone()
+    let end = after.find("</title>") catch { _ => return .Err("fixture HTML missing </title>") }
+    let title = after[0..end].trim()
+    if title.len() == 0 { return .Err("fixture HTML <title> is empty") }
+    .Ok(title)
+}
+
+/// Starts a loopback TCP listener, fetches `html` over HTTP/1.1 with finite accept/read timeouts,
+/// validates the URL, and closes listener and client sockets on every exit path.
+priv fn probe_localhost_fixture(html: str) -> Result<str, str> needs { std.sys.Net, std.sys.Poll } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 4 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts) catch {
+        _ => return .Err("cannot bind localhost fixture listener"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        _ => return .Err("cannot set fixture listener non-blocking"),
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => return .Err("cannot read fixture listener port"),
+    }
+    let url = "http://127.0.0.1:${port}/"
+    bdd.media.validate_http_url(url)?
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch {
+        _ => return .Err("cannot connect to localhost fixture"),
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(sock, std.bytes.of_str(req)) catch {
+        _ => return .Err("cannot send fixture HTTP request"),
+    }
+    serve_fixture_once(listener, html, FIXTURE_ACCEPT_TIMEOUT_NS)?
+    let resp = read_http_bounded(sock, FIXTURE_IO_TIMEOUT_NS, FIXTURE_MAX_BYTES, false)?
+    if !resp.starts_with("HTTP/1.1 200 OK") {
+        return .Err("unexpected fixture HTTP status line")
+    }
+    let sep = resp.find("\r\n\r\n") catch { _ => return .Err("fixture HTTP response missing header terminator") }
+    let body = resp[sep + 4..resp.len()].clone()
+    extract_html_title(body)
+}
+
+/// Escapes quotes and backslashes for embedding a string literal inside generated Blood source.
+priv fn blood_str_escape(raw: str) -> str {
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+}
+
+priv fn canary_spec_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\npub const DURATION_MS: u64 = 1000\npub const SCREEN_WIDTH_M: f32 = 1.60\npub const SCREEN_HEIGHT_M: f32 = 0.90\npub const KEY_X_INIT: f64 = -2.4\npub const ROUGHNESS_INIT: f64 = 0.24\n@derive(Copy)\npub enum ShotId { Hero3DStaticScreen }\n@derive(Copy)\npub struct DemoParams { pub key_x: f32, pub roughness: f32 }\npub fn beat_grid() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }\npub fn bind_controls(mut params: bloodshot.FilmParams) -> Result<DemoParams, bloodshot.Error> {\n    try {\n        let kx = params.float(bloodshot.FloatParam { name: \"key_x\", domain: .Look, initial: KEY_X_INIT, min: -5.0, max: 5.0, help: \"Key light X\" })?\n        let r = params.float(bloodshot.FloatParam { name: \"roughness\", domain: .Look, initial: ROUGHNESS_INIT, min: 0.05, max: 0.85, help: \"Coat roughness\" })?\n        .Ok(DemoParams { key_x: kx.to_f32(), roughness: r.to_f32() })\n    } catch { e => .Err(e) }\n}\n"
+}
+
+priv fn canary_captures_src(slug: str, title: str) -> str {
+    let safe = blood_str_escape(title)
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct CapturePlates { pub width_px: u32, pub height_px: u32 }\npub fn load_plates() -> CapturePlates { CapturePlates { width_px: 1920u32, height_px: 1080u32 } }\npub fn fixture_title() -> str { \"${safe}\" }\n"
+}
+
+priv fn canary_geo_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct DemoGeo { pub plinth: bloodshot.MeshId, pub sweep: bloodshot.MeshId, pub card: bloodshot.MeshId }\npub fn build_geometry(mut g: bloodshot.Geometry3D) -> DemoGeo {\n    DemoGeo {\n        plinth: g.add(bloodshot.Mesh3D.ring(0.55, 0.72, 0.08, 0.01, 64))\n        sweep: g.add(bloodshot.Mesh3D.cyclorama(24.0, 8.0, -6.0, 3.0, 10.0))\n        card: g.add(bloodshot.Mesh3D.panel())\n    }\n}\n"
+}
+
+priv fn canary_materials_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct DemoMaterials { pub chassis_metallic: f32, pub chassis_roughness: f32, pub coat_roughness: f32, pub backdrop_roughness: f32 }\npub fn build_materials(params: DemoParams) -> DemoMaterials {\n    DemoMaterials { chassis_metallic: 0.9, chassis_roughness: params.roughness, coat_roughness: 0.08, backdrop_roughness: 0.72 }\n}\n"
+}
+
+priv fn canary_audio_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct WordCue { pub start_ns: u64, pub end_ns: u64 }\npub fn word_cues() -> Vec<WordCue> {\n    let g = beat_grid()\n    let cues = Vec.new()\n    cues.push(WordCue { start_ns: g.beat_ns(0), end_ns: g.beat_ns(1) })\n    cues\n}\n"
+}
+
+priv fn canary_lighting_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\npub fn pose_camera(t_s: f32) -> bloodshot.Camera3D {\n    let u = ui.clamp01(t_s)\n    let eye = bloodshot.v3(-1.4 + 0.6 * u, 1.4, 4.2)\n    let aim = bloodshot.v3(0.0, 0.25, 0.0)\n    let dist = aim.sub(eye).dot(aim.sub(eye).unit())\n    bloodshot.Camera3D.photograph(eye, aim, dist, 0.24, 0.49, 5.6)\n}\npub fn light_scene(mut s: bloodshot.Scene3D, geo: DemoGeo, mats: DemoMaterials, params: DemoParams, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {\n    s.begin_shutter(open, close, bloodshot.Trace3D { spp: 4u32, bounces: 3u32, sample_key: .Some(101u64), denoise_passes: 2u32, coverage_filter: 0.62, environment: bloodshot.v3(0.03, 0.036, 0.044), exposure: 1.15 })\n    let chassis = bloodshot.Material3D { albedo: bloodshot.v3(0.72, 0.74, 0.78), metallic: mats.chassis_metallic, roughness: mats.chassis_roughness, clearcoat: 0.35, coat_roughness: mats.coat_roughness, coat_ior: 1.5 }\n    let backdrop = bloodshot.Material3D { albedo: bloodshot.v3(0.032, 0.038, 0.052), roughness: mats.backdrop_roughness }\n    s.instance(geo.plinth, bloodshot.Transform3D.at(bloodshot.v3(0.0, 0.08, 0.0)), chassis)\n    s.instance(geo.sweep, bloodshot.Transform3D {}, backdrop)\n    let up = bloodshot.v3(0.0, 1.0, 0.0)\n    let aim = bloodshot.v3(0.0, 0.25, 0.0)\n    s.area_light(geo.card, bloodshot.v3(params.key_x, 3.6, 2.2), aim, up, 2.4, 2.4, bloodshot.v3(140.0, 132.0, 112.0))\n    s.area_light(geo.card, bloodshot.v3(2.8, 2.8, -1.0), aim, up, 1.0, 2.8, bloodshot.v3(82.0, 96.0, 118.0))\n}\n"
+}
+
+priv fn canary_main_src(slug: str) -> str {
+    "namespace bloodshot.${slug}\n@derive(Copy)\npub struct Rig { pub shot: ShotId, pub params: DemoParams, pub geo: DemoGeo, pub mats: DemoMaterials, pub plates: CapturePlates }\nimpl bloodshot.Painter for Rig {\n    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {\n        v.stack(\"canary\", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>\n            let t = bloodshot.secs(sample.t_ns)\n            let open = pose_camera(t)\n            let close = pose_camera(t + stage.shutter_s)\n            light_scene(mut stage.scene3d, r.geo, r.mats, r.params, open, close)\n            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.03, bloom_threshold: 1.45, bloom_intensity: 0.04, bloom_radius_px: 16.0, vignette: 0.14 })\n        }\n    }\n}\npub fn build_film(params: DemoParams) -> Result<bloodshot.Scene<Rig>, bloodshot.Error> {\n    try {\n        let g = bloodshot.Geometry3D {}\n        let geo = build_geometry(mut g)\n        let mats = build_materials(params)\n        let plates = load_plates()\n        let _ = word_cues()\n        let _ = fixture_title()\n        let _ = SCREEN_WIDTH_M\n        let _ = SCREEN_HEIGHT_M\n        let seq = bloodshot.Seq.new()\n        let _ = seq.beat(\"Hero\")\n        seq.seek(bloodshot.ms(DURATION_MS))\n        .Ok(bloodshot.Scene<Rig> { title: \"BDD Canary\", duration_ns: bloodshot.ms(DURATION_MS), rig: Rig { shot: ShotId.Hero3DStaticScreen, params, geo, mats, plates }, geometry: move g, spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: [] })\n    } catch { e => .Err(e) }\n}\npub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } {\n    bloodshot.run_parametric_cli(args, bind_controls, build_film)\n}\npub fn main() -> u8 {\n    provide { bloodshot.FilmHost } { run(std.os.args()) }\n}\n"
+}
+
+/// Writes all seven SPEC §6 film module files into the unique temporary example directory `ex_dir`.
+priv fn emit_canary_package(ex_dir: str, slug: str, title: str) -> Result<(), str> needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = [
+        ("spec.blood", canary_spec_src(slug)),
+        ("captures.blood", canary_captures_src(slug, title)),
+        ("geo.blood", canary_geo_src(slug)),
+        ("materials.blood", canary_materials_src(slug)),
+        ("audio.blood", canary_audio_src(slug)),
+        ("lighting.blood", canary_lighting_src(slug)),
+        ("main.blood", canary_main_src(slug)),
+    ]
+    for (name, body) in files {
+        std.sys.Fs.write_atomic("${ex_dir}/${name}", std.bytes.of_str(body)) catch {
+            _ => return .Err("failed writing ${name}"),
+        }
+    }
+    .Ok(())
+}
+
+/// Copies the host environment without parent Blood 0.0.25 store/toolchain variables.
+priv fn isolated_bloodshot_env() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new()
+    for (k, v) in std.sys.Env.vars() {
+        if k == "BLOOD_DB" || k == "BLOOD_STORE_BRANCH" || k == "BLOOD_READ_ONLY_STORE" || k == "BLOOD_STD_STORE" || k == "BLOOD_BIN" || k == "BLOOD_CACHE_DIR" {
+            continue
+        }
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+/// Runs a bounded, timed subprocess with isolated Bloodshot env and returns stdout on exit 0.
+priv fn run_canary_cmd(cwd: str, program: str, args: [str], timeout_ns: u64, label: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(), args: args.to_vec(), cwd: cwd.clone(), env: .Some(isolated_bloodshot_env()),
+        stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: timeout_ns, raw_win_args: .None,
+    }
+    let out = std.sys.run_bytes(cmd, CANARY_MAX_OUTPUT_BYTES) catch {
+        std.sys.IoError { kind: .TimedOut, path: _ } => return .Err("${label} timed out"),
+        _ => return .Err("cannot execute ${label}"),
+    }
+    if out.timed_out || out.truncated {
+        return .Err("${label} timed out or exceeded output cap")
+    }
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 {
+            .Ok(bdd.board.bytes_to_capped_str(out.stdout, CANARY_MAX_OUTPUT_BYTES))
+        } else {
+            .Err("${label} exited ${code}: ${bdd.board.bytes_to_capped_str(out.stderr, 512)}")
+        },
+        _ => .Err("${label} terminated by signal"),
+    }
+}
+
+/// Parses Bloodshot's real `--lint --json` output into `(clean, defect_count)`.
+priv fn parse_lint_summary(json: str) -> Result<(bool, u64), str> {
+    let defects = parse_lint_defects(json)?
+    let parsed = std.json.Value.parse(json) catch { _ => return .Err("invalid lint JSON") }
+    let clean = match parsed.get_view("clean") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    .Ok((clean, defects.len()))
+}
+
+/// Renders one real PNG still via the compiled Bloodshot binary and returns its SHA-256 hex digest.
+priv fn render_still_sha256(ws: str, slug: str, out_png: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = run_canary_cmd(ws, "./target/${slug}", ["--still", out_png.clone(), "--at", "f0", "--size", "160x90", "--scale", "1", "--shutter-samples", "1"], CANARY_RENDER_TIMEOUT_NS, "still render")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(out_png, CANARY_MAX_PNG_BYTES) catch {
+        _ => return .Err("cannot read rendered still ${out_png}"),
+    }
+    if bytes.len() == 0 { return .Err("rendered still is empty") }
+    bdd.board.sha256_hex(bytes.view_of())
+}
+
+/// Returns a deterministic valid receipt for Wave 1..3 orchestrator DAG assertions.
+priv fn canary_slot_ok(_cfg: OrchestratorConfig, p: SlotPlan, _prompt: str, _attempt: u64) -> SlotResult {
+    let r = bdd.harness.Receipt {
+        shot_id: p.shot_id.clone(),
+        domain: bdd.harness.domain_of(p.role),
+        artifact_sha256: CANARY_SHA.clone(),
+        metrics_json: "{\"ok\":true}",
+        verdict: "Ready",
+    }
+    SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .Some(r), critic_json: "" }
+}
+
+priv fn canary_first_event(events: [ProgressEvent], slot_id: str, word: str) -> u64 {
+    for i in 0..events.len() {
+        if events[i].slot_id == slot_id && status_label(events[i].status) == word { return i }
+    }
+    events.len()
+}
+
+test "probe_localhost_fixture serves static HTML and times out cleanly when unserved" {
+    provide { std.sys.Host } {
+        let title = match probe_localhost_fixture(CANARY_HTML) {
+            .Ok(t) => t,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert title == "WASMShark Demo"
+
+        // Unserved non-blocking listener must return timeout error cleanly instead of hanging.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        assert serve_fixture_once(listener, CANARY_HTML, FIXTURE_SHORT_TIMEOUT_NS) is .Err(_)
+    }
+}
+
+/// Structured evidence returned by `run_canary_body` so the test asserts every invariant directly.
+priv struct CanaryOutcome {
+    title: str,
+    lint_clean: bool,
+    defect_count: u64,
+    hash_a: str,
+    hash_b: str,
+    binary_link: str,
+    symlink_target: str,
+    cycles: u64,
+    spec_before_capture: bool,
+    composite_before_verify: bool,
+}
+
+/// Runs the full emit -> verify -> lint -> double-still -> orchestrator sequence without trapping
+/// so the caller always removes the unique temporary directory and binary before asserting.
+priv fn run_canary_body(ws: str, slug: str, ex_dir: str, built_bin: str, proj: str, title: str) -> Result<CanaryOutcome, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    emit_canary_package(ex_dir, slug, title)?
+    let _ = run_canary_cmd(ws, "./scripts/bloodshot", ["verify", slug.clone()], CANARY_VERIFY_TIMEOUT_NS, "bloodshot verify")?
+    let lint_json = run_canary_cmd(ws, "./target/${slug}", ["--lint", "--json"], CANARY_LINT_TIMEOUT_NS, "bloodshot --lint --json")?
+    let (lint_clean, defect_count) = parse_lint_summary(lint_json)?
+    let hash_a = render_still_sha256(ws, slug, "${proj}/frame_a.png")?
+    let hash_b = render_still_sha256(ws, slug, "${proj}/frame_b.png")?
+    // Stage the freshly compiled binary (never a prebuilt film) for the 4-wave orchestrator gate.
+    ensure_dir("${proj}/target")?
+    let _ = std.sys.Fs.copy_file(built_bin, "${proj}/target/${slug}") catch {
+        _ => return .Err("cannot stage freshly compiled binary"),
+    }
+    let shots: Vec<ShotFrameSpec> = Vec.new()
+    shots.push(ShotFrameSpec { shot_id: "S01", mid_frame: 0, hero_frame: 30, is_3d: true })
+    let cfg = default_orchestrator_config(proj, slug, .Agy, "/usr/local/bin/bdd", move shots)
+    match run_pipeline_with(cfg, canary_slot_ok, { _ => .Ok(CriticAction.Clean) }, { _ => .Ok(()) }, { _ => () }) {
+        .Ok(.Clean { binary_link, events, cycles, .. }) => {
+            let symlink_target = std.sys.Fs.read_link(binary_link) catch {
+                _ => return .Err("cannot read verified binary symlink"),
+            }
+            let spec_before_capture = canary_first_event(events, "Spec", "ready") < canary_first_event(events, "Capture", "running")
+            let composite_before_verify = canary_first_event(events, "Composite", "ready") < canary_first_event(events, "Verify", "running")
+            .Ok(CanaryOutcome {
+                title: title.clone(), lint_clean, defect_count, hash_a, hash_b, binary_link,
+                symlink_target, cycles, spec_before_capture, composite_before_verify,
+            })
+        }
+        _ => .Err("expected Clean 4-wave orchestrator outcome"),
+    }
+}
+
+// Inner subprocess timeouts total 270 s (180 s verify + 30 s lint + 2 × 30 s still) so failures
+// return cleanly and remove `ex_dir`/`built_bin` before the 300 s test timeout fires.
+@timeout(ms: 300000)
+test "e2e canary builds real multi-file Bloodshot 3D package passing --lint CLEAN with deterministic frame hashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let title = match probe_localhost_fixture(CANARY_HTML) {
+            .Ok(t) => t,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let ws = match detect_bloodshot_ws() {
+            .Ok(w) => w,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let slug = unique_canary_slug()
+        let ex_dir = "${ws}/src/examples/studies/${slug}"
+        let built_bin = "${ws}/target/${slug}"
+        let bin_exists = match path_exists(built_bin) {
+            .Ok(b) => b,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        if bin_exists {
+            std.test.fail_msg("refusing to overwrite existing Bloodshot target binary: ${built_bin}")
+            return
+        }
+        // Atomic create_dir fails closed if ex_dir already exists; cleanup removes ONLY this run's dir.
+        std.sys.Fs.create_dir(ex_dir)?
+        let dir = try {
+            std.test.TempDir.with_prefix("bdd-e2e-canary")?
+        } catch {
+            e => {
+                std.sys.Fs.remove_tree(ex_dir) ?? ()
+                std.test.fail_msg("cannot create temp dir: ${e.path}")
+                return
+            }
+        }
+        let expected_link = "${dir.path()}/.bdd/bin/${slug}"
+        let res = run_canary_body(ws, slug, ex_dir, built_bin, dir.path(), title)
+        std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.remove_tree(ex_dir) ?? ()
+        std.sys.Fs.remove(built_bin) ?? ()
+        let outcome = match res {
+            .Ok(o) => o,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert outcome.title == "WASMShark Demo"
+        assert outcome.lint_clean
+        assert outcome.defect_count == 0
+        assert outcome.hash_a.len() == 64
+        assert outcome.hash_a == outcome.hash_b
+        assert outcome.binary_link == expected_link
+        assert outcome.symlink_target == "../../target/${slug}"
+        assert outcome.cycles == 1
+        assert outcome.spec_before_capture
+        assert outcome.composite_before_verify
+    }
+}
