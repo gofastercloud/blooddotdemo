@@ -188,7 +188,7 @@ test "critic prompt is read-only, parameter-first, and emits override_json in Pa
     assert !text.contains("params.override.candidate.json")
 }
 
-test "producer prompt points at the director skill and the keyframe-first rule" {
+test "producer prompt is self-contained without cutaway-director SKILL.md and keeps the keyframe-first rule" {
     let text = match build_prompt(.Producer, "Producer", "S01", Vec.new()) {
         .Ok(t) => t,
         .Err(why) => {
@@ -196,7 +196,12 @@ test "producer prompt points at the director skill and the keyframe-first rule" 
             ""
         }
     }
-    assert text.contains(".agents/skills/cutaway-director/SKILL.md")
+    assert !text.contains(".agents/skills/cutaway-director/SKILL.md")
+    assert !text.contains("cutaway-director")
+    assert text.contains("Director guide:")
+    assert text.contains("Hero3DStaticScreen")
+    assert text.contains("Stage.video_clipped")
+    assert text.contains("Scene3D")
     assert text.contains("BLOODSHOT_SPP=8 640x360")
     assert text.contains("FilmParams --set tuning")
     assert text.contains("Never start a heavy 30 s per frame MetalRT render")
@@ -204,7 +209,7 @@ test "producer prompt points at the director skill and the keyframe-first rule" 
     assert text.len() <= PROMPT_MAX_BYTES
 }
 
-test "only the producer prompt carries the director skill pointer" {
+test "only the producer prompt carries the director guide" {
     let rs = Vec.new()
     rs.push(sample_receipt())
     let capture = match build_prompt(.Capture, "Capture", "S01", rs) {
@@ -215,6 +220,7 @@ test "only the producer prompt carries the director skill pointer" {
         }
     }
     assert !capture.contains("cutaway-director")
+    assert !capture.contains("Director guide:")
     let critic = match build_prompt(.Critic, "Critic", "S01", Vec.new()) {
         .Ok(t) => t,
         .Err(why) => {
@@ -223,6 +229,7 @@ test "only the producer prompt carries the director skill pointer" {
         }
     }
     assert !critic.contains("cutaway-director")
+    assert !critic.contains("Director guide:")
 }
 
 test "build_prompt refuses an invalid slot id" {
@@ -388,6 +395,69 @@ test "guard bounces and restores when a symlink and an unsafe extension are plan
         assert std.sys.Fs.read_text("${film}/other.blood")? == "other original"
         assert dr_absent("${film}/evil.blood")
         assert dr_absent("${film}/payload.sh")
+    }
+}
+
+priv fn perm_decision(cfg: AcpConfig, tc_json: str) -> bool {
+    let params = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":${tc_json},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}") catch { _ => return false }
+    decide_permission(cfg, "sess-1", params) is .Allow { option_id: "allow-1" }
+}
+
+priv fn perm_decision_fs(cfg: AcpConfig, tc_json: str) -> bool needs { std.sys.Fs } {
+    let params = std.json.Value.parse("{\"sessionId\":\"sess-1\",\"toolCall\":${tc_json},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}]}") catch { _ => return false }
+    decide_permission_fs(cfg, "sess-1", params) is .Allow { option_id: "allow-1" }
+}
+
+test "ACP session/new uses project_dir cwd and permission gate allows MCP tools and scoped film writes" {
+    let cfg = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "write spec", skill_refs: Vec.new() }
+    let ro = AcpConfig { work_dir: "/proj/.cutaway/work", project_dir: "/proj", bdd_bin: "/usr/local/bin/cutaway", slot_id: "Critic", owned_file: "", prompt: "review", skill_refs: Vec.new() }
+    let sn = std.json.Value.parse(session_new_request(2, cfg))?
+    assert sn.get("params")?.get("cwd")?.as_str() == .Some("/proj")
+    assert perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"read\",\"title\":\"board_bloodshot_catalog\",\"rawInput\":{\"query\":\"Mesh3D\",\"limit\":5}}")
+    assert perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"mcp_cutaway_whiteboard_board_commit_receipt\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"mcp\",\"toolName\":\"cutaway_whiteboard/board_check_module\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"mcp__cutaway_whiteboard__board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"cutaway_whiteboard:board_register_asset\",\"rawInput\":{\"local_path\":\"film/still.png\",\"kind\":\"StillPng\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"\",\"title\":\"mcp_custom_tool\",\"rawInput\":{}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"mcp_github_delete_repo\",\"rawInput\":{\"repo\":\"x\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"mcp__github__board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"mcp_other_board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"serverName\":\"github\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_delete_all\",\"rawInput\":{}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"repo\":\"x\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_register_asset\",\"rawInput\":{\"local_path\":\"../secret.png\",\"kind\":\"StillPng\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"evil_tool\",\"rawInput\":{}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"name\":\"evil_tool\",\"title\":\"board_get_lease\",\"rawInput\":{}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"command\":\"rm -rf /\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"path\":\"/etc/passwd\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"execute\",\"title\":\"board_check_module\",\"rawInput\":{\"command\":\"rm -rf /\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"delete\",\"title\":\"board_get_lease\",\"rawInput\":{}}")
+    assert perm_decision(cfg, "{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/film/spec.blood\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.cutaway/whiteboard.db\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"/proj/film/spec.blood\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"/proj/film/geo.blood\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"/etc/passwd\"}}")
+    assert !perm_decision(ro, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"/proj/film/spec.blood\"}}")
+    assert perm_decision(cfg, "{\"kind\":\"execute\",\"rawInput\":{\"command\":\"blood check film/spec.blood\",\"cwd\":\"/proj\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"execute\",\"rawInput\":{\"command\":\"blood check film/spec.blood\",\"cwd\":\"/etc\"}}")
+    assert !perm_decision(cfg, "{\"kind\":\"execute\",\"rawInput\":{\"command\":\"blood check /proj/.cutaway/whiteboard.db\"}}")
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("acp-proj-film")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let work = "${proj}/.cutaway/work"
+        std.sys.Fs.make_dir_all("${proj}/film")?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text("${dir.path()}/outside.blood", "secret")?
+        std.sys.Fs.symlink("${dir.path()}/outside.blood", "${proj}/film/spec.blood")?
+        let lcfg = AcpConfig { work_dir: work, project_dir: proj.clone(), bdd_bin: "/usr/local/bin/cutaway", slot_id: "Spec", owned_file: "film/spec.blood", prompt: "p", skill_refs: Vec.new() }
+        assert perm_decision_fs(lcfg, "{\"kind\":\"other\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+        assert perm_decision_fs(lcfg, "{\"kind\":\"read\",\"title\":\"board_get_lease\",\"rawInput\":{\"slot_id\":\"Spec\"}}")
+        assert !perm_decision_fs(lcfg, "{\"kind\":\"write\",\"rawInput\":{\"path\":\"${proj}/film/spec.blood\"}}")
+        assert !perm_decision_fs(lcfg, "{\"kind\":\"execute\",\"rawInput\":{\"command\":\"blood check film/spec.blood\",\"cwd\":\"${proj}\"}}")
     }
 }
 

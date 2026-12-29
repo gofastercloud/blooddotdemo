@@ -110,7 +110,7 @@ test "full ACP handshake sends initialize, session/new with cutaway_whiteboard M
     let s1 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
     let sn_v = std.json.Value.parse(acp_step_send_line(s1))?
     assert(sn_v.get("method")?.as_str() == .Some("session/new"))
-    assert(sn_v.get("params")?.get("cwd")?.as_str() == .Some("/proj/.cutaway/work"))
+    assert(sn_v.get("params")?.get("cwd")?.as_str() == .Some("/proj"))
     let srv = sn_v.get("params")?.get("mcpServers")?.at(0)?
     assert(srv.get("name")?.as_str() == .Some("cutaway_whiteboard"))
     assert(srv.get("command")?.as_str() == .Some("/usr/local/bin/cutaway"))

@@ -176,13 +176,12 @@ priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
     text
 }
 
-/// Pointer to the director skill for the Wave 1 Producer, empty for every other role. The skill
-/// itself is staged at `.agents/skills/cutaway-director/SKILL.md`, not inlined, so the prompt stays
-/// within `PROMPT_MAX_BYTES`.
+/// Self-contained director brief for the Wave 1 Producer, empty for every other role. Works in
+/// any fresh project directory without requiring a local skill file, staying within `PROMPT_MAX_BYTES`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn director_note(role: Role) -> str {
     match role {
-        .Producer => "Director skill: read .agents/skills/cutaway-director/SKILL.md before you choose modes. Pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Follow verified Bloodshot idioms (first-film.md, celadon, copper_relay, cyborg_squirrel): SI metres (1.0 = 1 m), shared BeatGrid driving motion/light/audio, zero Smoothstep on spatial camera moves (use Ease.Bezier or cyclic trig orbits), non-default OpenPBR roughness, 3-point lighting, and AgX CinemaGrade with deep: true. Iterate keyframe-first: verify CLEAN, CPU scout (stage.scouting + stage.subject), BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
+        .Producer => "Director guide: pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Follow verified Bloodshot idioms (first-film.md, celadon, copper_relay, cyborg_squirrel): SI metres (1.0 = 1 m), shared BeatGrid driving motion/light/audio, zero Smoothstep on spatial camera moves (use Ease.Bezier or cyclic trig orbits), non-default OpenPBR roughness, 3-point lighting, and AgX CinemaGrade with deep: true. Iterate keyframe-first: verify CLEAN, CPU scout (stage.scouting + stage.subject), BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
         .Capture => "",
         .Geo => "",
         .Materials => "",
