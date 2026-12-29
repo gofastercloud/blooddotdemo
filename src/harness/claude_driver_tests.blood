@@ -55,9 +55,9 @@ priv fn cd_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.
     std.sys.write_text(path, text)?
 }
 
-/// A lease for `kind` over a temporary `film/` with `owned.blood` in scope.
+/// A lease for `kind` over a temporary `film/` with `film/owned.blood` in scope.
 priv fn cd_lease(move kind: DriverKind, move film: str, move cas: str) -> AgentDriver needs { std.test.Asserts } {
-    match open_driver(kind, "Capture", "owned.blood", film.clone(), cas.clone()) {
+    match open_driver(kind, "Capture", "film/owned.blood", film.clone(), cas.clone()) {
         .Ok(d) => d,
         .Err(why) => {
             std.test.fail_msg(why)
@@ -160,6 +160,54 @@ test "read_outcome reports an error result as Failed and a missing result as an 
     assert cd_text(read_outcome(flagged)) == "Failed:success"
     assert cd_text(read_outcome("{\"type\":\"assistant\"}\n")) == "ERR:no result event in stream-json output"
     assert cd_text(read_outcome("")) == "ERR:no result event in stream-json output"
+}
+
+test "stage_skills_from copies project skills into .agents/skills and mirrors .claude/skills" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-stage-from")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let work = "${dir.path()}/work"
+        std.sys.Fs.make_dir_all("${proj}/skills/bdd-director")?
+        cd_put("${proj}/skills/bdd-director/SKILL.md", "director rules")?
+        std.sys.Fs.make_dir_all("${proj}/.agents/skills/extra")?
+        cd_put("${proj}/.agents/skills/extra/SKILL.md", "extra skill")?
+        assert stage_skills_from(proj, work) is .Ok(_)
+        assert std.sys.Fs.read_text("${work}/.agents/skills/bdd-director/SKILL.md")? == "director rules"
+        assert std.sys.Fs.read_text("${work}/.claude/skills/bdd-director/SKILL.md")? == "director rules"
+        assert std.sys.Fs.read_text("${work}/.agents/skills/extra/SKILL.md")? == "extra skill"
+    }
+}
+
+test "stage_skills_from refuses symlinks in source skills and work skills dir" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("claude-stage-sym")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let proj = "${dir.path()}/proj"
+        let work = "${dir.path()}/work"
+        let outside = "${dir.path()}/outside.md"
+        cd_put(outside, "secret")?
+        std.sys.Fs.make_dir_all("${proj}/skills/evil")?
+        std.sys.Fs.symlink(outside, "${proj}/skills/evil/SKILL.md")?
+        assert stage_skills_from(proj, work) is .Err(_)
+        let clean_proj = "${dir.path()}/clean-proj"
+        let bad_work = "${dir.path()}/bad-work"
+        std.sys.Fs.make_dir_all("${clean_proj}/skills/ok")?
+        cd_put("${clean_proj}/skills/ok/SKILL.md", "ok")?
+        std.sys.Fs.make_dir_all("${bad_work}/.agents")?
+        std.sys.Fs.symlink("${dir.path()}", "${bad_work}/.agents/skills")?
+        assert stage_skills_from(clean_proj, bad_work) is .Err(_)
+    }
+}
+
+test "claude_spawn_options sets own_group and claude_command sets timeout_ns" {
+    let opts = claude_spawn_options()
+    assert opts.own_group
+    assert !opts.detached
+    let cmd = claude_command(cd_plan("brief"))
+    assert cmd.timeout_ns == CLAUDE_TIMEOUT_NS
+    assert cmd.timeout_ns > 0
+    assert cmd.cwd == "/work"
 }
 
 test "run_worker refuses a non-claude lease before staging or spawning anything" {

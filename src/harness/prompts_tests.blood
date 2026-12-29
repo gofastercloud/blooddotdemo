@@ -85,10 +85,18 @@ test "wave and owned-file mapping follow SPEC sections 3.2 and 6" {
     assert wave_of(.Audio) == 2
     assert wave_of(.Lighting) == 3
     assert wave_of(.Critic) == 4
-    assert owned_file_of(.Geo) == "geo.blood"
-    assert owned_file_of(.Compositor) == "main.blood"
+    assert owned_file_of(.Geo) == "film/geo.blood"
+    assert owned_file_of(.Compositor) == "film/main.blood"
     assert owned_file_of(.Critic) == ""
     assert domain_of(.Materials) == "Look"
+    assert slot_domain_of(.Producer) == "Spec"
+    assert slot_domain_of(.Materials) == "Materials"
+    assert slot_domain_of(.Compositor) == "Composite"
+    assert slot_domain_of(.Critic) == "Verify"
+    assert param_domain_of_slot("Materials") == .Ok("Look")
+    assert param_domain_of_slot("Spec") == .Ok("Edit")
+    assert param_domain_of_slot("Composite") == .Ok("All")
+    assert param_domain_of_slot("Bad") is .Err(_)
     assert role_name(.Capture) == "capture"
 }
 
@@ -96,6 +104,15 @@ test "format_receipt emits exactly the five fields with escaped metrics" {
     let got = render_or_fail(sample_receipt())
     let want = "{\"shot_id\":\"S01\",\"domain\":\"Edit\",\"artifact_sha256\":\"${TEST_SHA}\",\"metrics_json\":\"{\\\"note\\\":\\\"ok\\\"}\",\"verdict\":\"Ready\"}"
     assert got == want
+}
+
+test "format_receipt accepts null-shot receipts and canonicalises slot domains" {
+    let r = Receipt { shot_id: "", domain: "Materials", artifact_sha256: TEST_SHA, metrics_json: "{}", verdict: "Clean" }
+    let got = render_or_fail(r)
+    assert got.contains("\"shot_id\":\"\"")
+    assert got.contains("\"domain\":\"Look\"")
+    let spec = Receipt { shot_id: "", domain: "Spec", artifact_sha256: TEST_SHA, metrics_json: "{}", verdict: "Ready" }
+    assert render_or_fail(spec).contains("\"domain\":\"Edit\"")
 }
 
 test "format_receipt refuses invalid digest, verdict, domain and metrics" {
@@ -128,12 +145,25 @@ test "build_prompt names the slot, owned file and upstream receipts" {
     }
     assert text.contains("Slot: Capture   Shot: S01")
     assert text.contains("Edit ONLY film/captures.blood")
+    assert !text.contains("film/film/")
+    assert text.contains(".agents/skills/bloodwright-capture/SKILL.md")
     assert text.contains("Upstream receipts (5-field, compact)")
     assert text.contains("\"verdict\":\"Ready\"")
     assert text.contains("board_commit_receipt")
 }
 
-test "critic prompt is read-only and names no owned film file" {
+test "prompts are prefix-stable across roles and across slots or shots" {
+    let p1 = match build_prompt(.Geo, "Geo_A", "S01", Vec.new()) { .Ok(t) => t, .Err(why) => { std.test.fail_msg(why); "" } }
+    let p2 = match build_prompt(.Geo, "Geo_B", "S02", Vec.new()) { .Ok(t) => t, .Err(why) => { std.test.fail_msg(why); "" } }
+    let prod = match build_prompt(.Producer, "Producer", "", Vec.new()) { .Ok(t) => t, .Err(why) => { std.test.fail_msg(why); "" } }
+    let cut = p1.find("Slot: ") catch { _ => 0 }
+    assert cut > 100
+    assert p1[0..cut] == p2[0..cut]
+    assert prod.starts_with("Rules:\n")
+    assert p1.starts_with("Rules:\n")
+}
+
+test "critic prompt is read-only, parameter-first, and emits override_json in ParamTuned" {
     let text = match build_prompt(.Critic, "Critic", "S03", Vec.new()) {
         .Ok(t) => t,
         .Err(why) => {
@@ -143,6 +173,17 @@ test "critic prompt is read-only and names no owned film file" {
     }
     assert text.contains("READ-ONLY")
     assert !text.contains("Edit ONLY film/")
+    assert text.contains("ParamTuned")
+    assert text.contains("override_json")
+    assert text.contains("params_override")
+    assert text.contains("verify_frame")
+    assert text.contains("Rule 1 (Parameter-first)")
+    assert text.contains("Rule 2 (Targeted bounce)")
+    assert text.contains("Never write .bdd/params.override.json")
+    assert text.contains(".bdd/params.override.tmp.json")
+    assert text.contains("verifier.blood")
+    assert text.contains("--params-json")
+    assert !text.contains("params.override.candidate.json")
 }
 
 test "producer prompt points at the director skill and the keyframe-first rule" {
@@ -153,7 +194,7 @@ test "producer prompt points at the director skill and the keyframe-first rule" 
             ""
         }
     }
-    assert text.contains("skills/bdd-director/SKILL.md")
+    assert text.contains(".agents/skills/bdd-director/SKILL.md")
     assert text.contains("BLOODSHOT_SPP=8 640x360")
     assert text.contains("FilmParams --set tuning")
     assert text.contains("Never start a heavy 30 s per frame MetalRT render")
@@ -198,18 +239,22 @@ test "build_prompt refuses a prompt over 8 KiB" {
     assert build_prompt(.Compositor, "Compositor", "S02", few) is .Ok(_)
 }
 
-test "open_driver accepts a valid lease and a read-only lease" {
-    assert open_driver(DriverKind.Agy, "Audio", "audio.blood", "/p/film", "/p/.bdd/cas") is .Ok(_)
+test "open_driver accepts a valid film/-prefixed lease and a read-only lease" {
+    assert open_driver(DriverKind.Agy, "Audio", "film/audio.blood", "/p/film", "/p/.bdd/cas") is .Ok(_)
     assert open_driver(DriverKind.Claude, "Critic", "", "/p/film", "/p/.bdd/cas") is .Ok(_)
+    assert owned_rel_in_film("film/audio.blood") == .Some("audio.blood")
+    assert owned_rel_in_film("") == .Some("")
+    assert owned_rel_in_film("audio.blood") == .None
 }
 
-test "open_driver refuses traversal, absolute, unsafe-extension and empty paths" {
+test "open_driver refuses missing film/ prefix, traversal, absolute, unsafe-extension and empty paths" {
+    assert open_driver(DriverKind.Claude, "Geo", "geo.blood", "/p/film", "/p/cas") is .Err(_)
     assert open_driver(DriverKind.Claude, "Geo", "../x.blood", "/p/film", "/p/cas") is .Err(_)
     assert open_driver(DriverKind.Claude, "Geo", "/abs/x.blood", "/p/film", "/p/cas") is .Err(_)
-    assert open_driver(DriverKind.Claude, "Geo", "a/../b.blood", "/p/film", "/p/cas") is .Err(_)
-    assert open_driver(DriverKind.Claude, "Geo", "payload.sh", "/p/film", "/p/cas") is .Err(_)
-    assert open_driver(DriverKind.Claude, "Geo", "geo.blood", "", "/p/cas") is .Err(_)
-    assert open_driver(DriverKind.Claude, "bad slot", "geo.blood", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "film/../b.blood", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "film/payload.sh", "/p/film", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "Geo", "film/geo.blood", "", "/p/cas") is .Err(_)
+    assert open_driver(DriverKind.Claude, "bad slot", "film/geo.blood", "/p/film", "/p/cas") is .Err(_)
 }
 
 test "driver argv keeps --setting-sources user and the whiteboard allowlist" {
@@ -232,9 +277,9 @@ test "guard accepts a clean run that edits only the owned file" {
         let film = "${dir.path()}/film"
         let cas = "${dir.path()}/.bdd/cas"
         dr_seed(film)?
-        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/owned.blood", "worker edit")?
-        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Accepted
+        assert guard_end(dr_lease("film/owned.blood", film, cas), snap) is .Accepted
         assert std.sys.Fs.read_text("${film}/owned.blood")? == "worker edit"
     }
 }
@@ -246,9 +291,9 @@ test "guard bounces a tampered out-of-scope file and restores it from CAS" {
         let film = "${dir.path()}/film"
         let cas = "${dir.path()}/.bdd/cas"
         dr_seed(film)?
-        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/other.blood", "tampered")?
-        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
+        assert guard_end(dr_lease("film/owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
         assert std.sys.Fs.read_text("${film}/other.blood")? == "other original"
     }
 }
@@ -260,11 +305,11 @@ test "guard bounces and restores when a symlink and an unsafe extension are plan
         let film = "${dir.path()}/film"
         let cas = "${dir.path()}/.bdd/cas"
         dr_seed(film)?
-        let snap = dr_snap(dr_lease("owned.blood", film, cas))
+        let snap = dr_snap(dr_lease("film/owned.blood", film, cas))
         dr_put("${film}/other.blood", "tampered")?
         std.sys.Fs.symlink("${dir.path()}/outside.txt", "${film}/evil.blood")?
         dr_put("${film}/payload.sh", "rm -rf ~")?
-        assert guard_end(dr_lease("owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
+        assert guard_end(dr_lease("film/owned.blood", film, cas), snap) is .Bounced { slot_id: _ }
         assert std.sys.Fs.read_text("${film}/other.blood")? == "other original"
         assert dr_absent("${film}/evil.blood")
         assert dr_absent("${film}/payload.sh")

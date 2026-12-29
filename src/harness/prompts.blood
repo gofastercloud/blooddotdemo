@@ -48,19 +48,45 @@ pub fn wave_of(role: Role) -> u64 {
     }
 }
 
-/// The single `film/` file a role may change (SPEC §6). The Critic returns `""`: it is read-only.
+/// The single canonical `film/`-prefixed file a role may change (SPEC §6). The Critic returns `""`:
+/// it is read-only on `film/`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn owned_file_of(role: Role) -> str {
     match role {
-        .Producer => "spec.blood",
-        .Capture => "captures.blood",
-        .Geo => "geo.blood",
-        .Materials => "materials.blood",
-        .Audio => "audio.blood",
-        .Lighting => "lighting.blood",
-        .Compositor => "main.blood",
+        .Producer => "film/spec.blood",
+        .Capture => "film/captures.blood",
+        .Geo => "film/geo.blood",
+        .Materials => "film/materials.blood",
+        .Audio => "film/audio.blood",
+        .Lighting => "film/lighting.blood",
+        .Compositor => "film/main.blood",
         .Critic => "",
     }
+}
+
+/// The whiteboard `slots.domain` pipeline stage name for a role (SPEC §6).
+pub fn slot_domain_of(role: Role) -> str {
+    match role {
+        .Producer => "Spec",
+        .Capture => "Capture",
+        .Geo => "Geo",
+        .Materials => "Materials",
+        .Audio => "Audio",
+        .Lighting => "Lighting",
+        .Compositor => "Composite",
+        .Critic => "Verify",
+    }
+}
+
+/// Maps a whiteboard `slots.domain` stage name to its canonical receipt `ParamDomain` (SPEC §6).
+pub fn param_domain_of_slot(slot_domain: str) -> Result<str, str> {
+    if slot_domain == "Spec" || slot_domain == "Capture" { return .Ok("Edit") }
+    if slot_domain == "Geo" { return .Ok("Geo") }
+    if slot_domain == "Materials" { return .Ok("Look") }
+    if slot_domain == "Audio" { return .Ok("Audio") }
+    if slot_domain == "Lighting" { return .Ok("Camera") }
+    if slot_domain == "Composite" || slot_domain == "Verify" { return .Ok("All") }
+    .Err("unknown slot domain: ${slot_domain}")
 }
 
 /// The `ParamDomain` a role's receipts are filed under (SPEC §6).
@@ -80,15 +106,14 @@ pub fn domain_of(role: Role) -> str {
 
 /// Renders one receipt as compact single-line JSON with exactly the five SPEC §4.1 fields.
 /// Fails closed: every field is validated, and `metrics_json` must be a JSON object within
-/// `bdd.board.METRICS_MAX_BYTES`.
+/// `bdd.board.METRICS_MAX_BYTES`. Empty `shot_id` is accepted for film-wide (SQL `NULL`) receipts,
+/// and board `slots.domain` values are canonicalised to their SPEC §6 `ParamDomain`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn format_receipt(r: Receipt) -> Result<str, str> {
-    if !bdd.board.valid_slot_id(r.shot_id) {
+    if r.shot_id.len() > 0 && !bdd.board.valid_slot_id(r.shot_id) {
         return .Err("receipt shot_id is invalid")
     }
-    if !is_domain(r.domain) {
-        return .Err("receipt domain is invalid: ${r.domain}")
-    }
+    let domain = normalize_receipt_domain(r.domain)?
     if !bdd.board.valid_sha256(r.artifact_sha256) {
         return .Err("receipt artifact_sha256 is not 64 lowercase hex digits")
     }
@@ -99,15 +124,24 @@ pub fn format_receipt(r: Receipt) -> Result<str, str> {
         return .Err("receipt verdict is invalid: ${r.verdict}")
     }
     let metrics = json_escape(r.metrics_json)?
-    .Ok("{\"shot_id\":\"${r.shot_id}\",\"domain\":\"${r.domain}\",\"artifact_sha256\":\"${r.artifact_sha256}\",\"metrics_json\":\"${metrics}\",\"verdict\":\"${r.verdict}\"}")
+    .Ok("{\"shot_id\":\"${r.shot_id}\",\"domain\":\"${domain}\",\"artifact_sha256\":\"${r.artifact_sha256}\",\"metrics_json\":\"${metrics}\",\"verdict\":\"${r.verdict}\"}")
 }
 
-/// Builds the full prompt for `role` on `slot_id` (shot `shot_id`), appending the upstream receipts.
+/// Builds the prefix-stable prompt for `role` on `slot_id` (shot `shot_id`), placing static shared
+/// rules and role briefs first so KV-cache prefixes stay identical across slots and shots.
+/// Empty `shot_id` is permitted for film-wide roles (`Producer`, `Audio`, `Critic`).
 /// Fails if an identifier or receipt is invalid, or if the result exceeds `PROMPT_MAX_BYTES`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn build_prompt(role: Role, slot_id: str, shot_id: str, receipts: Vec<Receipt>) -> Result<str, str> {
-    if !bdd.board.valid_slot_id(slot_id) || !bdd.board.valid_slot_id(shot_id) {
-        return .Err("prompt slot or shot id is invalid")
+    if !bdd.board.valid_slot_id(slot_id) {
+        return .Err("prompt slot id is invalid")
+    }
+    if shot_id.len() == 0 {
+        if !is_film_wide_role(role) {
+            return .Err("prompt shot id is required for shot-scoped role")
+        }
+    } else if !bdd.board.valid_slot_id(shot_id) {
+        return .Err("prompt shot id is invalid")
     }
     let text = render_template(role, slot_id, shot_id)
     text.push("\nUpstream receipts (5-field, compact):\n")
@@ -121,29 +155,34 @@ pub fn build_prompt(role: Role, slot_id: str, shot_id: str, receipts: Vec<Receip
     .Ok(text)
 }
 
-/// Fills the role brief and the shared rules with the slot, shot and owned file.
+/// Emits static shared rules first, then static role instructions, then dynamic slot/shot metadata
+/// so the prompt prefix stays byte-stable for KV-cache reuse (SPEC.md §4.1).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
     let owned = owned_file_of(role)
     let scope = if owned.len() == 0 {
-        "You are READ-ONLY: do not modify any file under film/."
+        "You are READ-ONLY on film/: do not modify any file under film/, .bdd/params.override.json, or .bdd/params.override.tmp.json. Return parameter overrides inside the ParamTuned verdict's override_json field."
     } else {
-        "Edit ONLY film/${owned}. Any other change under film/ is rolled back and your lease is bounced."
+        "Edit ONLY ${owned}. Any other change under film/ is rolled back and your lease is bounced."
     }
-    let text = role_brief(role)
-    text.push("\n\nSlot: ${slot_id}   Shot: ${shot_id}   Wave: ${wave_of(role)}   Domain: ${domain_of(role)}\n")
-    text.push("Scope: ${scope}\n")
+    let shot_label = if shot_id.len() == 0 { "none" } else { shot_id }
+    let text = RULES.clone()
+    text.push("\n")
+    text.push(role_brief(role))
+    text.push("\nScope: ${scope}\n")
     text.push(director_note(role))
-    text.push(RULES)
+    text.push(critic_note(role))
+    text.push("\nSlot: ${slot_id}   Shot: ${shot_label}   Wave: ${wave_of(role)}   Domain: ${domain_of(role)}   Stage: ${slot_domain_of(role)}\n")
     text
 }
 
 /// Pointer to the director skill for the Wave 1 Producer, empty for every other role. The skill
-/// itself is read from disk, not inlined, so the prompt stays within `PROMPT_MAX_BYTES`.
+/// itself is staged at `.agents/skills/bdd-director/SKILL.md`, not inlined, so the prompt stays
+/// within `PROMPT_MAX_BYTES`.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn director_note(role: Role) -> str {
     match role {
-        .Producer => "Director skill: read skills/bdd-director/SKILL.md before you choose modes. Pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Iterate keyframe-first: verify CLEAN, CPU scout, BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
+        .Producer => "Director skill: read .agents/skills/bdd-director/SKILL.md before you choose modes. Pick a native Bloodshot mode per shot (2D/2.5D, WebApp Hero3DStaticScreen with analytical Stage.video_clipped, or full Scene3D). Iterate keyframe-first: verify CLEAN, CPU scout, BLOODSHOT_SPP=8 640x360 stills and contact sheet, then FilmParams --set tuning. Never start a heavy 30 s per frame MetalRT render.\n",
         .Capture => "",
         .Geo => "",
         .Materials => "",
@@ -154,24 +193,50 @@ priv fn director_note(role: Role) -> str {
     }
 }
 
+/// Parameter-first fail-closed rules appended strictly to the Wave 4 Visual Critic prompt.
+priv fn critic_note(role: Role) -> str {
+    match role {
+        .Critic => "Critic rules:\n- Rule 1 (Parameter-first): tune exposure, camera distance, DOF stop, roughness/clearcoat, or key-light angle by returning verdict \"ParamTuned\" with shot_id, verify_frame, and override_json (JSON object; verifier.blood also accepts params_override). verifier.blood stages .bdd/params.override.tmp.json, verifies --params-json, and promotes to .bdd/params.override.json only after passing. Never write .bdd/params.override.json or .bdd/params.override.tmp.json directly.\n- Rule 2 (Targeted bounce): return BounceSlot only for structural defects (wrong UI capture state, clipped 3D mesh, overlapping callout), capped at 2 bounces per slot.\n",
+        _ => "",
+    }
+}
+
 /// The role-specific brief (SPEC §3.2, §6, §8).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv fn role_brief(role: Role) -> str {
     match role {
         .Producer => "You are the Producer (Wave 1). Write film/spec.blood: DemoParams, bind_controls, beat_grid, cuts, the ShotId enum and the 3D screen quad sizes in SI metres.",
-        .Capture => "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding the VideoSource handles and PNG references, plus click timestamps (t_ns, u, v). Use the bloodwright-capture skill.",
+        .Capture => "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding the VideoSource handles and PNG references, plus click timestamps (t_ns, u, v). Read .agents/skills/bloodwright-capture/SKILL.md.",
         .Geo => "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry with beveled SI-metre Mesh3D meshes and the PNG screen textures.",
         .Materials => "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55.",
         .Audio => "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues and build_mix over the 48 kHz Fal.ai stems, mastered to -16.5 LUFS and -1.6 dBTP.",
         .Lighting => "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene and project_screen_quad with a 3-point rig and physical Camera3D DOF.",
         .Compositor => "You are the Compositor agent (Wave 3). Write film/main.blood: the Rig Painter, Stage.video_clipped on the projected quad, TextReveal captions from word_cues, AgX CinemaGrade and the run_parametric_cli entry.",
-        .Critic => "You are the Visual Critic (Wave 4), read-only. Inspect the contact sheet and --pick JSON. Prefer a ParamTuned verdict via .bdd/params.override.json; use BounceSlot only for a structural defect.",
+        .Critic => "You are the Visual Critic (Wave 4), read-only. Inspect .bdd/stills/contact_sheet.png, --pick JSON, and --params --json. Prefer a ParamTuned verdict carrying override_json, shot_id, and verify_frame (never write .bdd/params.override.json or .bdd/params.override.tmp.json directly); verifier.blood verifies --params-json before promoting.",
     }
 }
 
 /// Rules shared by every role. They match the lease, whiteboard and receipt contracts.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 priv const RULES: str = "Rules:\n- Use only Bloodshot 0.0.23 signatures from board_bloodshot_catalog; never invent an API.\n- Read upstream context only from the receipts above, not from other agents' chat.\n- Run board_check_module on your slot before you commit.\n- Commit with board_commit_receipt using the expected_rev from your board_get_lease lease. On a StaleRevisionError, stop and report.\n- Finish with one 5-field receipt: shot_id, domain, artifact_sha256, metrics_json, verdict (Ready, Clean, ParamTuned or BounceSlot).\n"
+
+/// True for film-wide roles whose `shot_id` may be empty (SQL `NULL`).
+priv fn is_film_wide_role(role: Role) -> bool {
+    match role {
+        .Producer => true,
+        .Audio => true,
+        .Critic => true,
+        _ => false,
+    }
+}
+
+/// Normalises either a SPEC §6 `ParamDomain` or a whiteboard `slots.domain` stage name to `ParamDomain`.
+priv fn normalize_receipt_domain(d: str) -> Result<str, str> {
+    if is_domain(d) {
+        return .Ok(d.clone())
+    }
+    param_domain_of_slot(d)
+}
 
 /// True when `d` is one of the ParamDomain names a receipt may carry (SPEC §6).
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood

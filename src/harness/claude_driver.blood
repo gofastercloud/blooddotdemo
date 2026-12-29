@@ -18,6 +18,20 @@ pub const CLAUDE_SKILLS_DIR: str = ".agents/skills"
 
 /// Largest prompt accepted for one headless run, in bytes.
 priv const CLAUDE_PROMPT_MAX_BYTES: u64 = 65536
+/// Total wall-clock timeout for one headless `claude -p` worker run (300 s).
+pub const CLAUDE_TIMEOUT_NS: u64 = 300000000000
+/// Per-read stdout wait timeout while draining a live `claude -p` child (60 s).
+pub const CLAUDE_READ_TIMEOUT_NS: u64 = 60000000000
+/// Bounded wait for `claude -p` to exit after stdout closes (5 s).
+pub const CLAUDE_EXIT_WAIT_NS: u64 = 5000000000
+/// Maximum stdout bytes buffered from `claude -p` stream-json output (8 MiB).
+pub const CLAUDE_MAX_STDOUT_BYTES: u64 = 8388608
+/// Maximum stderr bytes drained from `claude -p` (64 KiB).
+pub const CLAUDE_MAX_STDERR_BYTES: u64 = 65536
+/// Maximum byte size accepted for one staged skill file (256 KiB).
+priv const CLAUDE_SKILL_MAX_BYTES: u64 = 262144
+/// Maximum read iterations while draining a headless child.
+priv const CLAUDE_MAX_DRAIN_STEPS: u64 = 10000
 
 /// A validated headless run: the work directory `claude` runs in, and its exact argv.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
@@ -123,16 +137,59 @@ pub fn read_outcome(stdout: str) -> Result<ClaudeOutcome, str> {
     }
 }
 
-/// Runs one headless worker under the `owned_files` guard. Validates the run and the lease kind, stages skills,
-/// takes the pre-worker CAS snapshot, runs `claude -p` in `work_dir`, then always confines the worker. A worker
-/// whose out-of-scope mutations were rolled back returns an error and its lease must be re-queued.
+/// Copies regular skill files from `<project_dir>/skills` and `<project_dir>/.agents/skills` into
+/// `<work_dir>/.agents/skills`, refusing symlinks and special files, then ensures the
+/// `.claude/skills -> ../.agents/skills` mirror link (SPEC.md §5.2).
+pub fn stage_skills_from(project_dir: str, work_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if project_dir.len() == 0 || work_dir.len() == 0 || has_ctrl_byte(project_dir) || has_ctrl_byte(work_dir) {
+        return .Err("project and work directories are required")
+    }
+    ensure_dirs(work_dir.clone())?
+    let dst_root = "${work_dir}/${CLAUDE_SKILLS_DIR}"
+    copy_skills_if_present("${project_dir}/skills", dst_root)?
+    copy_skills_if_present("${project_dir}/${CLAUDE_SKILLS_DIR}", dst_root)?
+    stage_skills(work_dir)
+}
+
+/// Spawn options for headless `claude -p`: null stdin, captured stdout/stderr, non-detached, and
+/// its own process group so timeouts kill any grandchild processes.
+pub fn claude_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+}
+
+/// Builds the bounded, timed command for a validated headless `claude -p` run.
+pub fn claude_command(run: ClaudeRun) -> std.sys.Command {
+    let cmd = std.sys.argv_command(run.argv.clone())
+    cmd.cwd = run.work_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = CLAUDE_TIMEOUT_NS
+    cmd
+}
+
+/// Runs one headless worker under the `owned_files` guard. Validates the run and the lease kind,
+/// stages skills into `.agents/skills` and `.claude/skills`, takes the pre-worker CAS snapshot,
+/// runs `claude -p` in its own process group with a hard timeout, then always confines the worker.
+/// A worker whose out-of-scope mutations were rolled back returns an error and must be re-queued.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the orchestrator wires run_worker (SPEC 5, 10); exercised by src/harness/claude_driver_tests.blood
-pub fn run_worker(move d: AgentDriver, move work_dir: str, move prompt: str, move requested: Vec<str>) -> Result<ClaudeOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn run_worker(move d: AgentDriver, move work_dir: str, move prompt: str, move requested: Vec<str>) -> Result<ClaudeOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if kind_name(d.kind.clone()) != "claude" {
         return .Err("run_worker needs a claude lease")
     }
     let run = plan_run(work_dir.clone(), prompt, requested)?
-    stage_skills(work_dir.clone())?
+    let project_dir = std.path.parent(d.film_dir) catch { _ => "" }
+    if project_dir.len() > 0 {
+        stage_skills_from(project_dir, work_dir.clone())?
+    } else {
+        stage_skills(work_dir.clone())?
+    }
     let lease = lease_copy(d.clone())
     let snap = guard_begin(lease)?
     let spawned = spawn_claude(run)
@@ -147,15 +204,88 @@ priv fn tool_allowed(name: str) -> bool {
     name == "Read" || name == "Edit" || name == "Write" || name == "Bash" || name == "mcp__bdd_whiteboard__*"
 }
 
-/// Creates the skills source and the `.claude` parent inside `work_dir`.
+/// Creates the skills source and the `.claude` parent inside `work_dir`, refusing symlinks.
 priv fn ensure_dirs(work_dir: str) -> Result<(), str> needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all("${work_dir}/${CLAUDE_SKILLS_DIR}")?
         std.sys.Fs.make_dir_all("${work_dir}/.claude")?
-        .Ok(())
     } catch {
-        _ => .Err("cannot create skills directories under ${work_dir}"),
+        _ => return .Err("cannot create skills directories under ${work_dir}"),
     }
+    if !is_real_dir("${work_dir}/.agents") || !is_real_dir("${work_dir}/${CLAUDE_SKILLS_DIR}") || !is_real_dir("${work_dir}/.claude") {
+        return .Err("skills directory path must not be a symlink")
+    }
+    .Ok(())
+}
+
+/// True when `path` exists as a real directory (never a symlink).
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.kind == std.sys.FileKind.Dir
+}
+
+/// Copies a source skill directory tree into `dst_root` when present; fails closed on symlinks.
+priv fn copy_skills_if_present(src_root: str, dst_root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(src_root) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(()),
+        _ => return .Err("cannot inspect skills directory ${src_root}"),
+    }
+    if st.kind == std.sys.FileKind.Symlink || st.kind != std.sys.FileKind.Dir {
+        return .Err("skills source is not a real directory: ${src_root}")
+    }
+    copy_skill_tree(src_root, dst_root, "")
+}
+
+/// Recursively copies regular files from `src_dir` into `dst_dir`, refusing symlinks and `..` names.
+priv fn copy_skill_tree(src_root: str, dst_root: str, rel: str) -> Result<(), str> needs { std.sys.Fs } {
+    let src_dir = if rel.len() == 0 { src_root.clone() } else { "${src_root}/${rel}" }
+    let entries = std.sys.Fs.list(src_dir) catch { _ => return .Err("cannot list skills directory ${src_dir}") }
+    for e in entries {
+        if e.name.len() == 0 || e.name == "." || e.name == ".." || e.name.contains("/") || e.name.contains("\\") {
+            return .Err("unsafe skill entry name: ${e.name}")
+        }
+        let child_rel = if rel.len() == 0 { e.name.clone() } else { "${rel}/${e.name}" }
+        let src_path = "${src_root}/${child_rel}"
+        let dst_path = "${dst_root}/${child_rel}"
+        let st = std.sys.Fs.lstat(src_path) catch { _ => return .Err("cannot inspect skill entry ${src_path}") }
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err("refusing symlink in skills directory: ${child_rel}")
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            try { std.sys.Fs.make_dir_all(dst_path)? } catch { _ => return .Err("cannot create skill dir ${dst_path}") }
+            if !is_real_dir(dst_path) { return .Err("skill destination directory is not real: ${child_rel}") }
+            copy_skill_tree(src_root, dst_root, child_rel)?
+        } else if st.kind == std.sys.FileKind.File {
+            copy_skill_file(src_path, dst_path, child_rel)?
+        } else {
+            return .Err("refusing non-regular skill entry: ${child_rel}")
+        }
+    }
+    .Ok(())
+}
+
+/// Copies one regular skill file via bounded `O_NOFOLLOW` read and atomic write.
+priv fn copy_skill_file(src_path: str, dst_path: str, child_rel: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dst_exists = try {
+        let dst_st = std.sys.Fs.lstat(dst_path)?
+        if dst_st.kind != std.sys.FileKind.File { return .Err("refusing to overwrite non-regular skill target: ${child_rel}") }
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => false,
+        _ => return .Err("cannot inspect staged skill target: ${child_rel}"),
+    }
+    let _ = dst_exists
+    write_skill_bytes(src_path, dst_path, child_rel)
+}
+
+priv fn write_skill_bytes(src_path: str, dst_path: str, child_rel: str) -> Result<(), str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(src_path, CLAUDE_SKILL_MAX_BYTES) catch {
+        _ => return .Err("cannot read skill file ${child_rel}"),
+    }
+    std.sys.Fs.write_atomic(dst_path, data.view_of()) catch {
+        _ => return .Err("cannot write staged skill file ${child_rel}"),
+    }
+    .Ok(())
 }
 
 /// Classifies whatever sits at the skills link path. Never follows the link.
@@ -200,20 +330,71 @@ priv fn make_link(link: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
-/// Runs the validated argv in its work directory and returns stdout. A non-zero exit or a signal fails closed.
-priv fn spawn_claude(run: ClaudeRun) -> Result<str, str> needs { std.sys.Process } {
-    let cmd = std.sys.argv_command(run.argv.clone())
-    cmd.cwd = run.work_dir.clone()
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        match out.status {
-            .Code { code } => if code.to_u64() == 0 { .Ok(out.stdout.clone()) } else { .Err("claude exited with a non-zero status") },
-            _ => .Err("claude terminated by a signal"),
-        }
+/// Runs the validated argv in its work directory inside its own process group with a hard wall-clock
+/// timeout and bounded stdout/stderr capture. Kills and reaps the process group on every exit path.
+priv fn spawn_claude(run: ClaudeRun) -> Result<str, str> needs { std.sys.Clock, std.sys.Process } {
+    let child = std.sys.spawn_io(claude_command(run), claude_spawn_options()) catch {
+        _ => return .Err("cannot run claude"),
+    }
+    let deadline_ns = std.sys.Clock.now() + CLAUDE_TIMEOUT_NS
+    let stdout_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    let drained = drain_claude_stdout(mut child, mut stdout_buf, mut stderr_buf, deadline_ns)
+    if drained is .Err(why) {
+        abort_live(move child)
+        return .Err(why)
+    }
+    let wait_ns = remaining_timeout_ns(deadline_ns, std.sys.Clock.now(), CLAUDE_EXIT_WAIT_NS)
+    let waited: Result<Option<std.sys.Exit>, str> = try {
+        Result.Ok(std.sys.IoChild.wait_within(mut child, wait_ns)?)
     } catch {
-        _ => .Err("cannot run claude"),
+        _ => Result.Err("error waiting for claude"),
+    }
+    abort_live(move child)
+    match move waited {
+        .Ok(.Some(.Code { code })) => if code.to_u64() == 0 {
+            try { .Ok(stdout_buf.to_str()?) } catch { _ => .Err("claude stdout is not valid UTF-8") }
+        } else {
+            .Err("claude exited with a non-zero status")
+        },
+        .Ok(.Some(_)) => .Err("claude terminated by a signal"),
+        .Ok(.None) => .Err("claude timed out"),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+priv fn drain_claude_stdout(mut child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, mut stderr_buf: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..CLAUDE_MAX_DRAIN_STEPS {
+        drain_claude_stderr(mut child, mut stderr_buf)
+        let wait_ns = remaining_timeout_ns(deadline_ns, std.sys.Clock.now(), CLAUDE_READ_TIMEOUT_NS)
+        if wait_ns == 0 { return .Err("claude timed out") }
+        chunk.clear()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
+            _ => return .Err("claude stdout read failed or timed out"),
+        }
+        if n == 0 { return .Ok(()) }
+        let view = chunk.view_of()
+        if stdout_buf.len() + view.len() > CLAUDE_MAX_STDOUT_BYTES {
+            return .Err("claude stdout exceeded maximum byte size")
+        }
+        stdout_buf.push_bytes(view)
+    }
+    .Err("claude stdout exceeded drain step limit")
+}
+
+priv fn drain_claude_stderr(mut child: std.sys.IoChild, mut stderr_buf: std.bytes.Bytes) -> () {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        chunk.clear()
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0) catch { _ => return () }
+        if n == 0 { return () }
+        let view = chunk.view_of()
+        if stderr_buf.len() < CLAUDE_MAX_STDERR_BYTES {
+            let room = CLAUDE_MAX_STDERR_BYTES - stderr_buf.len()
+            let take = if view.len() < room { view.len() } else { room }
+            for i in 0..take { stderr_buf.push_byte(view[i]) }
+        }
     }
 }
 

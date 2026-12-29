@@ -25,58 +25,52 @@ pub struct AcpSession { phase: AcpPhase, pending_id: u64, next_id: u64, session_
 
 /// Validates all paths, identifiers, and prompt bounds before spawning `agy`.
 pub fn validate_acp_config(cfg: AcpConfig) -> Result<(), str> {
-    if !safe_abs_path(cfg.work_dir) || !safe_abs_path(cfg.project_dir) || !safe_abs_path(cfg.bdd_bin) {
-        return .Err("work_dir, project_dir, and bdd_bin must be safe absolute paths")
-    }
+    if !safe_abs_path(cfg.work_dir) || !safe_abs_path(cfg.project_dir) || !safe_abs_path(cfg.bdd_bin) { return .Err("work_dir, project_dir, and bdd_bin must be safe absolute paths") }
     if !bdd.board.valid_slot_id(cfg.slot_id) { return .Err("invalid slot_id for ACP session") }
-    if cfg.owned_file.len() > 0 && !acp_owned_ok(cfg.owned_file) {
-        return .Err("owned_file must be a safe relative .blood, .json, .toml or .md path")
-    }
+    if cfg.owned_file.len() > 0 && !owned_file_ok(cfg.owned_file) { return .Err("owned_file must be a film/-prefixed relative .blood, .json, .toml or .md path") }
     if cfg.prompt.len() == 0 || cfg.prompt.len() > ACP_PROMPT_MAX_BYTES { return .Err("ACP prompt must be 1..65536 bytes") }
-    for rel in cfg.skill_refs {
-        if !bdd.board.valid_rel_path(rel) { return .Err("invalid skill reference path") }
-    }
+    for rel in cfg.skill_refs { if !bdd.board.valid_rel_path(rel) { return .Err("invalid skill reference path") } }
     .Ok(())
 }
 
 /// Validates `cfg`, initialises the session at `InitSent`, and returns the `initialize` frame.
 pub fn start_acp_session(move cfg: AcpConfig) -> Result<(AcpSession, str), str> {
     validate_acp_config(cfg)?
-    .Ok((AcpSession { phase: AcpPhase.InitSent, pending_id: 1, next_id: 2, session_id: "", config: cfg }, initialize_request(1)))
+    let init_line = initialize_request(1)
+    if init_line.len() == 0 { return .Err("failed to encode ACP initialize request") }
+    .Ok((AcpSession { phase: AcpPhase.InitSent, pending_id: 1, next_id: 2, session_id: "", config: cfg }, init_line))
 }
 
 /// Builds the JSON-RPC 2.0 `initialize` request declaring `fs`, `terminal`, and `mcpCapabilities`.
 pub fn initialize_request(id: u64) -> str {
-    let w = rpc_begin(id, "initialize")
-    w.field_object("params") { p =>
-        p.field_u64("protocolVersion", ACP_PROTOCOL_VERSION)
-        p.field_object("clientCapabilities") { caps =>
-            caps.field_object("fs") { fs =>
-                fs.field_bool("readTextFile", true); fs.field_bool("writeTextFile", true)
-                fs.field_bool("absolutePaths", true); fs.field_bool("oneBasedLines", true)
-            }
-            caps.field_bool("terminal", true)
-            caps.field_object("mcpCapabilities") { mc => mc.field_bool("stdio", true) }
+    let p = std.json.Writer.new(); p.begin_object()
+    p.field_u64("protocolVersion", ACP_PROTOCOL_VERSION)
+    p.field_object("clientCapabilities") { caps =>
+        caps.field_object("fs") { fs =>
+            fs.field_bool("readTextFile", true); fs.field_bool("writeTextFile", true)
+            fs.field_bool("absolutePaths", true); fs.field_bool("oneBasedLines", true)
         }
-        p.field_object("clientInfo") { info => info.field_str("name", "bdd"); info.field_str("version", bdd.version()) }
+        caps.field_bool("terminal", true)
+        caps.field_object("mcpCapabilities") { mc => mc.field_bool("stdio", true) }
     }
-    w.end_object(); w.finish()
+    p.field_object("clientInfo") { info => info.field_str("name", "bdd"); info.field_str("version", bdd.version()) }
+    p.end_object()
+    encode_rpc_request(id, "initialize", p.finish())
 }
 
 /// Builds the JSON-RPC 2.0 `session/new` request passing `cwd` and the `bdd_whiteboard` MCP server.
 pub fn session_new_request(id: u64, cfg: AcpConfig) -> str {
-    let w = rpc_begin(id, "session/new")
-    w.field_object("params") { p =>
-        p.field_str("cwd", cfg.work_dir)
-        p.field_array("mcpServers") { servers =>
-            servers.object { s =>
-                s.field_str("name", ACP_MCP_SERVER_NAME); s.field_str("command", cfg.bdd_bin)
-                s.field_array("args") { args => args.str("mcp-board"); args.str("--project"); args.str(cfg.project_dir) }
-                s.field_array("env") { _ => () }
-            }
+    let p = std.json.Writer.new(); p.begin_object()
+    p.field_str("cwd", cfg.work_dir)
+    p.field_array("mcpServers") { servers =>
+        servers.object { s =>
+            s.field_str("name", ACP_MCP_SERVER_NAME); s.field_str("command", cfg.bdd_bin)
+            s.field_array("args") { args => args.str("mcp-board"); args.str("--project"); args.str(cfg.project_dir) }
+            s.field_array("env") { _ => () }
         }
     }
-    w.end_object(); w.finish()
+    p.end_object()
+    encode_rpc_request(id, "session/new", p.finish())
 }
 
 /// Builds the JSON-RPC 2.0 `session/prompt` request with role brief, slot ID, and skill references.
@@ -86,59 +80,84 @@ pub fn session_prompt_request(id: u64, session_id: str, cfg: AcpConfig) -> str {
         body.push("\nSkills:")
         for rel in cfg.skill_refs { body.push("\n- ${rel}") }
     }
-    let w = rpc_begin(id, "session/prompt")
-    w.field_object("params") { p =>
-        p.field_str("sessionId", session_id)
-        p.field_array("prompt") { items => items.object { item => item.field_str("type", "text"); item.field_str("text", body) } }
-    }
-    w.end_object(); w.finish()
+    let p = std.json.Writer.new(); p.begin_object()
+    p.field_str("sessionId", session_id)
+    p.field_array("prompt") { items => items.object { item => item.field_str("type", "text"); item.field_str("text", body) } }
+    p.end_object()
+    encode_rpc_request(id, "session/prompt", p.finish())
 }
 
-/// Encodes a JSON-RPC 2.0 response for `session/request_permission`.
-pub fn permission_response(id_val: std.json.Value, decision: PermissionDecision) -> str {
-    let w = rpc_reply_begin(id_val)
-    w.field_object("result") { res =>
-        res.field_object("outcome") { out =>
-            match decision {
-                .Allow { option_id } => { out.field_str("outcome", "selected"); out.field_str("optionId", option_id) }
-                .Deny { option_id } => { out.field_str("outcome", "selected"); out.field_str("optionId", option_id) }
-                .Cancel => out.field_str("outcome", "cancelled"),
-            }
+/// Encodes a JSON-RPC 2.0 response for `session/request_permission` via 1P `pkg/jsonrpc`.
+pub fn permission_response(id: jsonrpc.Id, decision: PermissionDecision) -> str {
+    let res = std.json.Writer.new(); res.begin_object()
+    res.field_object("outcome") { out =>
+        match decision {
+            .Allow { option_id } => { out.field_str("outcome", "selected"); out.field_str("optionId", option_id) }
+            .Deny { option_id } => { out.field_str("outcome", "selected"); out.field_str("optionId", option_id) }
+            .Cancel => out.field_str("outcome", "cancelled"),
         }
     }
-    w.end_object(); w.finish()
+    res.end_object()
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, res.finish(), mut out) catch {
+        _ => {
+            out.clear()
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.internal_error("permission response encode failed"), mut out)
+        }
+    }
+    out.to_str() catch { _ => "" }
 }
 
-/// Evaluates `session/request_permission` against the fail-closed SPEC §5.1 policy.
+/// Evaluates `session/request_permission` against the fail-closed SPEC §5.1 policy (pure lexical checks).
 pub fn decide_permission(cfg: AcpConfig, expected_session: str, params: std.json.Value) -> PermissionDecision {
     let req_sid = opt_str(params, "sessionId")
-    if expected_session.len() > 0 && req_sid.len() > 0 && req_sid != expected_session { return deny_decision(params) }
+    if expected_session.len() > 0 && req_sid != expected_session { return deny_decision(params) }
     let .Some(tc) = get_obj(params, "toolCall") else { return deny_decision(params) }
     let kind = opt_str(tc, "kind")
     let ok = if kind == "read" { read_permitted(cfg, tc) }
         else if kind == "edit" || kind == "write" { write_permitted(cfg, tc) }
-        else if kind == "execute" { command_permitted(tc) }
+        else if kind == "execute" { command_permitted(cfg, tc) }
         else { false }
     if ok { allow_decision(params) } else { deny_decision(params) }
 }
 
-/// Advances the ACP state machine by one incoming UTF-8 JSON-RPC 2.0 line.
-pub fn handle_acp_line(mut s: AcpSession, line: str) -> AcpStep {
-    let msg = std.json.Value.parse(line) catch { _ => return .Failed { reason: "invalid JSON in ACP message" } }
-    if !msg.is_object() || opt_str(msg, "jsonrpc") != "2.0" { return .Failed { reason: "ACP message must be a JSON-RPC 2.0 object" } }
-    let method = opt_str(msg, "method")
-    if method.len() > 0 { return handle_method(s, msg, method) }
-    handle_response(mut s, msg)
+/// Evaluates `session/request_permission` with both lexical policy and real `lstat` symlink checks.
+pub fn decide_permission_fs(cfg: AcpConfig, expected_session: str, params: std.json.Value) -> PermissionDecision needs { std.sys.Fs } {
+    let decision = decide_permission(cfg, expected_session, params)
+    if decision is .Allow { option_id: _ } {
+        let .Some(tc) = get_obj(params, "toolCall") else { return deny_decision(params) }
+        let kind = opt_str(tc, "kind")
+        if (kind == "read" && !paths_symlink_safe(cfg, tc, false)) || ((kind == "edit" || kind == "write") && !paths_symlink_safe(cfg, tc, true)) { return deny_decision(params) }
+        if kind == "execute" && !execute_locations_safe(cfg, tc) { return deny_decision(params) }
+    }
+    decision
 }
 
-/// Runs one `agy acp` worker under the `owned_files` guard (SPEC.md §4.1, §5.1).
+/// Advances the ACP state machine by one incoming UTF-8 JSON-RPC 2.0 line (pure; no FS checks).
+pub fn handle_acp_line(mut s: AcpSession, line: str) -> AcpStep {
+    dispatch_acp_line(mut s, line, false)
+}
+
+/// Advances the ACP state machine with live `lstat` symlink enforcement on permission requests.
+pub fn handle_acp_line_fs(mut s: AcpSession, line: str) -> AcpStep needs { std.sys.Fs } {
+    let msg = jsonrpc.parse_message(line) catch { _ => return .Failed { reason: "invalid JSON-RPC 2.0 in ACP message" } }
+    match msg {
+        .Notification { notification: _ } => .Wait,
+        .Request { request } => handle_request_fs(s, request),
+        .Response { response } => handle_response(mut s, response),
+    }
+}
+
+/// Runs one `agy acp` worker with staged skills and `owned_files` CAS confinement (SPEC.md §4.1, §5.1).
 // bandage-ignore-next-line unused-function -- Wave 1 scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if kind_name(d.kind) != "agy" { return .Err("run_acp_worker needs an agy lease") }
     if cfg.slot_id != d.slot_id || cfg.owned_file != d.owned_file { return .Err("ACP config does not match driver lease") }
     let log_path = stderr_log_path(cfg.project_dir, cfg.slot_id)?
     let work_dir = cfg.work_dir.clone()
+    let project_dir = cfg.project_dir.clone()
     let (session, init_line) = start_acp_session(move cfg)?
+    stage_skills_from(project_dir, work_dir.clone())?
     let lease = AgentDriver { kind: DriverKind.Agy, slot_id: d.slot_id.clone(), owned_file: d.owned_file.clone(), film_dir: d.film_dir.clone(), cas_dir: d.cas_dir.clone() }
     let snap = guard_begin(lease)?
     let exchanged: Result<AcpOutcome, str> = match spawn_acp(work_dir, driver_argv(DriverKind.Agy, "", "")) {
@@ -151,34 +170,54 @@ pub fn run_acp_worker(move d: AgentDriver, move cfg: AcpConfig) -> Result<AcpOut
     }
 }
 
-priv fn handle_method(s: AcpSession, msg: std.json.Value, method: str) -> AcpStep {
-    let .Some(id_val) = get_val(msg, "id") else { return .Wait }
-    if method == "session/request_permission" {
-        let decision = match get_obj(msg, "params") { .Some(params) => decide_permission(s.config, s.session_id, params), .None => PermissionDecision.Cancel }
-        return .Send { line: permission_response(id_val, decision) }
+priv fn dispatch_acp_line(mut s: AcpSession, line: str, _fs: bool) -> AcpStep {
+    let msg = jsonrpc.parse_message(line) catch { _ => return .Failed { reason: "invalid JSON-RPC 2.0 in ACP message" } }
+    match msg {
+        .Notification { notification: _ } => .Wait,
+        .Request { request } => handle_request_pure(s, request),
+        .Response { response } => handle_response(mut s, response),
     }
-    let w = rpc_reply_begin(id_val)
-    w.field_object("error") { err => err.field_i64("code", -32601); err.field_str("message", "method not found") }
-    w.end_object(); .Send { line: w.finish() }
 }
 
-priv fn handle_response(mut s: AcpSession, msg: std.json.Value) -> AcpStep {
-    let id = match get_val(msg, "id") { .Some(v) => v.as_u64() ?? 0, .None => return .Failed { reason: "ACP response missing id" } }
-    if id != s.pending_id { return .Failed { reason: "unexpected ACP response id" } }
-    if msg.get_view("error") is .Some(_) { return .Failed { reason: "ACP server returned JSON-RPC error" } }
-    let .Some(res) = get_obj(msg, "result") else { return .Failed { reason: "ACP response missing result object" } }
+priv fn handle_request_pure(s: AcpSession, req: jsonrpc.Request) -> AcpStep {
+    if req.method == "session/request_permission" {
+        let decision = match parse_req_params(req.params) { .Some(params) => decide_permission(s.config, s.session_id, params), .None => PermissionDecision.Cancel }
+        return .Send { line: permission_response(req.id, decision) }
+    }
+    .Send { line: encode_method_not_found(req.id) }
+}
+
+priv fn handle_request_fs(s: AcpSession, req: jsonrpc.Request) -> AcpStep needs { std.sys.Fs } {
+    if req.method == "session/request_permission" {
+        let decision = match parse_req_params(req.params) { .Some(params) => decide_permission_fs(s.config, s.session_id, params), .None => PermissionDecision.Cancel }
+        return .Send { line: permission_response(req.id, decision) }
+    }
+    .Send { line: encode_method_not_found(req.id) }
+}
+
+priv fn handle_response(mut s: AcpSession, resp: jsonrpc.Response) -> AcpStep {
+    let .Some(raw_id) = resp.id.as_i64() else { return .Failed { reason: "ACP response missing numeric id" } }
+    if raw_id < 0 || raw_id.to_u64() != s.pending_id { return .Failed { reason: "unexpected ACP response id" } }
+    let raw_result = match resp.outcome {
+        .Result { raw } => raw,
+        .Error { error: _ } => return .Failed { reason: "ACP server returned JSON-RPC error" },
+    }
+    let res = std.json.Value.parse(raw_result) catch { _ => return .Failed { reason: "ACP response result is invalid JSON" } }
+    if !res.is_object() { return .Failed { reason: "ACP response missing result object" } }
     match s.phase {
         .InitSent => {
             let .Some(pv) = get_val(res, "protocolVersion") else { return .Failed { reason: "initialize response missing protocolVersion" } }
             if (pv.as_u64() ?? 0) != ACP_PROTOCOL_VERSION { return .Failed { reason: "unsupported ACP protocolVersion" } }
             let req_id = s.next_id; s.pending_id = req_id; s.next_id = req_id + 1; s.phase = AcpPhase.SessionSent
-            .Send { line: session_new_request(req_id, s.config) }
+            let frame = session_new_request(req_id, s.config)
+            if frame.len() == 0 { .Failed { reason: "failed to encode session/new request" } } else { .Send { line: frame } }
         }
         .SessionSent => {
             let sid = opt_str(res, "sessionId")
             if sid.len() == 0 { return .Failed { reason: "session/new response missing sessionId" } }
             let req_id = s.next_id; s.session_id = sid.clone(); s.pending_id = req_id; s.next_id = req_id + 1; s.phase = AcpPhase.PromptSent
-            .Send { line: session_prompt_request(req_id, sid, s.config) }
+            let frame = session_prompt_request(req_id, sid, s.config)
+            if frame.len() == 0 { .Failed { reason: "failed to encode session/prompt request" } } else { .Send { line: frame } }
         }
         .PromptSent => {
             let stop = opt_str(res, "stopReason"); s.phase = AcpPhase.Done
@@ -191,56 +230,191 @@ priv fn handle_response(mut s: AcpSession, msg: std.json.Value) -> AcpStep {
 }
 
 priv fn read_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
-    let paths = collect_paths(tc)
+    let .Some(paths) = collect_paths(tc) else { return false }
     if paths.len() == 0 { return false }
+    for p in paths { if !is_read_path_allowed(cfg, p) { return false } }
+    true
+}
+priv fn is_read_path_allowed(cfg: AcpConfig, p: str) -> bool {
     let ws = join_abs(cfg.work_dir, ".agents/skills")
     let ps = join_abs(cfg.project_dir, ".agents/skills")
-    for p in paths { if !(path_within(p, cfg.work_dir) || path_within(p, ws) || path_within(p, ps)) { return false } }
-    true
+    path_within(p, cfg.work_dir) || path_within(p, ws) || path_within(p, ps)
 }
-
 priv fn write_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
-    let paths = collect_paths(tc)
+    let .Some(paths) = collect_paths(tc) else { return false }
     if paths.len() == 0 { return false }
-    let owned_abs = if cfg.owned_file.len() > 0 { join_abs(cfg.work_dir, cfg.owned_file) } else { "" }
+    for p in paths { if !is_write_path_allowed(cfg, p) { return false } }
+    true
+}
+priv fn is_write_path_allowed(cfg: AcpConfig, p: str) -> bool {
+    if !safe_abs_path(p) { return false }
     let tmp_dir = join_abs(cfg.work_dir, ".bdd/tmp")
-    for p in paths { if !((owned_abs.len() > 0 && p == owned_abs) || (path_within(p, tmp_dir) && p != tmp_dir)) { return false } }
+    if path_within(p, tmp_dir) && p != tmp_dir { return true }
+    if cfg.owned_file.len() > 0 { return p == join_abs(cfg.work_dir, cfg.owned_file) }
+    // Read-only Critic: emit ParamTuned overrides via the verdict's override_json field; never
+    // write live `.bdd/params.override.json`, `.bdd/params.override.tmp.json`, or project files.
+    false
+}
+
+priv fn paths_symlink_safe(cfg: AcpConfig, tc: std.json.Value, is_write: bool) -> bool needs { std.sys.Fs } {
+    let .Some(paths) = collect_paths(tc) else { return false }
+    if paths.len() == 0 { return false }
+    for p in paths {
+        let .Some(root) = trusted_root_for(cfg, p, is_write) else { return false }
+        if !has_no_symlink_below(root, p, is_write) { return false }
+    }
     true
 }
 
-priv fn command_permitted(tc: std.json.Value) -> bool {
-    let .Some(raw) = get_obj(tc, "rawInput") else { return false }
-    let .Some(cmd) = get_val(raw, "command") else { return false }
-    if cmd.is_array() {
-        if cmd.len() == 0 { return false }
-        for i in 0..cmd.len() {
-            let .Some(v) = get_at(cmd, i) else { return false }
-            let item = v.as_str() ?? return false
-            if has_ctrl_byte(item) || (i == 0 && !is_allowed_command(item)) { return false }
-        }
-        return true
+priv fn execute_locations_safe(cfg: AcpConfig, tc: std.json.Value) -> bool needs { std.sys.Fs } {
+    let .Some(paths) = collect_paths(tc) else { return false }
+    for p in paths {
+        let .Some(root) = trusted_root_for(cfg, p, false) else { return false }
+        if !has_no_symlink_below(root, p, false) { return false }
     }
-    let text = cmd.as_str() ?? return false
-    if has_shell_meta(text) { return false }
-    let trimmed = text.trim()
-    if trimmed.len() == 0 { return false }
-    let end = trimmed.len()
-    for i in 0..trimmed.len() { let b = trimmed.byte(i); if b == 32 || b == 9 { end = i; break } }
-    is_allowed_command(trimmed[0..end].clone())
+    let .Some(argv) = extract_command_argv(tc) else { return false }
+    for i in 2..argv.len() {
+        let .Some(p) = resolve_argv_path(cfg, argv[i]) else { continue }
+        let .Some(root) = trusted_root_for(cfg, p, false) else { return false }
+        if !has_no_symlink_below(root, p, false) { return false }
+    }
+    true
 }
 
-priv fn is_allowed_command(prog: str) -> bool { prog == "blood" || prog == "./scripts/bloodshot" || prog == "ffmpeg" || prog == "afconvert" }
-priv fn collect_paths(tc: std.json.Value) -> Vec<str> {
+priv fn trusted_root_for(cfg: AcpConfig, p: str, is_write: bool) -> Option<str> {
+    if is_write {
+        let tmp_dir = join_abs(cfg.work_dir, ".bdd/tmp")
+        if path_within(p, tmp_dir) && p != tmp_dir { return .Some(cfg.work_dir.clone()) }
+        if cfg.owned_file.len() > 0 && p == join_abs(cfg.work_dir, cfg.owned_file) { return .Some(cfg.work_dir.clone()) }
+        return .None
+    }
+    if path_within(p, cfg.work_dir) { return .Some(cfg.work_dir.clone()) }
+    if path_within(p, join_abs(cfg.project_dir, ".agents/skills")) { return .Some(cfg.project_dir.clone()) }
+    .None
+}
+
+/// Walks every path segment below `root` with `lstat`, refusing symlinks and special files.
+/// Missing tail components are allowed for new files under real ancestor directories.
+pub fn has_no_symlink_below(root: str, path: str, leaf_file_only: bool) -> bool needs { std.sys.Fs } {
+    if !path_within(path, root) { return false }
+    if path == root { return true }
+    let root_depth = if root == "/" { 1 } else { root.split("/").len() }
+    let parts = path.split("/")
+    let prefix = if root == "/" { "" } else { root.clone() }
+    for i in root_depth..parts.len() {
+        prefix = "${prefix}/${parts[i]}"
+        let st = std.sys.Fs.lstat(prefix) catch {
+            std.sys.IoError { kind: .NotFound, path: _ } => return true,
+            _ => return false,
+        }
+        if st.kind == std.sys.FileKind.Symlink { return false }
+        let is_leaf = i == parts.len() - 1
+        if !is_leaf && st.kind != std.sys.FileKind.Dir { return false }
+        if is_leaf && leaf_file_only && st.kind != std.sys.FileKind.File { return false }
+        if is_leaf && !leaf_file_only && st.kind != std.sys.FileKind.File && st.kind != std.sys.FileKind.Dir { return false }
+    }
+    true
+}
+
+priv fn command_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
+    let .Some(paths) = collect_paths(tc) else { return false }
+    for p in paths { if !is_read_path_allowed(cfg, p) { return false } }
+    let .Some(argv) = extract_command_argv(tc) else { return false }
+    is_allowed_argv(cfg, argv)
+}
+priv fn extract_command_argv(tc: std.json.Value) -> Option<Vec<str>> {
+    let .Some(raw) = get_obj(tc, "rawInput") else { return .None }
+    let .Some(cmd) = get_val(raw, "command") else { return .None }
+    if cmd.is_array() {
+        let argv = Vec.new()
+        for i in 0..cmd.len() {
+            let .Some(v) = get_at(cmd, i) else { return .None }
+            let item = v.as_str() ?? return .None
+            if has_ctrl_byte(item) { return .None }
+            argv.push(item)
+        }
+        return .Some(argv)
+    }
+    let text = cmd.as_str() ?? return .None
+    if has_shell_meta(text) { return .None }
+    .Some(split_ws_tokens(text))
+}
+
+priv fn is_allowed_argv(cfg: AcpConfig, argv: Vec<str>) -> bool {
+    if argv.len() < 2 { return false }
+    let prog = argv[0].clone()
+    let sub = argv[1].clone()
+    if prog == "blood" {
+        if sub == "--version" { return argv.len() == 2 }
+        return (sub == "check" || sub == "test" || sub == "map" || sub == "show" || sub == "lint" || sub == "guide") && argv_paths_ok(cfg, argv)
+    }
+    if prog == "./scripts/bloodshot" {
+        return (sub == "verify" || sub == "catalog" || sub == "sheet" || sub == "qa" || sub == "help" || sub == "--help") && argv_paths_ok(cfg, argv)
+    }
+    if prog == "ffmpeg" { return argv.len() == 2 && (sub == "-version" || sub == "-h" || sub == "-help" || sub == "--help") }
+    if prog == "afconvert" { return argv.len() == 2 && (sub == "-h" || sub == "-help" || sub == "--help" || sub == "-hf") }
+    false
+}
+
+priv fn argv_paths_ok(cfg: AcpConfig, argv: Vec<str>) -> bool {
+    for i in 2..argv.len() {
+        let arg = argv[i].clone()
+        if arg.starts_with("-") && !arg.starts_with("--") && arg.contains("/") { return false }
+        let val = operand_value(arg)
+        if val.starts_with("~") || val.contains("\\") { return false }
+        if val.starts_with("/") { if !is_read_path_allowed(cfg, val) { return false } }
+        else if (val == "." || val == ".." || val.contains("/")) && !bdd.board.valid_rel_path(val) { return false }
+    }
+    true
+}
+
+priv fn resolve_argv_path(cfg: AcpConfig, arg: str) -> Option<str> {
+    let val = operand_value(arg)
+    if val.starts_with("/") { return .Some(val) }
+    if val.contains("/") && bdd.board.valid_rel_path(val) { return .Some(join_abs(cfg.work_dir, val)) }
+    .None
+}
+priv fn operand_value(arg: str) -> str {
+    if !arg.starts_with("--") { return arg.clone() }
+    let pos = try { arg.find("=")? } catch { _ => return arg.clone() }
+    arg[(pos + 1)..arg.len()].clone()
+}
+priv fn split_ws_tokens(text: str) -> Vec<str> {
+    let out = Vec.new(); let cur = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 32 || b == 9 { if cur.len() > 0 { out.push(cur.clone()); cur = "" } }
+        else { cur.push(text[i..(i + 1)].clone()) }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+/// Collects every path referenced in `rawInput` or `locations`. Returns `.None` if any path key
+/// or `locations` entry is malformed or empty, so callers fail closed.
+priv fn collect_paths(tc: std.json.Value) -> Option<Vec<str>> {
     let out = Vec.new()
     if get_obj(tc, "rawInput") is .Some(raw) {
-        for k in ["path", "file_path"] { let p = opt_str(raw, k); if p.len() > 0 { out.push(p) } }
-    }
-    if get_val(tc, "locations") is .Some(locs) && locs.is_array() {
-        for i in 0..locs.len() {
-            if get_at(locs, i) is .Some(loc) { let lp = opt_str(loc, "path"); if lp.len() > 0 { out.push(lp) } }
+        for k in ["path", "file_path", "target", "destination", "newPath", "new_path", "oldPath", "old_path", "dir", "cwd"] {
+            if get_val(raw, k) is .Some(v) {
+                let p = v.as_str() ?? return .None
+                if p.len() == 0 { return .None }
+                out.push(p)
+            }
         }
     }
-    out
+    if get_val(tc, "locations") is .Some(locs) {
+        if !locs.is_array() { return .None }
+        for i in 0..locs.len() {
+            let .Some(loc) = get_at(locs, i) else { return .None }
+            if !loc.is_object() { return .None }
+            let .Some(lp_val) = get_val(loc, "path") else { return .None }
+            let lp = lp_val.as_str() ?? return .None
+            if lp.len() == 0 { return .None }
+            out.push(lp)
+        }
+    }
+    .Some(out)
 }
 priv fn allow_decision(params: std.json.Value) -> PermissionDecision {
     match find_option(params, "allow_once") { .Some(id) => .Allow { option_id: id }, .None => deny_decision(params) }
@@ -259,23 +433,29 @@ priv fn find_option(params: std.json.Value, want_kind: str) -> Option<str> {
     }
     .None
 }
-priv fn rpc_begin(id: u64, method: str) -> std.json.Writer {
-    let w = std.json.Writer.new(); w.begin_object(); w.field_str("jsonrpc", "2.0"); w.field_u64("id", id); w.field_str("method", method); w
+priv fn encode_rpc_request(id: u64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id.to_i64()), method, .Some(params_json.clone()), mut out) catch { _ => return "" }
+    out.to_str() catch { _ => "" }
 }
-priv fn rpc_reply_begin(id_val: std.json.Value) -> std.json.Writer {
-    let w = std.json.Writer.new(); w.begin_object(); w.field_str("jsonrpc", "2.0"); w.field_raw("id", id_val.encode()) catch { _ => w.field_null("id") }; w
+priv fn encode_method_not_found(id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.method_not_found(), mut out)
+    out.to_str() catch { _ => "" }
+}
+priv fn parse_req_params(raw_opt: Option<str>) -> Option<std.json.Value> {
+    let .Some(raw) = raw_opt else { return .None }
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    if v.is_object() { .Some(v) } else { .None }
 }
 priv fn path_within(path: str, dir: str) -> bool {
     safe_abs_path(path) && safe_abs_path(dir) && (path == dir || if dir == "/" { path.starts_with("/") } else { path.starts_with("${dir}/") })
 }
 priv fn join_abs(base: str, rel: str) -> str { if base == "/" { "/${rel}" } else { "${base}/${rel}" } }
-priv fn acp_owned_ok(rel: str) -> bool {
-    bdd.board.valid_rel_path(rel) && (rel.ends_with(".blood") || rel.ends_with(".json") || rel.ends_with(".toml") || rel.ends_with(".md"))
-}
 priv fn has_shell_meta(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b == 0 || b == 10 || b == 13 || b == 59 || b == 124 || b == 38 || b == 96 || b == 36 || b == 62 || b == 60 || b == 40 || b == 41 { return true }
+        if b == 0 || b == 10 || b == 13 || b == 34 || b == 39 || b == 92 || b == 59 || b == 124 || b == 38 || b == 96 || b == 36 || b == 62 || b == 60 || b == 40 || b == 41 { return true }
     }
     false
 }

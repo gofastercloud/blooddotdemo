@@ -11,6 +11,8 @@ pub const ACP_MAX_STDERR_BYTES: u64 = 65536
 /// Per-read stdout wait timeout while pumping an ACP session (60 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_READ_TIMEOUT_NS: u64 = 60000000000
+/// Total wall-clock timeout for one ACP worker session (300 s).
+pub const ACP_SESSION_TIMEOUT_NS: u64 = 300000000000
 /// Bounded wait for a child to exit cleanly after `.Finished` before `abort_live` (5 s).
 // bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by finish_live until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub const ACP_EXIT_WAIT_NS: u64 = 5000000000
@@ -102,14 +104,16 @@ pub fn stderr_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
     .Ok("${base}/.bdd/logs/${slot_id}.stderr.log")
 }
 
-/// Spawns `argv` inside `work_dir` in its own process group with piped stdin, stdout, and stderr.
-// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-pub fn spawn_acp(work_dir: str, argv: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
-    let cmd = std.sys.argv_command(argv)
-    cmd.cwd = work_dir.clone()
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    let opts = std.sys.SpawnOptions {
+/// Returns the remaining timeout bounded by `cap_ns`, or `0` once `deadline_ns` has elapsed.
+pub fn remaining_timeout_ns(deadline_ns: u64, now_ns: u64, cap_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { return 0 }
+    let rem = deadline_ns - now_ns
+    if rem < cap_ns { rem } else { cap_ns }
+}
+
+/// Spawn options for `agy acp`: piped stdio, non-detached, and its own process group.
+pub fn acp_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
@@ -117,23 +121,40 @@ pub fn spawn_acp(work_dir: str, argv: Vec<str>) -> Result<std.sys.IoChild, str> 
         reset_sigpipe: false,
         detached: false,
     }
-    try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { _ => .Err("cannot spawn agy acp process") }
+}
+
+/// Builds the bounded, timed command for `agy acp` inside `work_dir`.
+pub fn acp_command(work_dir: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = work_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = ACP_SESSION_TIMEOUT_NS
+    cmd
+}
+
+/// Spawns `argv` inside `work_dir` in its own process group with piped stdin, stdout, and stderr.
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub fn spawn_acp(work_dir: str, argv: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = acp_command(work_dir, argv)
+    try { .Ok(std.sys.spawn_io(cmd, acp_spawn_options())?) } catch { _ => .Err("cannot spawn agy acp process") }
 }
 
 /// Immediately closes all pipes, kills the child process group, and reaps without blocking.
-// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called by run_exchange/finish_live until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
 pub fn abort_live(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
-/// Runs the ACP v1 stdio exchange against a live child. On `.Failed`, immediately calls `abort_live`
-/// (kill + reap) instead of blocking. On `.Finished`, waits boundedly and calls `abort_live` if the
-/// child does not exit cleanly (and to close pipes and release any lingering group members).
+/// Runs the ACP v1 stdio exchange against a live child under a hard total session timeout and live
+/// symlink permission checks. On `.Failed`, immediately calls `abort_live` (kill + reap) instead
+/// of blocking. On `.Finished`, waits boundedly and calls `abort_live` if the child does not exit
+/// cleanly (and to close pipes and release any lingering group members).
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-pub fn run_exchange(move child: std.sys.IoChild, move session: AcpSession, init_line: str, log_path: str) -> Result<AcpOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn run_exchange(move child: std.sys.IoChild, move session: AcpSession, init_line: str, log_path: str) -> Result<AcpOutcome, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let reader = new_line_reader(ACP_MAX_LINE_BYTES)
     let stderr_buf = std.bytes.Bytes.new()
-    let step = pump_exchange(mut child, mut reader, mut session, init_line, mut stderr_buf)
+    let deadline_ns = std.sys.Clock.now() + ACP_SESSION_TIMEOUT_NS
+    let step = pump_exchange(mut child, mut reader, mut session, init_line, mut stderr_buf, deadline_ns)
     drain_stderr(mut child, mut stderr_buf)
     write_stderr_log(log_path, stderr_buf)
     match step {
@@ -167,15 +188,15 @@ priv fn finish_live(move child: std.sys.IoChild, move outcome: AcpOutcome) -> Re
 }
 
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut session: AcpSession, init_line: str, mut stderr_buf: std.bytes.Bytes) -> AcpStep {
+priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut session: AcpSession, init_line: str, mut stderr_buf: std.bytes.Bytes, deadline_ns: u64) -> AcpStep needs { std.sys.Clock, std.sys.Fs } {
     if write_frame(mut child, init_line) is .Err(why) { return .Failed { reason: why } }
     for _ in 0..ACP_MAX_EXCHANGE_STEPS {
         drain_stderr(mut child, mut stderr_buf)
-        let line = match read_next_frame(mut child, mut reader) {
+        let line = match read_next_frame(mut child, mut reader, deadline_ns) {
             .Ok(text) => text,
             .Err(why) => return .Failed { reason: why },
         }
-        match handle_acp_line(mut session, line) {
+        match handle_acp_line_fs(mut session, line) {
             .Send { line: reply } => if write_frame(mut child, reply) is .Err(why) { return .Failed { reason: why } },
             .Wait => (),
             .Finished { outcome } => return .Finished { outcome: outcome },
@@ -186,13 +207,15 @@ priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut se
 }
 
 // bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by pump_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
-priv fn read_next_frame(mut child: std.sys.IoChild, mut reader: LineReader) -> Result<str, str> {
+priv fn read_next_frame(mut child: std.sys.IoChild, mut reader: LineReader, deadline_ns: u64) -> Result<str, str> needs { std.sys.Clock } {
     let chunk = std.bytes.Bytes.new()
     for _ in 0..ACP_MAX_EXCHANGE_STEPS {
         if next_line(mut reader)? is .Some(line) { return .Ok(line) }
+        let wait_ns = remaining_timeout_ns(deadline_ns, std.sys.Clock.now(), ACP_READ_TIMEOUT_NS)
+        if wait_ns == 0 { return .Err("ACP session timed out") }
         chunk.clear()
         let n = try {
-            std.sys.IoChild.read_stdout_within(mut child, mut chunk, ACP_READ_TIMEOUT_NS)?
+            std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns)?
         } catch {
             _ => return .Err("ACP stdout read failed or timed out"),
         }

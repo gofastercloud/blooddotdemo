@@ -1,11 +1,11 @@
 /// Unified agent driver interface and `owned_files` confinement guard (SPEC.md §4.1, §5).
 ///
 /// Both harnesses share one contract. `open_driver` validates the worker's `owned_file` (a single
-/// relative path under `film/`, or `""` for a read-only worker). `guard_begin` hashes `film/` into
-/// CAS before the worker starts. `guard_end` confines the worker afterwards: `bdd.board.confine`
-/// rolls every out-of-scope file back from CAS, and the lease is reported as `Bounced` so it can
-/// be re-queued. The process itself is launched by `acp_driver` or `claude_driver`; this module
-/// only builds argv and owns the guard. Pure except for the `film/` and CAS filesystem calls.
+/// `film/`-prefixed relative path such as `film/geo.blood`, or `""` for a read-only worker).
+/// `guard_begin` hashes `film/` into CAS before the worker starts. `guard_end` strips the `film/`
+/// prefix and confines the worker afterwards: `bdd.board.confine` rolls every out-of-scope file
+/// back from CAS, and the lease is reported as `Bounced` so it can be re-queued. The process itself
+/// is launched by `acp_driver` or `claude_driver`; this module only builds argv and owns the guard.
 namespace bdd.harness
 
 /// The harness a worker runs under (SPEC.md §5): `agy` over ACP stdio, or headless `claude -p`.
@@ -43,16 +43,17 @@ pub fn driver_argv(kind: DriverKind, move prompt: str, move mcp_config: str) -> 
 }
 
 /// Validates a lease and returns it. Rejects an invalid slot id, a non-empty `owned_file` that is
-/// not a safe relative path with a `.blood`, `.json`, `.toml` or `.md` extension, and empty paths.
+/// not a safe `film/`-prefixed relative path with a `.blood`, `.json`, `.toml` or `.md` extension,
+/// and empty paths.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn open_driver(move kind: DriverKind, move slot_id: str, move owned_file: str, move film_dir: str, move cas_dir: str) -> Result<AgentDriver, str> {
     if !bdd.board.valid_slot_id(slot_id) {
         return .Err("invalid slot id for driver lease")
     }
     if owned_file.len() > 0 && !owned_file_ok(owned_file) {
-        return .Err("owned_file must be a relative .blood, .json, .toml or .md path")
+        return .Err("owned_file must be a film/-prefixed relative .blood, .json, .toml or .md path")
     }
-    if film_dir.len() == 0 || cas_dir.len() == 0 {
+    if film_dir.len() == 0 || cas_dir.len() == 0 || has_ctrl_byte(film_dir) || has_ctrl_byte(cas_dir) {
         return .Err("film and CAS directories are required")
     }
     .Ok(AgentDriver { kind: kind, slot_id: slot_id, owned_file: owned_file, film_dir: film_dir, cas_dir: cas_dir })
@@ -69,11 +70,36 @@ pub fn guard_begin(move d: AgentDriver) -> Result<bdd.board.Snapshot, str> needs
 /// every out-of-scope file is restored from CAS. Returns `Accepted` only for a clean run.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
 pub fn guard_end(move d: AgentDriver, snap: bdd.board.Snapshot) -> GuardVerdict needs { std.sys.Fs } {
-    let report = bdd.board.confine(d.film_dir, snap, d.owned_file)
+    let .Some(rel) = owned_rel_in_film(d.owned_file) else {
+        let _ = bdd.board.confine(d.film_dir, snap, "")
+        return .Bounced { slot_id: d.slot_id }
+    }
+    let report = bdd.board.confine(d.film_dir, snap, rel)
     if bdd.board.is_clean(report) {
         return .Accepted
     }
     .Bounced { slot_id: d.slot_id }
+}
+
+/// True when `rel` is a valid `film/`-prefixed relative path (no `..`, no absolute prefix) with a
+/// permitted extension (SPEC.md §4.1, §6).
+pub fn owned_file_ok(rel: str) -> bool {
+    if !rel.starts_with("film/") || !bdd.board.valid_rel_path(rel) {
+        return false
+    }
+    rel.ends_with(".blood") || rel.ends_with(".json") || rel.ends_with(".toml") || rel.ends_with(".md")
+}
+
+/// Converts a canonical lease `owned_file` (`""` or `"film/<path>"`) to the path relative to
+/// `film_dir` expected by `bdd.board.confine`. Fails closed with `.None` on any non-canonical value.
+pub fn owned_rel_in_film(owned_file: str) -> Option<str> {
+    if owned_file.len() == 0 {
+        return .Some("")
+    }
+    if !owned_file_ok(owned_file) {
+        return .None
+    }
+    .Some(owned_file[5..owned_file.len()].clone())
 }
 
 /// argv for `agy acp`: the ACP v1 stdio server (SPEC §5.1).
@@ -103,13 +129,4 @@ priv fn claude_argv(move prompt: str, move mcp_config: str) -> Vec<str> {
     argv.push("--allowedTools")
     argv.push("Read,Edit,Write,Bash,mcp__bdd_whiteboard__*")
     argv
-}
-
-/// True when `rel` is a valid relative path (no `..`, no absolute prefix) with a permitted extension.
-// bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
-priv fn owned_file_ok(rel: str) -> bool {
-    if !bdd.board.valid_rel_path(rel) {
-        return false
-    }
-    rel.ends_with(".blood") || rel.ends_with(".json") || rel.ends_with(".toml") || rel.ends_with(".md")
 }
