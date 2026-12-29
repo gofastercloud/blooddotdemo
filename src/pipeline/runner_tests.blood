@@ -1,0 +1,394 @@
+/// Deterministic unit tests for `bdd preview`, `bdd render`, streaming SHA-256, safe output
+/// truncation and stale-still cleanup (SPEC.md §9.3, §9.4, ADR-002).
+///
+/// Every `test` block carries direct top-level assertions and uses zero wall-clock sleeps.
+namespace bdd.pipeline
+
+priv fn mk_shots() -> Vec<ShotFrameSpec> {
+    let out = Vec.new()
+    out.push(ShotFrameSpec { shot_id: "S01", mid_frame: 30, hero_frame: 90, is_3d: true })
+    out.push(ShotFrameSpec { shot_id: "S02", mid_frame: 150, hero_frame: 210, is_3d: false })
+    out
+}
+
+priv fn mk_script(path: str, body: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    ensure_dir(parent_dir_of(path))?
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(body))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", path.clone()]))?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create script ${path}"),
+    }
+}
+
+priv fn mk_has_env(env: Option<Vec<str>>, expected: str) -> bool {
+    match env {
+        .Some(entries) => entries.contains(expected),
+        .None => false,
+    }
+}
+
+priv fn mk_byte_vec(len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        b.push_byte(((i * 31 + 17) % 251).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "runner path, slug, size and frame token validators enforce safety rules" {
+    assert bin_path_for_slug("wasmshark_demo") is .Ok(".bdd/bin/wasmshark_demo")
+    assert bin_path_for_slug("../evil") is .Err(_)
+    assert bin_path_for_slug("-bad") is .Err(_)
+    assert valid_safe_arg("dist/demo.mp4")
+    assert !valid_safe_arg("-flag")
+    assert !valid_safe_arg("")
+    assert valid_output_path("dist/demo.mp4")
+    assert !valid_output_path("../escape.mp4")
+    assert parse_size_px("640x360") is .Ok((640, 360))
+    assert parse_size_px("0x360") is .Err(_)
+    assert parse_size_px("640") is .Err(_)
+    assert valid_frame_token("f120")
+    assert valid_frame_token("0")
+    assert !valid_frame_token("ff1")
+    assert !valid_frame_token("")
+}
+
+test "merge_env_overrides replaces duplicate keys and drops malformed entries" {
+    let base: Vec<(str, str)> = [("PATH", "/usr/bin"), ("BLOODSHOT_SPP", "16"), ("BAD=KEY", "x"), ("", "y")]
+    let ovr: Vec<(str, str)> = [("BLOODSHOT_SPP", "8"), ("BLOODSHOT_DENOISE", "oidn")]
+    let merged = merge_env_overrides(base, ovr)
+    assert merged.len() == 3
+    assert merged.contains("PATH=/usr/bin")
+    assert merged.contains("BLOODSHOT_SPP=8")
+    assert merged.contains("BLOODSHOT_DENOISE=oidn")
+    assert !merged.contains("BLOODSHOT_SPP=16")
+}
+
+test "regression: append_bounded returns updated bytes and truncated flag across calls" {
+    let b0 = std.bytes.Bytes.new()
+    let r1 = append_bounded(move b0, std.bytes.of_str("abcdef"), 8, false)
+    let r2 = append_bounded(move r1.bytes, std.bytes.of_str("ghijkl"), 8, r1.truncated)
+    let r3 = append_bounded(move r2.bytes, std.bytes.of_str("mn"), 8, r2.truncated)
+    assert !r1.truncated
+    assert r2.truncated
+    assert r3.truncated
+    assert r3.bytes.len() == 8
+    assert bdd.board.bytes_to_capped_str(r3.bytes.view_of(), 8) == "abcdefgh"
+}
+
+test "regression: sha256_file_required streaming hash matches single-shot sha256 over multi-chunk file" {
+    let ok = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-stream-hash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let small = "${dir.path()}/small.bin"
+        let big = "${dir.path()}/multi_chunk.bin"
+        let empty = "${dir.path()}/empty.bin"
+        let link = "${dir.path()}/link.bin"
+        let data_big = mk_byte_vec(1200000)
+        std.sys.Fs.write_atomic(empty, std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic(small, std.bytes.of_str("hello metalrt"))?
+        std.sys.Fs.write_atomic(big, data_big.clone())?
+        std.sys.Fs.symlink(small, link)?
+        let h_empty = sha256_file_required(empty)
+        let h_small = sha256_file_required(small)
+        let h_big = sha256_file_required(big)
+        let h_link = sha256_file_required(link)
+        let want_empty = bdd.board.sha256_hex(std.bytes.of_str(""))
+        let want_small = bdd.board.sha256_hex(std.bytes.of_str("hello metalrt"))
+        let want_big = bdd.board.sha256_hex(data_big)
+        h_empty == want_empty && h_small == want_small && h_big == want_big && h_link is .Err(_)
+    }
+    assert ok
+}
+
+test "regression: runner_run_checked allows exit-0 output larger than 64 KiB when allow_truncated is true" {
+    let res = provide { std.sys.Host } {
+        let cmd = runner_cmd(".", "/bin/sh", ["-c", "awk 'BEGIN{for(i=0;i<81920;i++) printf \"x\"}'"], .None, 10000000000)
+        runner_run_checked(cmd, "verbose-ok", RUNNER_MAX_OUTPUT_BYTES, true)
+    }
+    let strict_res = provide { std.sys.Host } {
+        let cmd = runner_cmd(".", "/bin/sh", ["-c", "awk 'BEGIN{for(i=0;i<81920;i++) printf \"x\"}'"], .None, 10000000000)
+        runner_run_checked(cmd, "verbose-strict", RUNNER_MAX_OUTPUT_BYTES, false)
+    }
+    assert res is .Ok(RunCapture { output: _, truncated: true })
+    assert strict_res is .Err(_)
+}
+
+test "runner_run_checked fails closed on non-zero exit code" {
+    let res = provide { std.sys.Host } {
+        let cmd = runner_cmd(".", "/bin/sh", ["-c", "echo boom >&2; exit 7"], .None, 10000000000)
+        runner_run_checked(cmd, "failing-cmd", RUNNER_MAX_OUTPUT_BYTES, true)
+    }
+    assert res is .Err(_)
+}
+
+test "runner_run_inherit propagates exit code zero and rejects non-zero" {
+    let ok_res = provide { std.sys.Host } {
+        runner_run_inherit(runner_cmd(".", "/bin/sh", ["-c", "exit 0"], .None, 10000000000), "inherit-ok")
+    }
+    let fail_res = provide { std.sys.Host } {
+        runner_run_inherit(runner_cmd(".", "/bin/sh", ["-c", "exit 3"], .None, 10000000000), "inherit-fail")
+    }
+    assert ok_res is .Ok(_)
+    assert fail_res is .Err(_)
+}
+
+test "regression: push_json_entry returns updated out and first preserving commas" {
+    let acc0 = JsonObjBuf { out: "{", first: true }
+    let acc1 = push_json_entry(acc0, "exposure", "0.25")
+    let acc2 = push_json_entry(acc1, "grain", "false")
+    let acc3 = push_json_entry(acc2, "title", "Hero")
+    let final_json = acc3.out
+    final_json.push("}")
+    assert acc0.first
+    assert !acc1.first
+    assert !acc3.first
+    assert final_json == "{\"exposure\":0.25,\"grain\":false,\"title\":\"Hero\"}"
+}
+
+test "regression: merge_sets_into_params_json returns non-empty valid JSON with all entries" {
+    let existing = "{\"exposure\":0.1,\"fov\":35}"
+    let sets: Vec<str> = ["exposure=0.4", "grain=false", "label=Launch"]
+    let merged = merge_sets_into_params_json(existing, sets)
+    let ok = match merged {
+        .Ok(text) => {
+            let parsed = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+            parsed.is_object()
+                && text.len() > 10
+                && text.contains("\"exposure\":0.4")
+                && text.contains("\"fov\":35")
+                && text.contains("\"grain\":false")
+                && text.contains("\"label\":\"Launch\"")
+        }
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+test "preview mode parsing, shot filtering and command builders use low-SPP defaults" {
+    let cfg = default_preview_config("/proj", "demo_one")
+    cfg.shots = mk_shots()
+    cfg.shot = "S01"
+    cfg.sets = ["exposure=0.2"]
+    let mode_ok = parse_preview_mode("interactive") is .Ok(.Interactive)
+        && parse_preview_mode("keyframes") is .Ok(.Keyframes)
+        && parse_preview_mode("draft") is .Ok(.Draft)
+        && parse_preview_mode("sheet") is .Ok(.Sheet)
+        && parse_preview_mode("nope") is .Err(_)
+    let kf = preview_keyframes_cmd(cfg, "/proj/.bdd/stills", "/proj/.bdd/params.override.json", [("PATH", "/usr/bin")])
+    let kf_ok = match kf {
+        .Ok(c) => c.program == ".bdd/bin/demo_one"
+            && c.args.contains("--stills")
+            && c.args.contains("f30,f90")
+            && !c.args.contains("f150,f210")
+            && c.args.contains("--size")
+            && c.args.contains("640x360")
+            && c.args.contains("--scale")
+            && c.args.contains("1")
+            && c.args.contains("--params-json")
+            && c.args.contains("--set")
+            && mk_has_env(c.env, "BLOODSHOT_SPP=8"),
+        .Err(_) => false,
+    }
+    let ic = preview_interactive_cmd(cfg, "", [])
+    let dc = preview_draft_cmd(cfg, "", [])
+    let oc = open_artifact_cmd("/proj", "/proj/.bdd/preview-draft.mp4")
+    let missing = select_preview_shots(mk_shots(), "S99")
+    assert mode_ok
+    assert kf_ok
+    assert ic is .Ok(_)
+    assert dc is .Ok(_)
+    assert oc.program == "open"
+    assert missing is .Err(_)
+}
+
+test "regression: clear_stale_stills_dir removes stale stills and old contact_sheet.png" {
+    let ok = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-stale-stills")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let stills_dir = "${dir.path()}/${STILLS_DIR}"
+        let sheet_path = "${dir.path()}/${CONTACT_SHEET_PATH}"
+        let made = ensure_dir(stills_dir) is .Ok(_)
+        std.sys.Fs.write_atomic("${stills_dir}/S01_f30.png", std.bytes.of_str("old1"))?
+        std.sys.Fs.write_atomic("${stills_dir}/S02_f150.png", std.bytes.of_str("old2"))?
+        std.sys.Fs.write_atomic(sheet_path, std.bytes.of_str("oldsheet"))?
+        let cleared = clear_stale_stills_dir(stills_dir, sheet_path) is .Ok(_)
+        let sheet_gone = !(std.sys.Fs.exists(sheet_path) catch { _ => true })
+        let dir_exists = std.sys.Fs.exists(stills_dir) catch { _ => false }
+        let remaining = std.sys.Fs.list(stills_dir)?
+        made && cleared && sheet_gone && dir_exists && remaining.len() == 0
+    }
+    assert ok
+}
+
+test "persist_preview_params writes merged JSON atomically to params.override.json" {
+    let ok = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-save-params")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r1 = persist_preview_params(dir.path(), ["exposure=0.2", "dof_stop=2.8"])
+        let r2 = persist_preview_params(dir.path(), ["exposure=0.5", "tag=final"])
+        match (r1, r2) {
+            (.Ok(p1), .Ok(p2)) => {
+                let text = std.sys.Fs.read_text(p2)?
+                p1 == p2
+                    && text.contains("\"exposure\":0.5")
+                    && text.contains("\"dof_stop\":2.8")
+                    && text.contains("\"tag\":\"final\"")
+            }
+            _ => false,
+        }
+    }
+    assert ok
+}
+
+test "render preset, denoise, validation and command builders wire MetalRT and OIDN flags" {
+    let cfg = default_render_config("/proj", "demo_one", "")
+    cfg.to_frame = 1800
+    cfg.to_given = true
+    let bad_order = default_render_config("/proj", "demo_one", "dist/out.mp4")
+    bad_order.from_frame = 200
+    bad_order.to_frame = 100
+    bad_order.to_given = true
+    let cmd = render_cmd(cfg, "/proj/.bdd/params.override.json", [("PATH", "/usr/bin")])
+    let cmd_ok = match cmd {
+        .Ok(c) => c.program == ".bdd/bin/demo_one"
+            && c.args.contains("--render")
+            && c.args.contains("--preset")
+            && c.args.contains("print")
+            && c.args.contains("--deep")
+            && c.args.contains("--agx")
+            && c.args.contains("f0")
+            && c.args.contains("f1800")
+            && mk_has_env(c.env, "BLOODSHOT_SPP=64")
+            && mk_has_env(c.env, "BLOODSHOT_DENOISE=oidn")
+            && mk_has_env(c.env, "BLOODSHOT_GPU_INFO=1"),
+        .Err(_) => false,
+    }
+    assert parse_render_preset("prores") is .Ok(.Prores)
+    assert preset_extension(.Prores) == "mov"
+    assert preset_extension(.Print) == "mp4"
+    assert parse_denoise_backend("oidn") is .Ok(.Oidn)
+    assert default_render_output("demo_one", .Prores) is .Ok("dist/demo_one.mov")
+    assert validate_render_config(bad_order) is .Err(_)
+    assert cmd_ok
+}
+
+test "parse_and_check_qa enforces flash, loudness, true peak and clip thresholds" {
+    let cfg = default_render_config("/proj", "demo_one", "dist/demo_one.mp4")
+    let good = parse_and_check_qa("{\"flashes_per_s\":1.5,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":0}", cfg)
+    let flash_bad = parse_and_check_qa("{\"flashes_per_s\":2.5,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":0}", cfg)
+    let lufs_bad = parse_and_check_qa("{\"flashes_per_s\":1.0,\"integrated_lufs\":-9.0,\"true_peak_db\":-1.6,\"clipped_samples\":0}", cfg)
+    let peak_bad = parse_and_check_qa("{\"flashes_per_s\":1.0,\"integrated_lufs\":-16.5,\"true_peak_db\":-0.2,\"clipped_samples\":0}", cfg)
+    let clip_bad = parse_and_check_qa("{\"flashes_per_s\":1.0,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":3}", cfg)
+    let malformed = parse_and_check_qa("not-json", cfg)
+    let missing = parse_and_check_qa("{\"flashes_per_s\":1.0}", cfg)
+    assert good is .Ok(QaReport { ok: true, flashes_per_s: _, integrated_lufs: _, true_peak_db: _, clipped_samples: 0, failures: _ })
+    assert flash_bad is .Ok(QaReport { ok: false, flashes_per_s: _, integrated_lufs: _, true_peak_db: _, clipped_samples: _, failures: _ })
+    assert lufs_bad is .Ok(QaReport { ok: false, flashes_per_s: _, integrated_lufs: _, true_peak_db: _, clipped_samples: _, failures: _ })
+    assert peak_bad is .Ok(QaReport { ok: false, flashes_per_s: _, integrated_lufs: _, true_peak_db: _, clipped_samples: _, failures: _ })
+    assert clip_bad is .Ok(QaReport { ok: false, flashes_per_s: _, integrated_lufs: _, true_peak_db: _, clipped_samples: _, failures: _ })
+    assert malformed is .Err(_)
+    assert missing is .Err(_)
+}
+
+test "encode_render_receipt_json serialises valid JSON with digests, QA and gpu info" {
+    let qa = QaReport { ok: true, flashes_per_s: 1.0, integrated_lufs: -16.5, true_peak_db: -1.6, clipped_samples: 0, failures: Vec.new() }
+    let cas: Vec<CasDigest> = Vec.new()
+    cas.push(CasDigest { rel_path: ".bdd/cas/abc.mov", sha256: "deadbeef" })
+    let r = RenderReceipt {
+        demo_slug: "demo_one",
+        output_path: "dist/demo_one.mp4",
+        output_sha256: "1111",
+        binary_sha256: "2222",
+        params_override_sha256: "",
+        preset: "print",
+        spp: 64,
+        bounces: 8,
+        denoise: "oidn",
+        gpu_info: extract_gpu_info("init\nBLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120\n"),
+        qa: qa,
+        cas_digests: cas,
+        output_truncated: true,
+    }
+    let json = encode_render_receipt_json(r)
+    let parsed = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+    assert parsed.is_object()
+    assert json.contains("\"output_truncated\":true")
+    assert json.contains("\"BLOODSHOT_GPU_INFO apple_m4_max gpu_ms=120\"")
+    assert json.contains("\".bdd/cas/abc.mov\"")
+}
+
+test "run_preview executes draft and sheet modes without leaving stale frames" {
+    let ok = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-preview-run")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let fake_bin = "${project}/${BIN_DIR}/demo_one"
+        let fake_bs = "${project}/${BLOODSHOT_SCRIPT}"
+        let stills_dir = "${project}/${STILLS_DIR}"
+        let sheet_path = "${project}/${CONTACT_SHEET_PATH}"
+        let b_ok = mk_script(fake_bin, "#!/bin/sh\nif [ \"$1\" = \"--draft\" ]; then mkdir -p .bdd && printf 'draft' > .bdd/preview-draft.mp4; else echo 'preview-ok'; printf 'new' > \"$2/S01_f30.png\"; fi\n") is .Ok(_)
+        let s_ok = mk_script(fake_bs, "#!/bin/sh\nprintf 'sheet' > \"$3\"\n") is .Ok(_)
+        let d_ok = ensure_dir(stills_dir) is .Ok(_)
+        std.sys.Fs.write_atomic("${stills_dir}/stale.png", std.bytes.of_str("stale"))?
+        std.sys.Fs.write_atomic(sheet_path, std.bytes.of_str("old"))?
+        let sheet_cfg = default_preview_config(project, "demo_one")
+        sheet_cfg.mode = PreviewMode.Sheet
+        sheet_cfg.shot = "S01"
+        sheet_cfg.shots = mk_shots()
+        sheet_cfg.sets = ["exposure=0.3"]
+        sheet_cfg.save_params = true
+        let sheet_res = run_preview(sheet_cfg, false)
+        let stale_gone = !(std.sys.Fs.exists("${stills_dir}/stale.png") catch { _ => true })
+        let draft_cfg = default_preview_config(project, "demo_one")
+        draft_cfg.mode = PreviewMode.Draft
+        let draft_res = run_preview(draft_cfg, false)
+        match (sheet_res, draft_res) {
+            (.Ok(sr), .Ok(dr)) => b_ok && s_ok && d_ok && stale_gone
+                && sr.output_path == sheet_path
+                && sr.output_log.contains("preview-ok")
+                && dr.output_path == "${project}/${DRAFT_MP4_PATH}",
+            _ => false,
+        }
+    }
+    assert ok
+}
+
+test "run_render succeeds with >64 KiB exit-0 log, hashes deliverable and writes receipt" {
+    let ok = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-render-ok")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let fake_bin = "${project}/${BIN_DIR}/demo_one"
+        let fake_qa = "${project}/${BLOODSHOT_SCRIPT}"
+        let b_ok = mk_script(fake_bin, "#!/bin/sh\necho 'BLOODSHOT_GPU_INFO metal_test'\nawk 'BEGIN{for(i=0;i<70000;i++) printf \"p\"}'\nprintf 'fake-mp4-bytes' > dist/demo_one.mp4\n") is .Ok(_)
+        let q_ok = mk_script(fake_qa, "#!/bin/sh\nprintf '{\"flashes_per_s\":1.0,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":0}'\n") is .Ok(_)
+        let cfg = default_render_config(project, "demo_one", "dist/demo_one.mp4")
+        match run_render(cfg) {
+            .Ok(receipt) => {
+                let receipt_exists = std.sys.Fs.exists("${project}/${RENDER_RECEIPT_PATH}")?
+                let want_out = sha256_file_required("${project}/dist/demo_one.mp4")
+                b_ok && q_ok && receipt_exists && receipt.output_truncated && want_out == Result.Ok(receipt.output_sha256)
+            }
+            .Err(_) => false,
+        }
+    }
+    assert ok
+}
+
+test "run_render fails closed when post-render QA gate rejects output" {
+    let blocked = provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("runner-render-qa-fail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let b_ok = mk_script("${project}/${BIN_DIR}/demo_one", "#!/bin/sh\nprintf 'mp4' > dist/demo_one.mp4\n") is .Ok(_)
+        let q_ok = mk_script("${project}/${BLOODSHOT_SCRIPT}", "#!/bin/sh\nprintf '{\"flashes_per_s\":4.0,\"integrated_lufs\":-16.5,\"true_peak_db\":-1.6,\"clipped_samples\":0}'\n") is .Ok(_)
+        let cfg = default_render_config(project, "demo_one", "dist/demo_one.mp4")
+        let res = run_render(cfg)
+        let no_receipt = !(std.sys.Fs.exists("${project}/${RENDER_RECEIPT_PATH}") catch { _ => true })
+        b_ok && q_ok && res is .Err(_) && no_receipt
+    }
+    assert blocked
+}

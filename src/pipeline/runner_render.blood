@@ -1,0 +1,341 @@
+/// `bdd render` MetalRT + OIDN 2.5.1 + 16-bit deep AgX + AVAssetWriter launcher, mandatory
+/// `bloodshot qa` gate, and `.bdd/render-receipt.json` writer (SPEC.md §9.4).
+///
+/// Renders use streaming output capture so verbose exit-0 progress logs past 64 KiB never fail
+/// the render, and streaming chunked SHA-256 so deliverables larger than 256 MiB hash cleanly.
+namespace bdd.pipeline
+
+/// Delivery presets supported by `bdd render --preset`.
+pub enum RenderPreset { Print, Master, SocialX, Prores }
+/// Denoising backends supported by `bdd render --denoise`.
+pub enum DenoiseBackend { Oidn, Builtin }
+
+/// Defaults for SPEC.md §9.4 rendering and mandatory post-render QA thresholds.
+pub const DEFAULT_RENDER_SPP: u64 = 64
+pub const DEFAULT_RENDER_BOUNCES: u64 = 8
+pub const DEFAULT_LUFS_MIN: f64 = -24.0
+pub const DEFAULT_LUFS_MAX: f64 = -12.0
+pub const DEFAULT_TRUE_PEAK_MAX_DB: f64 = -1.0
+pub const DEFAULT_FLASH_HZ_MAX: f64 = 2.0
+pub const HARD_FLASH_HZ_CEILING: f64 = 3.0
+
+/// Configuration for one `bdd render` invocation.
+pub struct RenderConfig {
+    pub project_dir: str
+    pub demo_slug: str
+    pub output_path: str
+    pub preset: RenderPreset
+    pub spp: u64
+    pub bounces: u64
+    pub denoise: DenoiseBackend
+    pub from_frame: u64
+    pub to_frame: u64
+    pub to_given: bool
+    pub lufs_min: f64
+    pub lufs_max: f64
+    pub true_peak_max_db: f64
+    pub flash_hz_max: f64
+}
+
+/// Parsed and threshold-checked result of `./scripts/bloodshot qa <output> --json`.
+pub struct QaReport {
+    pub ok: bool
+    pub flashes_per_s: f64
+    pub integrated_lufs: f64
+    pub true_peak_db: f64
+    pub clipped_samples: u64
+    pub failures: Vec<str>
+}
+
+/// SHA-256 digest of a single file inside `.bdd/cas/`.
+pub struct CasDigest { pub rel_path: str, pub sha256: str }
+
+/// Receipt written atomically to `.bdd/render-receipt.json` after QA passes.
+pub struct RenderReceipt {
+    pub demo_slug: str
+    pub output_path: str
+    pub output_sha256: str
+    pub binary_sha256: str
+    pub params_override_sha256: str
+    pub preset: str
+    pub spp: u64
+    pub bounces: u64
+    pub denoise: str
+    pub gpu_info: str
+    pub qa: QaReport
+    pub cas_digests: Vec<CasDigest>
+    pub output_truncated: bool
+}
+
+/// Parses a `bdd render --preset` name.
+pub fn parse_render_preset(name: str) -> Result<RenderPreset, str> {
+    if name == "print" { return .Ok(.Print) }
+    if name == "master" { return .Ok(.Master) }
+    if name == "social-x" { return .Ok(.SocialX) }
+    if name == "prores" { return .Ok(.Prores) }
+    .Err("unknown render preset '${name}': expected print, master, social-x or prores")
+}
+
+/// Canonical CLI label for a `RenderPreset`.
+pub fn preset_label(preset: RenderPreset) -> str {
+    match preset { .Print => "print", .Master => "master", .SocialX => "social-x", .Prores => "prores" }
+}
+
+/// Container extension for `preset` (`mov` for ProRes 4444, `mp4` for H.264/HEVC presets).
+pub fn preset_extension(preset: RenderPreset) -> str {
+    match preset { .Prores => "mov", _ => "mp4" }
+}
+
+/// Parses a `bdd render --denoise` name.
+pub fn parse_denoise_backend(name: str) -> Result<DenoiseBackend, str> {
+    if name == "oidn" { return .Ok(.Oidn) }
+    if name == "builtin" { return .Ok(.Builtin) }
+    .Err("unknown denoise backend '${name}': expected oidn or builtin")
+}
+
+/// Canonical label for a `DenoiseBackend`.
+pub fn denoise_label(denoise: DenoiseBackend) -> str {
+    match denoise { .Oidn => "oidn", .Builtin => "builtin" }
+}
+
+/// Default deliverable path `dist/<demo_slug>.<ext>` for `preset`.
+pub fn default_render_output(demo_slug: str, preset: RenderPreset) -> Result<str, str> {
+    if !bdd.board.valid_slug(demo_slug) {
+        return .Err("invalid demo_slug for render output: ${demo_slug}")
+    }
+    .Ok("dist/${demo_slug}.${preset_extension(preset)}")
+}
+
+/// Returns a `RenderConfig` populated with SPEC.md §9.4 defaults (`--preset print`, OIDN 2.5.1).
+pub fn default_render_config(project_dir: str, demo_slug: str, output_path: str) -> RenderConfig {
+    let out = if output_path.len() > 0 { output_path.clone() } else { "dist/${demo_slug}.mp4" }
+    RenderConfig {
+        project_dir: project_dir.clone(),
+        demo_slug: demo_slug.clone(),
+        output_path: out,
+        preset: RenderPreset.Print,
+        spp: DEFAULT_RENDER_SPP,
+        bounces: DEFAULT_RENDER_BOUNCES,
+        denoise: DenoiseBackend.Oidn,
+        from_frame: 0,
+        to_frame: 0,
+        to_given: false,
+        lufs_min: DEFAULT_LUFS_MIN,
+        lufs_max: DEFAULT_LUFS_MAX,
+        true_peak_max_db: DEFAULT_TRUE_PEAK_MAX_DB,
+        flash_hz_max: DEFAULT_FLASH_HZ_MAX,
+    }
+}
+
+/// Validates render config bounds before spawning MetalRT.
+pub fn validate_render_config(cfg: RenderConfig) -> Result<(), str> {
+    if !bdd.board.valid_slug(cfg.demo_slug) {
+        return .Err("invalid demo_slug for render: ${cfg.demo_slug}")
+    }
+    if cfg.project_dir.len() == 0 || !valid_safe_arg(cfg.project_dir) {
+        return .Err("invalid project_dir for render")
+    }
+    if !valid_output_path(cfg.output_path) {
+        return .Err("invalid render output path: ${cfg.output_path}")
+    }
+    if cfg.spp == 0 || cfg.bounces == 0 {
+        return .Err("render --spp and --bounces must be positive")
+    }
+    if cfg.to_given && cfg.from_frame > cfg.to_frame {
+        return .Err("--from ${cfg.from_frame} cannot exceed --to ${cfg.to_frame}")
+    }
+    if cfg.lufs_min >= cfg.lufs_max {
+        return .Err("QA lufs_min must be strictly below lufs_max")
+    }
+    if cfg.flash_hz_max <= 0.0 || cfg.flash_hz_max > HARD_FLASH_HZ_CEILING {
+        return .Err("QA flash_hz_max must be in (0, ${HARD_FLASH_HZ_CEILING}]")
+    }
+    .Ok(())
+}
+
+/// Environment overrides required by MetalRT + OIDN 2.5.1 + GPU timing telemetry.
+pub fn render_env_overrides(cfg: RenderConfig) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("BLOODSHOT_SPP", "${cfg.spp}"))
+    env.push(("BLOODSHOT_BOUNCES", "${cfg.bounces}"))
+    env.push(("BLOODSHOT_DENOISE", denoise_label(cfg.denoise)))
+    env.push(("BLOODSHOT_GPU_INFO", "1"))
+    env
+}
+
+/// Builds the MetalRT final render command against `.bdd/bin/<slug>`.
+pub fn render_cmd(cfg: RenderConfig, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
+    let _ = validate_render_config(cfg)?
+    let bin = bin_path_for_slug(cfg.demo_slug)?
+    let args = Vec.new()
+    args.push("--render")
+    args.push(cfg.output_path.clone())
+    args.push("--preset")
+    args.push(preset_label(cfg.preset))
+    args.push("--spp")
+    args.push("${cfg.spp}")
+    args.push("--bounces")
+    args.push("${cfg.bounces}")
+    args.push("--deep")
+    args.push("--agx")
+    if params_path.len() > 0 {
+        args.push("--params-json")
+        args.push(params_path.clone())
+    }
+    if cfg.to_given {
+        args.push("--from")
+        args.push("f${cfg.from_frame}")
+        args.push("--to")
+        args.push("f${cfg.to_frame}")
+    }
+    let env = merge_env_overrides(base_env, render_env_overrides(cfg))
+    .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), RENDER_TIMEOUT_NS))
+}
+
+/// Builds the mandatory post-render `./scripts/bloodshot qa <output> --json` command.
+pub fn qa_cmd(project_dir: str, output_path: str) -> Result<std.sys.Command, str> {
+    if !valid_output_path(output_path) {
+        return .Err("invalid output path for QA gate: ${output_path}")
+    }
+    .Ok(runner_cmd(project_dir, BLOODSHOT_SCRIPT.clone(), ["qa", output_path.clone(), "--json"], .None, QA_TIMEOUT_NS))
+}
+
+/// Parses QA JSON and evaluates WCAG 2.3.1 flash, BS.1770-4 loudness, true peak and clip gates.
+pub fn parse_and_check_qa(json: str, cfg: RenderConfig) -> Result<QaReport, str> {
+    let obj = std.json.Value.parse(json) catch { _ => return .Err("qa output is not valid JSON") }
+    if !obj.is_object() {
+        return .Err("qa JSON must be an object")
+    }
+    let flashes = required_f64(obj, "flashes_per_s")?
+    let lufs = required_f64(obj, "integrated_lufs")?
+    let peak = required_f64(obj, "true_peak_db")?
+    let clips = required_u64(obj, "clipped_samples")?
+    let flash_cap = if cfg.flash_hz_max < HARD_FLASH_HZ_CEILING { cfg.flash_hz_max } else { HARD_FLASH_HZ_CEILING }
+    let failures: Vec<str> = Vec.new()
+    if flashes > flash_cap { failures.push("flashes_per_s ${flashes} exceeds ${flash_cap}") }
+    if lufs < cfg.lufs_min || lufs > cfg.lufs_max { failures.push("integrated_lufs ${lufs} outside [${cfg.lufs_min}, ${cfg.lufs_max}]") }
+    if peak > cfg.true_peak_max_db { failures.push("true_peak_db ${peak} exceeds ${cfg.true_peak_max_db}") }
+    if clips > 0 { failures.push("clipped_samples ${clips} must be 0") }
+    .Ok(QaReport { ok: failures.len() == 0, flashes_per_s: flashes, integrated_lufs: lufs, true_peak_db: peak, clipped_samples: clips, failures: failures })
+}
+
+/// Extracts the first GPU timing line emitted under `BLOODSHOT_GPU_INFO=1`, sanitised single-line.
+pub fn extract_gpu_info(log_text: str) -> str {
+    for line in log_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.contains("GPU_INFO") || trimmed.contains("MetalRT") || trimmed.contains("gpu_ms") {
+            return sanitise_detail(trimmed)
+        }
+    }
+    ""
+}
+
+/// Serialises a `RenderReceipt` as RFC 8259 JSON for `.bdd/render-receipt.json`.
+pub fn encode_render_receipt_json(r: RenderReceipt) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    push_str_kv(mut b, "demo_slug", r.demo_slug, true)
+    push_str_kv(mut b, "output_path", r.output_path, false)
+    push_str_kv(mut b, "output_sha256", r.output_sha256, false)
+    push_str_kv(mut b, "binary_sha256", r.binary_sha256, false)
+    push_str_kv(mut b, "params_override_sha256", r.params_override_sha256, false)
+    push_str_kv(mut b, "preset", r.preset, false)
+    b.push_str(",\"spp\":${r.spp},\"bounces\":${r.bounces}")
+    push_str_kv(mut b, "denoise", r.denoise, false)
+    push_str_kv(mut b, "gpu_info", r.gpu_info, false)
+    b.push_str(",\"output_truncated\":${if r.output_truncated { "true" } else { "false" }}")
+    b.push_str(",\"qa\":{\"ok\":${if r.qa.ok { "true" } else { "false" }},\"flashes_per_s\":${r.qa.flashes_per_s},\"integrated_lufs\":${r.qa.integrated_lufs},\"true_peak_db\":${r.qa.true_peak_db},\"clipped_samples\":${r.qa.clipped_samples}}")
+    b.push_str(",\"cas_digests\":[")
+    for i in 0..r.cas_digests.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str("{")
+        push_str_kv(mut b, "rel_path", r.cas_digests[i].rel_path, true)
+        push_str_kv(mut b, "sha256", r.cas_digests[i].sha256, false)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Streaming-hashes every regular file directly under `.bdd/cas/`. Missing directory yields empty.
+pub fn collect_cas_digests(project_dir: str) -> Result<Vec<CasDigest>, str> needs { std.sys.Fs } {
+    let cas_dir = "${project_dir}/${CAS_DIR}"
+    let entries = try {
+        std.sys.Fs.list(cas_dir)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(Vec.new()),
+        _ => return .Err("cannot list CAS directory: ${cas_dir}"),
+    }
+    let out: Vec<CasDigest> = Vec.new()
+    for e in entries {
+        let full = "${cas_dir}/${e.name}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if !(st.kind is .File) { continue }
+        out.push(CasDigest { rel_path: "${CAS_DIR}/${e.name}", sha256: sha256_file_required(full)? })
+    }
+    .Ok(out)
+}
+
+/// Runs MetalRT render, mandatory `bloodshot qa` gate, streaming SHA-256 digests and writes
+/// `.bdd/render-receipt.json` atomically only when QA passes.
+pub fn run_render(cfg: RenderConfig) -> Result<RenderReceipt, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = validate_render_config(cfg)?
+    ensure_dir("${cfg.project_dir}/.bdd")?
+    let abs_out = if cfg.output_path.starts_with("/") { cfg.output_path.clone() } else { "${cfg.project_dir}/${cfg.output_path}" }
+    ensure_dir(parent_dir_of(abs_out))?
+    let override_path = "${cfg.project_dir}/${PARAMS_OVERRIDE_PATH}"
+    let has_override = std.sys.Fs.exists(override_path) catch { _ => false }
+    let params_arg = if has_override { override_path.clone() } else { "" }
+    let cmd = render_cmd(cfg, params_arg, std.sys.Env.vars())?
+    let cap = runner_run_checked(cmd, "bloodshot render", RUNNER_MAX_OUTPUT_BYTES, true)?
+    let qa_cap = runner_run_checked(qa_cmd(cfg.project_dir, cfg.output_path)?, "bloodshot qa", RUNNER_MAX_OUTPUT_BYTES, false)?
+    let qa = parse_and_check_qa(qa_cap.output, cfg)?
+    if !qa.ok {
+        return .Err("post-render QA gate failed: ${qa.failures[0]}")
+    }
+    let bin_abs = "${cfg.project_dir}/${bin_path_for_slug(cfg.demo_slug)?}"
+    let ovr_sha = if has_override { sha256_file_required(override_path)? } else { "" }
+    let receipt = RenderReceipt {
+        demo_slug: cfg.demo_slug.clone(),
+        output_path: cfg.output_path.clone(),
+        output_sha256: sha256_file_required(abs_out)?,
+        binary_sha256: sha256_file_required(bin_abs)?,
+        params_override_sha256: ovr_sha,
+        preset: preset_label(cfg.preset),
+        spp: cfg.spp,
+        bounces: cfg.bounces,
+        denoise: denoise_label(cfg.denoise),
+        gpu_info: extract_gpu_info(cap.output),
+        qa: qa,
+        cas_digests: collect_cas_digests(cfg.project_dir)?,
+        output_truncated: cap.truncated,
+    }
+    let receipt_path = "${cfg.project_dir}/${RENDER_RECEIPT_PATH}"
+    try {
+        std.sys.Fs.write_atomic(receipt_path, std.bytes.of_str(encode_render_receipt_json(receipt)))?
+    } catch {
+        _ => return .Err("failed to write ${RENDER_RECEIPT_PATH}"),
+    }
+    .Ok(receipt)
+}
+
+priv fn required_f64(obj: std.json.Value, key: str) -> Result<f64, str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_f64() { .Some(n) => .Ok(n), .None => .Err("qa field '${key}' must be a number") },
+        .None => .Err("qa JSON missing required field '${key}'"),
+    }
+}
+
+priv fn required_u64(obj: std.json.Value, key: str) -> Result<u64, str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() { .Some(n) => .Ok(n), .None => .Err("qa field '${key}' must be a whole number") },
+        .None => .Err("qa JSON missing required field '${key}'"),
+    }
+}
+
+priv fn push_str_kv(mut buf: std.bytes.Bytes, key: str, val: str, first: bool) {
+    if !first { buf.push_str(",") }
+    std.json.push_str(mut buf, key)
+    buf.push_str(":")
+    std.json.push_str(mut buf, val)
+}

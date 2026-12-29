@@ -1,0 +1,357 @@
+/// Shared types, validation, streaming SHA-256 and bounded subprocess helpers for `bdd preview`
+/// and `bdd render` (SPEC.md §9.3, §9.4, ADR-002).
+///
+/// Pure builders accept environment snapshots and paths directly so unit tests never spawn or
+/// sleep. Rendered deliverables are hashed in 1 MiB streaming chunks (never capped at 256 MiB in
+/// RAM), and long-running preview/render subprocesses drain merged output safely past 64 KiB so
+/// successful exit-0 runs are never killed or rejected for verbose progress logs.
+namespace bdd.pipeline
+
+/// Relative path to the draft 960x540@30fps MP4 written by `bdd preview --mode draft`.
+pub const DRAFT_MP4_PATH: str = ".bdd/preview-draft.mp4"
+/// Relative path to the mandatory post-render receipt written by `bdd render`.
+pub const RENDER_RECEIPT_PATH: str = ".bdd/render-receipt.json"
+/// Relative path to the content-addressed asset store directory.
+pub const CAS_DIR: str = ".bdd/cas"
+/// Maximum bytes retained in memory from a subprocess log stream (64 KiB).
+pub const RUNNER_MAX_OUTPUT_BYTES: u64 = 65536
+/// Streaming chunk size used when hashing rendered deliverables (1 MiB).
+pub const HASH_CHUNK_BYTES: u64 = 1048576
+/// Subprocess timeouts in nanoseconds.
+pub const PREVIEW_TIMEOUT_NS: u64 = 600000000000
+pub const DRAFT_TIMEOUT_NS: u64 = 300000000000
+pub const RENDER_TIMEOUT_NS: u64 = 3600000000000
+pub const QA_TIMEOUT_NS: u64 = 120000000000
+/// Upper bound on drain loop iterations to guarantee termination.
+priv const MAX_DRAIN_STEPS: u64 = 1000000
+/// Fallback per-read timeout when a command specifies no overall budget (60 s).
+priv const DEFAULT_READ_TIMEOUT_NS: u64 = 60000000000
+/// Upper bound for validated CLI paths and argument values.
+priv const MAX_SAFE_ARG_BYTES: u64 = 4096
+
+/// Updated buffer and truncation flag returned by `append_bounded` (avoids by-value bool loss).
+pub struct BoundedAppendResult { pub bytes: std.bytes.Bytes, pub truncated: bool }
+
+/// Captured text and truncation flag from a subprocess run.
+pub struct RunCapture { pub output: str, pub truncated: bool }
+
+/// Relative path to the verified film binary `.bdd/bin/<demo_slug>` after slug validation.
+pub fn bin_path_for_slug(demo_slug: str) -> Result<str, str> {
+    if !bdd.board.valid_slug(demo_slug) {
+        return .Err("invalid demo_slug for runner: ${demo_slug}")
+    }
+    .Ok("${BIN_DIR}/${demo_slug}")
+}
+
+/// True when `val` is non-empty, bounded, has no control bytes and does not start with `-`.
+pub fn valid_safe_arg(val: str) -> bool {
+    if val.len() == 0 || val.len() > MAX_SAFE_ARG_BYTES || val.starts_with("-") {
+        return false
+    }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `path` is a safe output path: non-empty, no leading `-`, no control bytes, no `..`.
+pub fn valid_output_path(path: str) -> bool {
+    if !valid_safe_arg(path) || path.contains("\\") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a `WIDTHxHEIGHT` string into positive pixel dimensions.
+pub fn parse_size_px(size: str) -> Result<(u64, u64), str> {
+    let parts = size.split("x")
+    if parts.len() != 2 {
+        return .Err("invalid size '${size}': expected WIDTHxHEIGHT")
+    }
+    let w = std.num.parse_u64(parts[0]) catch { _ => return .Err("invalid size width in '${size}'") }
+    let h = std.num.parse_u64(parts[1]) catch { _ => return .Err("invalid size height in '${size}'") }
+    if w == 0 || h == 0 {
+        return .Err("size dimensions must be positive: '${size}'")
+    }
+    .Ok((w, h))
+}
+
+/// True when `frame_tok` is a whole frame number with optional single leading `f` (e.g. `f120`).
+pub fn valid_frame_token(frame_tok: str) -> bool {
+    let body = if frame_tok.starts_with("f") { frame_tok[1..frame_tok.len()].clone() } else { frame_tok.clone() }
+    if body.len() == 0 {
+        return false
+    }
+    let parsed = std.num.parse_u64(body) catch { _ => return false }
+    parsed >= 0
+}
+
+/// Builds a command running inside `cwd` with explicit `program`, `args`, `env` and timeout.
+pub fn runner_cmd(cwd: str, program: str, args: [str], env: Option<Vec<str>>, timeout_ns: u64) -> std.sys.Command {
+    let tail = Vec.with_capacity(args.len())
+    for a in args {
+        tail.push(a.clone())
+    }
+    std.sys.Command {
+        program: program.clone(),
+        args: tail,
+        cwd: cwd.clone(),
+        env: env.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ns,
+        raw_win_args: .None,
+    }
+}
+
+/// Merges `overrides` on top of `base` environment entries, replacing duplicate keys and
+/// dropping malformed entries containing empty keys, `=` inside keys, or NUL bytes.
+pub fn merge_env_overrides(base: [(str, str)], overrides: [(str, str)]) -> Vec<str> {
+    let out = Vec.with_capacity(base.len() + overrides.len())
+    for (k, v) in base {
+        if !valid_env_pair(k, v) || overrides_has_key(overrides, k) {
+            continue
+        }
+        out.push("${k}=${v}")
+    }
+    for (k, v) in overrides {
+        if valid_env_pair(k, v) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+/// Appends up to the remaining capacity of `max_bytes` from `chunk` into `buf`, returning both
+/// the updated buffer and the updated `truncated` flag.
+pub fn append_bounded(move buf: std.bytes.Bytes, chunk: [u8], max_bytes: u64, truncated: bool) -> BoundedAppendResult {
+    if buf.len() >= max_bytes {
+        let hit = truncated || chunk.len() > 0
+        return BoundedAppendResult { bytes: buf, truncated: hit }
+    }
+    let avail = max_bytes - buf.len()
+    if chunk.len() <= avail {
+        buf.push_bytes(chunk)
+        return BoundedAppendResult { bytes: buf, truncated: truncated }
+    }
+    buf.push_bytes(chunk[0..avail])
+    BoundedAppendResult { bytes: buf, truncated: true }
+}
+
+/// Encodes a 32-byte SHA-256 digest as 64 lowercase hexadecimal characters.
+pub fn digest_to_hex(digest: [u8; 32]) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        let v = byte.to_u64()
+        out.push_byte(hex_nibble(v >> 4))
+        out.push_byte(hex_nibble(v & 15))
+    }
+    let text = out.to_str() catch { _ => return .Err("sha256 hex encoding failed") }
+    .Ok(text)
+}
+
+priv fn hex_nibble(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+/// Computes the lowercase hex SHA-256 digest of a regular file using 1 MiB streaming chunks.
+/// Refuses symlinks and non-regular files, and supports deliverables larger than 256 MiB.
+pub fn sha256_file_required(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return .Err("file path is required for sha256")
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open regular file for sha256: ${path}"),
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("cannot stat file for sha256: ${path}")
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("refusing to hash non-regular file: ${path}")
+    }
+    let res = hash_fd_chunks(fd, path)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+/// Runs `cmd` with output capped at `max_bytes`. When `allow_truncated` is true, merges stderr
+/// into stdout and drains to EOF so verbose exit-0 runs past 64 KiB succeed without being killed.
+pub fn runner_run_checked(cmd: std.sys.Command, label: str, max_bytes: u64, allow_truncated: bool) -> Result<RunCapture, str> needs { std.sys.Clock, std.sys.Process } {
+    if !allow_truncated {
+        return run_strict_checked(cmd, label, max_bytes)
+    }
+    run_streaming_checked(cmd, label, max_bytes)
+}
+
+/// Runs an interactive command inheriting stdin/stdout/stderr so Metal scrubbers never truncate.
+pub fn runner_run_inherit(cmd: std.sys.Command, label: str) -> Result<(), str> needs { std.sys.Process } {
+    let run_cmd = std.sys.Command {
+        program: cmd.program.clone(),
+        args: cmd.args.clone(),
+        cwd: cmd.cwd.clone(),
+        env: cmd.env.clone(),
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: cmd.timeout_ns,
+        raw_win_args: cmd.raw_win_args.clone(),
+    }
+    let out = std.sys.Process.run_status(run_cmd) catch {
+        std.sys.IoError { kind: .TimedOut, path: _ } => return .Err("${label} timed out"),
+        _ => return .Err("cannot run ${label}"),
+    }
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 { .Ok(()) } else { .Err("${label} failed (exit ${code})") },
+        _ => .Err("${label} terminated by signal"),
+    }
+}
+
+/// Returns the parent directory of `path`, or `"."` when `path` has no directory separator.
+pub fn parent_dir_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1 {
+        return "."
+    }
+    let out = ""
+    for i in 0..(parts.len() - 1) {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i])
+    }
+    if out.len() == 0 { "/" } else { out }
+}
+
+priv fn hash_fd_chunks(fd: std.os.Fd, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let offset: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, offset, HASH_CHUNK_BYTES, mut chunk) catch {
+            _ => return .Err("failed reading file for sha256: ${path}"),
+        }
+        if n == 0 {
+            break
+        }
+        hasher.update(chunk.view_of())
+        offset += n
+    }
+    digest_to_hex(hasher.finish())
+}
+
+priv fn run_strict_checked(cmd: std.sys.Command, label: str, max_bytes: u64) -> Result<RunCapture, str> needs { std.sys.Process } {
+    let out = std.sys.run_bytes(cmd, max_bytes) catch {
+        std.sys.IoError { kind: .TimedOut, path: _ } => return .Err("${label} timed out"),
+        _ => return .Err("cannot run ${label}"),
+    }
+    if out.timed_out || out.truncated {
+        return .Err("${label} timed out or exceeded ${max_bytes} bytes")
+    }
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 {
+            .Ok(RunCapture { output: bdd.board.bytes_to_capped_str(out.stdout, max_bytes), truncated: false })
+        } else {
+            .Err("${label} failed (exit ${code}): ${bdd.board.bytes_to_capped_str(out.stderr, 512)}")
+        },
+        _ => .Err("${label} terminated by signal"),
+    }
+}
+
+priv fn run_streaming_checked(cmd: std.sys.Command, label: str, max_bytes: u64) -> Result<RunCapture, str> needs { std.sys.Clock, std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        _ => return .Err("cannot run ${label}"),
+    }
+    let budget = if cmd.timeout_ns > 0 { cmd.timeout_ns } else { DEFAULT_READ_TIMEOUT_NS }
+    let deadline_ns = std.sys.Clock.now() + budget
+    let kept = std.bytes.Bytes.new()
+    let truncated = false
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..MAX_DRAIN_STEPS {
+        let wait_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        if wait_ns == 0 {
+            std.sys.IoChild.abort(move child)
+            return .Err("${label} timed out")
+        }
+        chunk.clear()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                return .Err("${label} output read failed or timed out")
+            }
+        }
+        if n == 0 {
+            break
+        }
+        let next = append_bounded(move kept, chunk.view_of(), max_bytes, truncated)
+        kept = next.bytes
+        truncated = next.truncated
+    }
+    let exit_wait = remaining_ns(deadline_ns, std.sys.Clock.now())
+    let waited: Result<Option<std.sys.Exit>, str> = try {
+        Result.Ok(std.sys.IoChild.wait_within(mut child, exit_wait)?)
+    } catch {
+        _ => Result.Err("error waiting for ${label}"),
+    }
+    std.sys.IoChild.abort(move child)
+    let text = bdd.board.bytes_to_capped_str(kept.view_of(), max_bytes)
+    match waited {
+        .Ok(.Some(.Code { code })) => if code.to_u64() == 0 {
+            .Ok(RunCapture { output: text, truncated: truncated })
+        } else {
+            .Err("${label} failed (exit ${code}): ${text}")
+        },
+        .Ok(.Some(_)) => .Err("${label} terminated by signal"),
+        .Ok(.None) => .Err("${label} timed out"),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0 } else { deadline_ns - now_ns }
+}
+
+priv fn valid_env_pair(key: str, val: str) -> bool {
+    if key.len() == 0 || key.contains("=") {
+        return false
+    }
+    for i in 0..key.len() {
+        if key.byte(i) == 0 {
+            return false
+        }
+    }
+    for i in 0..val.len() {
+        if val.byte(i) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn overrides_has_key(overrides: [(str, str)], key: str) -> bool {
+    for (k, _) in overrides {
+        if k == key {
+            return true
+        }
+    }
+    false
+}

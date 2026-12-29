@@ -1,0 +1,344 @@
+/// `bdd preview` command builders and runtime (SPEC.md §9.3, ADR-002).
+///
+/// Supports four preview modes:
+///   - `interactive`: native Metal GPU scrubber (`.bdd/bin/<slug> --preview`)
+///   - `keyframes`: fast low-SPP per-shot stills (default `BLOODSHOT_SPP=8 --size 640x360 --scale 1`)
+///     plus contact sheet assembly before any slow MetalRT final render
+///   - `draft`: fast `960x540 @ 30fps` MP4 preview (`.bdd/preview-draft.mp4`)
+///   - `sheet`: clears stale stills/sheet, re-renders low-SPP keyframes with `--set` overrides and
+///     opens `.bdd/stills/contact_sheet.png` (persisting overrides when `--save-params` is set)
+namespace bdd.pipeline
+
+/// Preview execution modes accepted by `bdd preview --mode`.
+pub enum PreviewMode { Interactive, Keyframes, Draft, Sheet }
+
+/// Configuration for one `bdd preview` invocation.
+pub struct PreviewConfig {
+    pub project_dir: str
+    pub demo_slug: str
+    pub mode: PreviewMode
+    pub shot: str
+    pub spp: u64
+    pub size: str
+    pub sets: Vec<str>
+    pub save_params: bool
+    pub shots: Vec<ShotFrameSpec>
+}
+
+/// Outcome of one `bdd preview` run (without unused `params_saved` field).
+pub struct PreviewResult {
+    pub mode: PreviewMode
+    pub output_path: str
+    pub output_log: str
+    pub truncated: bool
+}
+
+/// Accumulator returned by `push_json_entry` so both updated `out` and `first` persist.
+pub struct JsonObjBuf { pub out: str, pub first: bool }
+
+/// Parses a `bdd preview --mode` string.
+pub fn parse_preview_mode(mode: str) -> Result<PreviewMode, str> {
+    if mode == "interactive" { return .Ok(.Interactive) }
+    if mode == "keyframes" { return .Ok(.Keyframes) }
+    if mode == "draft" { return .Ok(.Draft) }
+    if mode == "sheet" { return .Ok(.Sheet) }
+    .Err("unknown preview mode '${mode}': expected interactive, keyframes, draft or sheet")
+}
+
+/// Returns a `PreviewConfig` populated with ADR-002 low-SPP defaults (`spp=8`, `640x360`).
+pub fn default_preview_config(project_dir: str, demo_slug: str) -> PreviewConfig {
+    PreviewConfig {
+        project_dir: project_dir.clone(),
+        demo_slug: demo_slug.clone(),
+        mode: PreviewMode.Interactive,
+        shot: "",
+        spp: DEFAULT_STILL_SPP,
+        size: "${DEFAULT_STILL_WIDTH}x${DEFAULT_STILL_HEIGHT}",
+        sets: Vec.new(),
+        save_params: false,
+        shots: Vec.new(),
+    }
+}
+
+/// Validates slug, dimensions, SPP and `--set` pairs before launching any preview subprocess.
+pub fn validate_preview_config(cfg: PreviewConfig) -> Result<(), str> {
+    if !bdd.board.valid_slug(cfg.demo_slug) {
+        return .Err("invalid demo_slug for preview: ${cfg.demo_slug}")
+    }
+    if cfg.project_dir.len() == 0 || !valid_safe_arg(cfg.project_dir) {
+        return .Err("invalid project_dir for preview")
+    }
+    if cfg.spp == 0 {
+        return .Err("preview --spp must be positive")
+    }
+    let _ = parse_size_px(cfg.size)?
+    if cfg.shot.len() > 0 && !bdd.board.valid_slot_id(cfg.shot) {
+        return .Err("invalid --shot filter: ${cfg.shot}")
+    }
+    for entry in cfg.sets {
+        let _ = split_set_entry(entry)?
+    }
+    .Ok(())
+}
+
+/// Appends one `"key":<value>` entry to a JSON object buffer, returning BOTH the updated
+/// string and the updated `first` flag so commas and entries always persist.
+pub fn push_json_entry(acc: JsonObjBuf, key: str, raw_val: str) -> JsonObjBuf {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(acc.out)
+    if !acc.first {
+        buf.push_str(",")
+    }
+    std.json.push_str(mut buf, key)
+    buf.push_str(":")
+    buf.push_str(normalise_json_value(raw_val))
+    let updated = buf.to_str() catch { _ => acc.out.clone() }
+    JsonObjBuf { out: updated, first: false }
+}
+
+/// Merges `--set key=val` pairs onto `existing_json` (or `{}` when empty), keeping existing keys
+/// in order, overriding matching keys and appending new keys as valid RFC 8259 JSON.
+pub fn merge_sets_into_params_json(existing_json: str, sets: [str]) -> Result<str, str> {
+    let overrides: Vec<(str, str)> = Vec.with_capacity(sets.len())
+    for entry in sets {
+        overrides.push(split_set_entry(entry)?)
+    }
+    let trimmed = existing_json.trim()
+    let acc = JsonObjBuf { out: "{", first: true }
+    let written: Vec<str> = Vec.new()
+    if trimmed.len() > 0 {
+        let root = std.json.Value.parse(trimmed) catch {
+            _ => return .Err("existing params.override.json is not valid JSON"),
+        }
+        match root {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    let val = match find_override(overrides, k) {
+                        .Some(ov) => ov,
+                        .None => std.json.Value.encode(values[i].clone()),
+                    }
+                    acc = push_json_entry(acc, k, val)
+                    written.push(k)
+                }
+            }
+            _ => return .Err("existing params.override.json must be a JSON object"),
+        }
+    }
+    for (k, v) in overrides {
+        if !written.contains(k) {
+            acc = push_json_entry(acc, k, v)
+            written.push(k.clone())
+        }
+    }
+    acc.out.push("}")
+    let _ = validate_override_json(acc.out)?
+    .Ok(acc.out)
+}
+
+/// Filters `shots` to `shot_filter` when non-empty; fails closed if the requested shot is absent.
+pub fn select_preview_shots(shots: [ShotFrameSpec], shot_filter: str) -> Result<Vec<ShotFrameSpec>, str> {
+    if shots.len() == 0 {
+        return .Err("at least one shot is required for keyframe preview")
+    }
+    if shot_filter.len() == 0 {
+        let out = Vec.with_capacity(shots.len())
+        for s in shots {
+            out.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d })
+        }
+        return .Ok(out)
+    }
+    let filtered = Vec.new()
+    for s in shots {
+        if s.shot_id == shot_filter {
+            filtered.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d })
+        }
+    }
+    if filtered.len() == 0 {
+        return .Err("requested --shot '${shot_filter}' not found in shot list")
+    }
+    .Ok(filtered)
+}
+
+/// Environment variable overrides for `bdd preview` (`BLOODSHOT_SPP=<spp>`).
+pub fn preview_env_overrides(cfg: PreviewConfig) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("BLOODSHOT_SPP", "${cfg.spp}"))
+    env
+}
+
+/// Builds the interactive Metal scrubber command (`.bdd/bin/<slug> --preview ...`).
+pub fn preview_interactive_cmd(cfg: PreviewConfig, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
+    let bin = bin_path_for_slug(cfg.demo_slug)?
+    let args: Vec<str> = ["--preview"]
+    append_params_and_sets(mut args, params_path, cfg.sets)
+    let env = merge_env_overrides(base_env, preview_env_overrides(cfg))
+    .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), PREVIEW_TIMEOUT_NS))
+}
+
+/// Builds the fast low-SPP keyframe still command (`--stills <out> --at <frames> --size WxH --scale 1`).
+pub fn preview_keyframes_cmd(cfg: PreviewConfig, out_dir: str, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
+    let _ = validate_preview_config(cfg)?
+    let selected = select_preview_shots(cfg.shots, cfg.shot)?
+    let bin = bin_path_for_slug(cfg.demo_slug)?
+    let args = Vec.new()
+    args.push("--stills")
+    args.push(out_dir.clone())
+    args.push("--at")
+    args.push(format_frame_list(selected))
+    args.push("--size")
+    args.push(cfg.size.clone())
+    args.push("--scale")
+    args.push("1")
+    append_params_and_sets(mut args, params_path, cfg.sets)
+    args.push("--json")
+    let env = merge_env_overrides(base_env, preview_env_overrides(cfg))
+    .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), STILL_TIMEOUT_NS))
+}
+
+/// Builds the fast draft MP4 command (`960x540 @ 30fps`, 1 shutter tap, `0 deg` shutter).
+pub fn preview_draft_cmd(cfg: PreviewConfig, params_path: str, base_env: [(str, str)]) -> Result<std.sys.Command, str> {
+    let bin = bin_path_for_slug(cfg.demo_slug)?
+    let args: Vec<str> = ["--draft"]
+    append_params_and_sets(mut args, params_path, cfg.sets)
+    let env = merge_env_overrides(base_env, preview_env_overrides(cfg))
+    .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), DRAFT_TIMEOUT_NS))
+}
+
+/// Builds the macOS `open <artifact_path>` command for draft MP4s or contact sheets.
+pub fn open_artifact_cmd(project_dir: str, artifact_path: str) -> std.sys.Command {
+    runner_cmd(project_dir, "open", [artifact_path.clone()], .None, 30000000000)
+}
+
+/// Removes stale stills and any previous `contact_sheet.png` before invoking `bloodshot sheet`,
+/// ensuring narrower `--shot` runs never composite leftover frames from earlier wider runs.
+pub fn clear_stale_stills_dir(stills_dir: str, sheet_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    remove_if_exists(sheet_path)?
+    try {
+        std.sys.Fs.remove_tree(stills_dir)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => (),
+        _ => return .Err("cannot clear stale stills directory: ${stills_dir}"),
+    }
+    ensure_dir(stills_dir)
+}
+
+/// Merges `sets` into `.bdd/params.override.json` atomically and returns the written path.
+pub fn persist_preview_params(project_dir: str, sets: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let path = "${project_dir}/${PARAMS_OVERRIDE_PATH}"
+    ensure_dir("${project_dir}/.bdd")?
+    let existing = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => "",
+        _ => return .Err("cannot read existing ${PARAMS_OVERRIDE_PATH}"),
+    }
+    let merged = merge_sets_into_params_json(existing, sets)?
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(merged))?
+        .Ok(path)
+    } catch {
+        _ => .Err("cannot persist ${PARAMS_OVERRIDE_PATH}"),
+    }
+}
+
+/// Clears stale stills, renders low-SPP keyframes, and assembles `sheet_path`.
+pub fn render_keyframe_sheet(cfg: PreviewConfig, params_path: str, stills_dir: str, sheet_path: str) -> Result<PreviewResult, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    clear_stale_stills_dir(stills_dir, sheet_path)?
+    let base_env = std.sys.Env.vars()
+    let stills_c = preview_keyframes_cmd(cfg, stills_dir, params_path, base_env)?
+    let cap = runner_run_checked(stills_c, "preview keyframes", RUNNER_MAX_OUTPUT_BYTES, true)?
+    let _ = runner_run_checked(sheet_cmd(cfg.project_dir, stills_dir, sheet_path), "bloodshot sheet", RUNNER_MAX_OUTPUT_BYTES, true)?
+    .Ok(PreviewResult { mode: cfg.mode.clone(), output_path: sheet_path.clone(), output_log: cap.output, truncated: cap.truncated })
+}
+
+/// Executes `bdd preview` for the configured mode (interactive, keyframes, draft or sheet).
+pub fn run_preview(cfg: PreviewConfig, open_after: bool) -> Result<PreviewResult, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = validate_preview_config(cfg)?
+    let params_path = if cfg.save_params && cfg.sets.len() > 0 {
+        persist_preview_params(cfg.project_dir, cfg.sets)?
+    } else {
+        existing_override_path(cfg.project_dir)
+    }
+    let base_env = std.sys.Env.vars()
+    match cfg.mode {
+        .Interactive => {
+            let cmd = preview_interactive_cmd(cfg, params_path, base_env)?
+            runner_run_inherit(cmd, "preview interactive")?
+            .Ok(PreviewResult { mode: .Interactive, output_path: "", output_log: "", truncated: false })
+        }
+        .Draft => {
+            ensure_dir("${cfg.project_dir}/.bdd")?
+            let cmd = preview_draft_cmd(cfg, params_path, base_env)?
+            let cap = runner_run_checked(cmd, "preview draft", RUNNER_MAX_OUTPUT_BYTES, true)?
+            let draft_path = "${cfg.project_dir}/${DRAFT_MP4_PATH}"
+            if open_after {
+                let _ = runner_run_checked(open_artifact_cmd(cfg.project_dir, draft_path), "open draft", RUNNER_MAX_OUTPUT_BYTES, true)?
+            }
+            .Ok(PreviewResult { mode: .Draft, output_path: draft_path, output_log: cap.output, truncated: cap.truncated })
+        }
+        .Keyframes => render_keyframe_sheet(cfg, params_path, "${cfg.project_dir}/${STILLS_DIR}", "${cfg.project_dir}/${CONTACT_SHEET_PATH}"),
+        .Sheet => {
+            let res = render_keyframe_sheet(cfg, params_path, "${cfg.project_dir}/${STILLS_DIR}", "${cfg.project_dir}/${CONTACT_SHEET_PATH}")?
+            if open_after {
+                let _ = runner_run_checked(open_artifact_cmd(cfg.project_dir, res.output_path), "open sheet", RUNNER_MAX_OUTPUT_BYTES, true)?
+            }
+            .Ok(res)
+        }
+    }
+}
+
+priv fn split_set_entry(entry: str) -> Result<(str, str), str> {
+    if !entry.contains("=") || entry.starts_with("=") {
+        return .Err("--set needs key=value, got '${entry}'")
+    }
+    let parts = entry.splitn("=", 2)
+    let key = parts[0].trim()
+    if key.len() == 0 {
+        return .Err("--set key cannot be empty: '${entry}'")
+    }
+    .Ok((key, parts[1].clone()))
+}
+
+priv fn normalise_json_value(raw: str) -> str {
+    let trimmed = raw.trim()
+    let ok = try {
+        let _ = std.json.Value.parse(trimmed)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok {
+        return trimmed
+    }
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str(mut buf, raw)
+    buf.to_str() catch { _ => "\"\"" }
+}
+
+priv fn find_override(overrides: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in overrides {
+        if k == key {
+            found = .Some(v.clone())
+        }
+    }
+    found
+}
+
+priv fn append_params_and_sets(mut args: Vec<str>, params_path: str, sets: [str]) {
+    if params_path.len() > 0 {
+        args.push("--params-json")
+        args.push(params_path.clone())
+    }
+    for s in sets {
+        args.push("--set")
+        args.push(s.clone())
+    }
+}
+
+priv fn existing_override_path(project_dir: str) -> str needs { std.sys.Fs } {
+    let candidate = "${project_dir}/${PARAMS_OVERRIDE_PATH}"
+    let ok = std.sys.Fs.exists(candidate) catch { _ => false }
+    if ok { candidate } else { "" }
+}

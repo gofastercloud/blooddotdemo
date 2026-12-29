@@ -397,12 +397,12 @@ priv fn promote_or_cleanup(temp_path: str, final_path: str, result: Result<(), s
 }
 
 /// Creates `dir` and parents, converting IO failures to plain errors.
-priv fn ensure_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn ensure_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(dir)?; .Ok(()) } catch { _ => .Err("cannot create directory ${dir}") }
 }
 
 /// Removes `path` if present, succeeding on `.NotFound` and reporting other IO failures.
-priv fn remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
         .Ok(())
