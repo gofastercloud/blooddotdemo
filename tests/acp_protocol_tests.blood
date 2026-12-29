@@ -1,0 +1,198 @@
+/// Deterministic mock-transport tests for the `agy` ACP v1 JSON-RPC 2.0 stdio client (SPEC.md §5.1).
+///
+/// Exercises config validation, framing and bounded chunked line reading, the full
+/// `initialize` -> `session/new` -> `session/prompt` handshake, cooperative `session/request_permission`
+/// policy enforcement (reads, owned writes, `.bdd/tmp/`, allowlisted commands, and fail-closed denies),
+/// unknown request handling, and malformed frame rejection. Zero subprocesses and zero sleeps.
+/// Every test function contains direct top-level `assert(...)` calls.
+namespace bdd.harness
+
+priv fn acp_test_cfg(move owned: str) -> AcpConfig {
+    let skills = Vec.new()
+    skills.push(".agents/skills/bloodshot/SKILL.md")
+    AcpConfig {
+        work_dir: "/proj/.bdd/work",
+        project_dir: "/proj",
+        bdd_bin: "/usr/local/bin/bdd",
+        slot_id: "Geo",
+        owned_file: owned,
+        prompt: "build bevelled laptop mesh",
+        skill_refs: skills,
+    }
+}
+
+priv fn acp_perm_json(id: u64, kind: str, raw_input_json: str, locations_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-1\",\"toolCall\":{\"kind\":\"${kind}\",\"rawInput\":${raw_input_json},\"locations\":${locations_json}},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}}"
+}
+
+priv fn acp_perm_decision_tag(d: PermissionDecision) -> str {
+    match d {
+        .Allow { option_id } => "allow:${option_id}",
+        .Deny { option_id } => "deny:${option_id}",
+        .Cancel => "cancel",
+    }
+}
+
+priv fn acp_step_send_line(step: AcpStep) -> str {
+    match step {
+        .Send { line } => line.clone(),
+        _ => "",
+    }
+}
+
+test "validate_acp_config accepts valid config and rejects unsafe paths, slot, owned_file, and prompt" {
+    let ok = acp_test_cfg("film/geo.blood")
+    assert(validate_acp_config(ok) is .Ok(_))
+    let ro = acp_test_cfg("")
+    assert(validate_acp_config(ro) is .Ok(_))
+    let rel_work = acp_test_cfg("film/geo.blood")
+    rel_work.work_dir = "relative/work"
+    assert(validate_acp_config(rel_work) is .Err(_))
+    let trav = acp_test_cfg("film/geo.blood")
+    trav.project_dir = "/proj/../escape"
+    assert(validate_acp_config(trav) is .Err(_))
+    let bad_bin = acp_test_cfg("film/geo.blood")
+    bad_bin.bdd_bin = "/bin/bdd\n--evil"
+    assert(validate_acp_config(bad_bin) is .Err(_))
+    let bad_owned = acp_test_cfg("../evil.blood")
+    assert(validate_acp_config(bad_owned) is .Err(_))
+    let bad_ext = acp_test_cfg("film/run.sh")
+    assert(validate_acp_config(bad_ext) is .Err(_))
+    let empty_prompt = acp_test_cfg("film/geo.blood")
+    empty_prompt.prompt = ""
+    assert(validate_acp_config(empty_prompt) is .Err(_))
+    let bad_slot = acp_test_cfg("film/geo.blood")
+    bad_slot.slot_id = "bad slot/id"
+    assert(validate_acp_config(bad_slot) is .Err(_))
+}
+
+test "encode_frame and stderr_log_path enforce framing invariants and path validation" {
+    assert(encode_frame("{\"jsonrpc\":\"2.0\"}") == .Ok("{\"jsonrpc\":\"2.0\"}\n"))
+    assert(encode_frame("") is .Err(_))
+    assert(encode_frame("{\"a\":\"x\ny\"}") is .Err(_))
+    assert(encode_frame("{\"a\":\"x\ry\"}") is .Err(_))
+    assert(encode_frame("{\"a\":\"x\0y\"}") is .Err(_))
+    assert(stderr_log_path("/proj", "Geo") == .Ok("/proj/.bdd/logs/Geo.stderr.log"))
+    assert(stderr_log_path("rel/proj", "Geo") is .Err(_))
+    assert(stderr_log_path("/proj", "../x") is .Err(_))
+}
+
+test "LineReader handles split chunks, CRLF, multi-line chunks, and enforces max_bytes" {
+    let r = new_line_reader(64)
+    assert(push_chunk(mut r, std.bytes.of_str("{\"a\":")) is .Ok(_))
+    assert(has_trailing(r))
+    assert(next_line(mut r) == .Ok(.None))
+    assert(push_chunk(mut r, std.bytes.of_str("1}\r\n{\"b\":2}\npart")) is .Ok(_))
+    assert(next_line(mut r) == .Ok(.Some("{\"a\":1}")))
+    assert(next_line(mut r) == .Ok(.Some("{\"b\":2}")))
+    assert(next_line(mut r) == .Ok(.None))
+    assert(has_trailing(r))
+    let small = new_line_reader(8)
+    assert(push_chunk(mut small, std.bytes.of_str("0123456789")) is .Err(_))
+    let exact = new_line_reader(5)
+    assert(push_chunk(mut exact, std.bytes.of_str("12345")) is .Ok(_))
+    assert(push_chunk(mut exact, std.bytes.of_str("\n")) is .Ok(_))
+    assert(next_line(mut exact) == .Ok(.Some("12345")))
+}
+
+test "full ACP handshake sends initialize, session/new with bdd_whiteboard MCP, and session/prompt" {
+    let .Ok((session, init_line)) = start_acp_session(acp_test_cfg("film/geo.blood")) else {
+        std.test.fail_msg("start_acp_session failed")
+        return
+    }
+    let init_v = std.json.Value.parse(init_line)?
+    assert(init_v.get("method")?.as_str() == .Some("initialize"))
+    assert(init_v.get("params")?.get("protocolVersion")?.as_u64() == .Some(1))
+    assert(init_v.get("params")?.get("clientCapabilities")?.get("terminal")?.as_bool() == .Some(true))
+    assert(init_v.get("params")?.get("clientCapabilities")?.get("mcpCapabilities")?.get("stdio")?.as_bool() == .Some(true))
+    let s1 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let sn_v = std.json.Value.parse(acp_step_send_line(s1))?
+    assert(sn_v.get("method")?.as_str() == .Some("session/new"))
+    assert(sn_v.get("params")?.get("cwd")?.as_str() == .Some("/proj/.bdd/work"))
+    let srv = sn_v.get("params")?.get("mcpServers")?.at(0)?
+    assert(srv.get("name")?.as_str() == .Some("bdd_whiteboard"))
+    assert(srv.get("command")?.as_str() == .Some("/usr/local/bin/bdd"))
+    assert(srv.get("args")?.at(0)?.as_str() == .Some("mcp-board"))
+    assert(srv.get("args")?.at(1)?.as_str() == .Some("--project"))
+    assert(srv.get("args")?.at(2)?.as_str() == .Some("/proj"))
+    let s2 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}")
+    let sp_v = std.json.Value.parse(acp_step_send_line(s2))?
+    assert(sp_v.get("method")?.as_str() == .Some("session/prompt"))
+    assert(sp_v.get("params")?.get("sessionId")?.as_str() == .Some("sess-1"))
+    let prompt_text = sp_v.get("params")?.get("prompt")?.at(0)?.get("text")?.as_str() ?? ""
+    assert(prompt_text.contains("Slot: Geo"))
+    assert(prompt_text.contains(".agents/skills/bloodshot/SKILL.md"))
+    let s3 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\"}}")
+    assert(s3 is .Wait)
+    let s4 = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert(s4 is .Finished { outcome: .Success { stop_reason: "end_turn" } })
+}
+
+test "permission gate allows workspace/skills reads, owned_file writes, .bdd/tmp writes, and allowlisted commands" {
+    let cfg = acp_test_cfg("film/geo.blood")
+    let read_ws = std.json.Value.parse(acp_perm_json(10, "read", "{\"path\":\"/proj/.bdd/work/film/spec.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_ws)) == "allow:allow-1")
+    let read_skill = std.json.Value.parse(acp_perm_json(11, "read", "{\"path\":\"/proj/.agents/skills/bloodshot/SKILL.md\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_skill)) == "allow:allow-1")
+    let write_owned = std.json.Value.parse(acp_perm_json(12, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_owned)) == "allow:allow-1")
+    let write_tmp = std.json.Value.parse(acp_perm_json(13, "write", "{\"path\":\"/proj/.bdd/work/.bdd/tmp/scratch.txt\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_tmp)) == "allow:allow-1")
+    let cmd_blood = std.json.Value.parse(acp_perm_json(14, "execute", "{\"command\":\"blood test\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_blood)) == "allow:allow-1")
+    let cmd_bs = std.json.Value.parse(acp_perm_json(15, "execute", "{\"command\":[\"./scripts/bloodshot\",\"verify\",\"demo\"]}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_bs)) == "allow:allow-1")
+    let cmd_ff = std.json.Value.parse(acp_perm_json(16, "execute", "{\"command\":\"ffmpeg -version\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_ff)) == "allow:allow-1")
+    let cmd_af = std.json.Value.parse(acp_perm_json(17, "execute", "{\"command\":\"afconvert -h\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_af)) == "allow:allow-1")
+}
+
+test "permission gate fails closed on out-of-scope paths, read-only critic writes, prefix tricks, and unsafe commands" {
+    let cfg = acp_test_cfg("film/geo.blood")
+    let ro_cfg = acp_test_cfg("")
+    let read_etc = std.json.Value.parse(acp_perm_json(20, "read", "{\"path\":\"/etc/passwd\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_etc)) == "deny:deny-1")
+    let read_prefix = std.json.Value.parse(acp_perm_json(21, "read", "{\"path\":\"/proj/.bdd/work2/secret\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_prefix)) == "deny:deny-1")
+    let read_trav = std.json.Value.parse(acp_perm_json(22, "read", "{\"path\":\"/proj/.bdd/work/../whiteboard.db\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", read_trav)) == "deny:deny-1")
+    let write_other = std.json.Value.parse(acp_perm_json(23, "edit", "{\"path\":\"/proj/.bdd/work/film/materials.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", write_other)) == "deny:deny-1")
+    let write_ro = std.json.Value.parse(acp_perm_json(24, "write", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(ro_cfg, "sess-1", write_ro)) == "deny:deny-1")
+    let cmd_meta = std.json.Value.parse(acp_perm_json(25, "execute", "{\"command\":\"blood test; rm -rf /\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_meta)) == "deny:deny-1")
+    let cmd_sh = std.json.Value.parse(acp_perm_json(26, "execute", "{\"command\":\"sh -c id\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", cmd_sh)) == "deny:deny-1")
+    let wrong_sid = std.json.Value.parse("{\"sessionId\":\"other\",\"toolCall\":{\"kind\":\"read\",\"rawInput\":{\"path\":\"/proj/.bdd/work/a\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"}]}")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", wrong_sid)) == "cancel")
+    let delete_kind = std.json.Value.parse(acp_perm_json(27, "delete", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", delete_kind)) == "deny:deny-1")
+    let empty_loc = std.json.Value.parse(acp_perm_json(28, "edit", "{}", "[]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", empty_loc)) == "deny:deny-1")
+    let bad_loc = std.json.Value.parse(acp_perm_json(29, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[{\"path\":\"/proj/.bdd/work/film/spec.blood\"}]"))?.get("params")?
+    assert(acp_perm_decision_tag(decide_permission(cfg, "sess-1", bad_loc)) == "deny:deny-1")
+}
+
+test "handle_acp_line answers permission requests and unknown methods, and fails closed on protocol errors" {
+    let .Ok((session, _)) = start_acp_session(acp_test_cfg("film/geo.blood")) else {
+        std.test.fail_msg("start_acp_session failed")
+        return
+    }
+    let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let _ = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}")
+    let perm_step = handle_acp_line(mut session, acp_perm_json(9, "edit", "{\"path\":\"/proj/.bdd/work/film/geo.blood\"}", "[]"))
+    let perm_v = std.json.Value.parse(acp_step_send_line(perm_step))?
+    assert(perm_v.get("id")?.as_u64() == .Some(9))
+    assert(perm_v.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("allow-1"))
+    let unk_step = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"fs/unknown\",\"params\":{}}")
+    let unk_v = std.json.Value.parse(acp_step_send_line(unk_step))?
+    assert(unk_v.get("id")?.as_u64() == .Some(42))
+    assert(unk_v.get("error")?.get("code")?.as_i64() == .Some(-32601))
+    assert(handle_acp_line(mut session, "not-json") is .Failed { reason: _ })
+    assert(handle_acp_line(mut session, "{\"id\":3,\"result\":{}}") is .Failed { reason: _ })
+    assert(handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"stopReason\":\"end_turn\"}}") is .Failed { reason: _ })
+    let cancelled = handle_acp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}")
+    assert(cancelled is .Finished { outcome: .Failed { reason: "cancelled" } })
+}

@@ -1,0 +1,243 @@
+/// Stdio framing, bounded line reader, and live subprocess lifecycle for ACP v1 (SPEC.md §5.1).
+/// Frames UTF-8 JSON-RPC 2.0 messages as `\n`-delimited lines, captures `stderr` boundedly to
+/// `.bdd/logs/<slot_id>.stderr.log`, and calls `abort_live` (kill + reap) on every failure path.
+namespace bdd.harness
+
+/// Maximum byte size accepted for one JSON-RPC 2.0 frame on stdin or stdout (1 MiB).
+pub const ACP_MAX_LINE_BYTES: u64 = 1048576
+/// Maximum stderr bytes buffered per worker into `.bdd/logs/<slot_id>.stderr.log` (64 KiB).
+// bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by drain_stderr until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub const ACP_MAX_STDERR_BYTES: u64 = 65536
+/// Per-read stdout wait timeout while pumping an ACP session (60 s).
+// bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub const ACP_READ_TIMEOUT_NS: u64 = 60000000000
+/// Bounded wait for a child to exit cleanly after `.Finished` before `abort_live` (5 s).
+// bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by finish_live until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub const ACP_EXIT_WAIT_NS: u64 = 5000000000
+// bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by pump_exchange/read_next_frame until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv const ACP_MAX_EXCHANGE_STEPS: u64 = 10000
+// bandage-ignore-next-line unused-const -- Wave 1 live-process scaffold: used only by drain_stderr until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv const ACP_MAX_STDERR_DRAIN_CHUNKS: u64 = 8
+
+/// Incremental byte buffer that extracts complete `\n`-delimited UTF-8 lines with a hard cap.
+pub struct LineReader { buf: std.bytes.Bytes, max_bytes: u64 }
+
+/// Creates a line reader enforcing `max_bytes` per frame.
+pub fn new_line_reader(max_bytes: u64) -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new(), max_bytes: max_bytes }
+}
+
+/// Appends raw stdout bytes to `r`, failing if the staging buffer exceeds the bounded limit.
+pub fn push_chunk(mut r: LineReader, chunk: [u8]) -> Result<(), str> {
+    if chunk.len() > r.max_bytes || r.buf.len() > r.max_bytes || r.buf.len() + chunk.len() > r.max_bytes * 2 {
+        return .Err("ACP line exceeds maximum byte size")
+    }
+    r.buf.push_bytes(chunk)
+    .Ok(())
+}
+
+/// Pops the next complete UTF-8 line (stripping `\n` or `\r\n`), or `.Ok(.None)` if incomplete.
+pub fn next_line(mut r: LineReader) -> Result<Option<str>, str> {
+    let view = r.buf.view_of()
+    let nl: Option<u64> = .None
+    for i in 0..view.len() {
+        if view[i] == 10 {
+            nl = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = nl else {
+        return if view.len() > r.max_bytes { .Err("ACP line exceeds maximum byte size") } else { .Ok(.None) }
+    }
+    let end = if pos > 0 && view[pos - 1] == 13 { pos - 1 } else { pos }
+    if end > r.max_bytes {
+        return .Err("ACP line exceeds maximum byte size")
+    }
+    let line_bytes = Vec.with_capacity(end)
+    for i in 0..end { line_bytes.push(view[i]) }
+    let rest = std.bytes.Bytes.with_capacity(view.len() - pos - 1)
+    for i in (pos + 1)..view.len() { rest.push_byte(view[i]) }
+    r.buf = rest
+    try { .Ok(.Some(std.text.from_utf8_slice(line_bytes)?)) } catch { _ => .Err("ACP line is not valid UTF-8") }
+}
+
+/// True when `r` still holds bytes not yet terminated by `\n` (used to detect truncated EOF).
+pub fn has_trailing(r: LineReader) -> bool { r.buf.len() > 0 }
+
+/// True when `s` contains NUL, LF, or CR bytes forbidden in single-line frames and argv/paths.
+pub fn has_ctrl_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == 10 || b == 13 { return true }
+    }
+    false
+}
+
+/// True when `p` is a clean absolute `/`-separated path free of `.`, `..`, empty segments, or control bytes.
+pub fn safe_abs_path(p: str) -> bool {
+    if p.len() == 0 || p.len() > 4096 || !p.starts_with("/") || has_ctrl_byte(p) || p.contains("\\") { return false }
+    if p.len() > 1 && p.ends_with("/") { return false }
+    let parts = p.split("/")
+    for i in 1..parts.len() {
+        if parts[i].len() == 0 || parts[i] == "." || parts[i] == ".." { return false }
+    }
+    true
+}
+
+/// Frames one single-line JSON-RPC payload with `\n`. Rejects empty, oversized, or CR/LF/NUL payloads.
+pub fn encode_frame(payload: str) -> Result<str, str> {
+    if payload.len() == 0 { return .Err("ACP frame payload is empty") }
+    if payload.len() > ACP_MAX_LINE_BYTES { return .Err("ACP frame exceeds maximum byte size") }
+    if has_ctrl_byte(payload) { return .Err("ACP frame contains forbidden control byte") }
+    let out = payload.clone()
+    out.push("\n")
+    .Ok(out)
+}
+
+/// Returns `<project_dir>/.bdd/logs/<slot_id>.stderr.log` after validating both inputs.
+pub fn stderr_log_path(project_dir: str, slot_id: str) -> Result<str, str> {
+    if !safe_abs_path(project_dir) { return .Err("project_dir must be a safe absolute path") }
+    if !bdd.board.valid_slot_id(slot_id) { return .Err("invalid slot_id for stderr log") }
+    let base = if project_dir == "/" { "" } else { project_dir.clone() }
+    .Ok("${base}/.bdd/logs/${slot_id}.stderr.log")
+}
+
+/// Spawns `argv` inside `work_dir` in its own process group with piped stdin, stdout, and stderr.
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub fn spawn_acp(work_dir: str, argv: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = work_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { _ => .Err("cannot spawn agy acp process") }
+}
+
+/// Immediately closes all pipes, kills the child process group, and reaps without blocking.
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called by run_exchange/finish_live until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub fn abort_live(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+/// Runs the ACP v1 stdio exchange against a live child. On `.Failed`, immediately calls `abort_live`
+/// (kill + reap) instead of blocking. On `.Finished`, waits boundedly and calls `abort_live` if the
+/// child does not exit cleanly (and to close pipes and release any lingering group members).
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: no production caller until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+pub fn run_exchange(move child: std.sys.IoChild, move session: AcpSession, init_line: str, log_path: str) -> Result<AcpOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+    let reader = new_line_reader(ACP_MAX_LINE_BYTES)
+    let stderr_buf = std.bytes.Bytes.new()
+    let step = pump_exchange(mut child, mut reader, mut session, init_line, mut stderr_buf)
+    drain_stderr(mut child, mut stderr_buf)
+    write_stderr_log(log_path, stderr_buf)
+    match step {
+        .Finished { outcome } => finish_live(move child, move outcome),
+        .Failed { reason } => {
+            abort_live(move child)
+            .Err(reason)
+        }
+        _ => {
+            abort_live(move child)
+            .Err("ACP exchange ended in non-terminal state")
+        }
+    }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn finish_live(move child: std.sys.IoChild, move outcome: AcpOutcome) -> Result<AcpOutcome, str> needs { std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut child)
+    let waited: Result<Option<std.sys.Exit>, str> = try {
+        Result.Ok(std.sys.IoChild.wait_within(mut child, ACP_EXIT_WAIT_NS)?)
+    } catch {
+        _ => Result.Err("error while waiting for agy exit"),
+    }
+    abort_live(move child)
+    match move waited {
+        .Ok(.Some(.Code { code })) => if code.to_u64() == 0 { .Ok(outcome) } else { .Err("agy exited with non-zero status") },
+        .Ok(.Some(_)) => .Err("agy terminated by a signal"),
+        .Ok(.None) => .Err("agy did not exit within bounded shutdown timeout"),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn pump_exchange(mut child: std.sys.IoChild, mut reader: LineReader, mut session: AcpSession, init_line: str, mut stderr_buf: std.bytes.Bytes) -> AcpStep {
+    if write_frame(mut child, init_line) is .Err(why) { return .Failed { reason: why } }
+    for _ in 0..ACP_MAX_EXCHANGE_STEPS {
+        drain_stderr(mut child, mut stderr_buf)
+        let line = match read_next_frame(mut child, mut reader) {
+            .Ok(text) => text,
+            .Err(why) => return .Failed { reason: why },
+        }
+        match handle_acp_line(mut session, line) {
+            .Send { line: reply } => if write_frame(mut child, reply) is .Err(why) { return .Failed { reason: why } },
+            .Wait => (),
+            .Finished { outcome } => return .Finished { outcome: outcome },
+            .Failed { reason } => return .Failed { reason: reason },
+        }
+    }
+    .Failed { reason: "ACP exchange exceeded step limit" }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by pump_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn read_next_frame(mut child: std.sys.IoChild, mut reader: LineReader) -> Result<str, str> {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..ACP_MAX_EXCHANGE_STEPS {
+        if next_line(mut reader)? is .Some(line) { return .Ok(line) }
+        chunk.clear()
+        let n = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut chunk, ACP_READ_TIMEOUT_NS)?
+        } catch {
+            _ => return .Err("ACP stdout read failed or timed out"),
+        }
+        if n == 0 {
+            return if has_trailing(reader) { .Err("ACP stdout closed with truncated line") } else { .Err("ACP stdout closed before session completed") }
+        }
+        push_chunk(mut reader, chunk.view_of())?
+    }
+    .Err("ACP frame assembly exceeded chunk limit")
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by pump_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn write_frame(mut child: std.sys.IoChild, payload: str) -> Result<(), str> {
+    let frame = encode_frame(payload)?
+    try {
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(frame))?
+        .Ok(())
+    } catch {
+        _ => .Err("ACP stdin write failed"),
+    }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange/pump_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn drain_stderr(mut child: std.sys.IoChild, mut log_buf: std.bytes.Bytes) -> () {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..ACP_MAX_STDERR_DRAIN_CHUNKS {
+        chunk.clear()
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0) catch { _ => return () }
+        if n == 0 { return () }
+        let view = chunk.view_of()
+        if log_buf.len() < ACP_MAX_STDERR_BYTES {
+            let room = ACP_MAX_STDERR_BYTES - log_buf.len()
+            let take = if view.len() < room { view.len() } else { room }
+            for i in 0..take { log_buf.push_byte(view[i]) }
+        }
+    }
+}
+
+// bandage-ignore-next-line unused-function -- Wave 1 live-process scaffold: called only by run_exchange until the orchestrator wires run_acp_worker (SPEC 5.1, 10).
+priv fn write_stderr_log(log_path: str, data: std.bytes.Bytes) -> () needs { std.sys.Fs } {
+    if log_path.len() == 0 { return () }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(log_path)?)?
+        std.sys.Fs.write_atomic(log_path, data.view_of())?
+    } catch {
+        _ => (),
+    }
+}
