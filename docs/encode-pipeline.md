@@ -1,22 +1,18 @@
-# Encode Pipeline & Layer 4 Boundaries
+# Encode Pipeline — Archived Legacy v0 Reference
 
-`src/encode/pipeline.blood` orchestrates frame rasterisation, audio/video muxing, optional companion artefacts (WebM transcode, poster PNG, `.vtt`/`.srt` captions), and atomic confined publishing.
+> **Status: Archived (Legacy v0 — git tag `archive/v0-legacy`).**
+> The `src/encode/*` and `src/verify/*` modules described below belonged to the legacy single-binary 2.5D engine archived at `archive/v0-legacy`. They do **not** exist in Cutaway `0.1.0`.
 
-## Canonical Bundle Artefact Paths
+## Current MVP v0.1 Render & Encode Pipeline
 
-Bundle relative paths are computed centrally via `cutaway.encode.bundle_rel_paths` (`src/encode/publish.blood`) using `BundleArtefactFlags`:
+In Cutaway `0.1.0` (orchestrator on **Blood `0.0.28`**, film execution on isolated **Blood `0.0.23`**), encoding runs natively on **Apple Silicon macOS 15+ (`arm64`, MetalRT + AVFoundation)** via Bloodshot's compiled film binary and `src/pipeline/{runner,runner_preview,runner_render}.blood`:
 
-- `video`: `<bundle_name><container_ext>`
-- `webm` (when `BundleArtefactFlags.webm` is `true`): `<bundle_name>.webm`
-- `poster` (when `BundleArtefactFlags.poster` is `true`): `<bundle_name>.png`
-- `vtt` (when `BundleArtefactFlags.vtt` is `true`): `<bundle_name>.vtt`
-- `srt` (when `BundleArtefactFlags.srt` is `true`): `<bundle_name>.srt`
+- **Preview (`cutaway preview`):** `interactive` Metal GPU scrubber, `keyframes` (`BLOODSHOT_SPP=8`, `640x360`, contact sheet), `sheet` (re-render + open), and `draft` (`960x540 @ 30 fps` `.cutaway/preview-draft.mp4`).
+- **Final Render (`cutaway render`):** Invokes MetalRT path tracing (`--spp 64`, `--bounces 8`, `--denoise oidn|builtin`, OIDN 2.5.1), **bloodshot-moonshot** tuning flags (`--temporal-merge 0..=4` defaulting to `1`, optional `--ris-candidates` exported as `BLOODSHOT_RIS_CANDIDATES`), 16-bit linear float deep AgX grading (`--deep --agx`), and native `AVAssetWriter` encoding (`print`, `master`, `social-x`, `prores`).
+- **Mandatory Post-Render QA Gate:** Runs `./scripts/bloodshot qa <output> --flicker --json` (WCAG 2.3.1 flash ceiling, BS.1770-4 loudness, true peak, zero clipped samples) and hashes deliverables in `1 MiB` streaming chunks before atomically writing `.cutaway/render-receipt.json`.
 
-`render_bundle_with_service_and_fn` passes these canonical paths through `stage_optional_artefact` so every enabled companion artefact goes through the same confined `stage_path_for` check and cleanup list before any staging directory is created or published.
+See [ARCHITECTURE.md](../ARCHITECTURE.md), [QUICKSTART.md](../QUICKSTART.md), and [SPEC.md](../SPEC.md) for current details.
 
-## `Verify -> Encode` Layer 4 DAG Edge
+## Historical Summary (Legacy v0)
 
-Within Layer 4 of [ARCHITECTURE.md](../ARCHITECTURE.md), `src/encode` may invoke pure storyboard canvas helpers from `src/verify`:
-
-- `render_storyboard_raw_frame` (`src/encode/pipeline.blood`) calls `cutaway.verify.render_storyboard_canvas` to evaluate a deterministic `Storyboard` frame at `(frame_index, t_ns)` and then grades it with `cutaway.render.grade_canvas(..., tone_map, .BlueNoise)` into an `Rgba8` `RawFrame`.
-- `src/verify` never imports `src/encode`, keeping the module dependency graph strictly acyclic.
+In legacy v0 (`archive/v0-legacy`), `src/encode/pipeline.blood` orchestrated frame rasterisation, audio/video muxing, optional companion artefacts (`webm`, `poster` PNG, `.vtt`/`.srt`), and atomic confined publishing via `cutaway.encode.bundle_rel_paths` (`src/encode/publish.blood`) and `BundleArtefactFlags`. Within legacy Layer 4, `render_storyboard_raw_frame` invoked `cutaway.verify.render_storyboard_canvas` while keeping `src/verify` free of `src/encode` imports.

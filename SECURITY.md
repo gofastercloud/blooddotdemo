@@ -1,43 +1,38 @@
 # Security Policy — Cutaway (`cutaway`)
 
-`Cutaway` (`cutaway`) is a local-first, pure-Blood (`0.0.27`) orchestrator with zero telemetry and zero Python or Node runtime dependencies. Only the optional Fal.ai audio client initiates outbound internet requests (when `$FAL_KEY` is configured), and capture targets are explicitly supplied by the operator.
+`Cutaway` (`cutaway` `0.1.0`) is a local-first, pure-Blood (**`0.0.28`**) orchestrator for **Apple Silicon macOS 15+ (`arm64`, MetalRT + AVFoundation)** with zero telemetry to external servers and zero Python or Node runtime dependencies. Optional Telltale metrics (`src/telemetry/telltale.blood`) speak strictly over a local Unix-domain socket (no outbound internet) and degrade silently to a no-op when disabled or unreachable. Only the optional Fal.ai audio client initiates outbound internet requests (when `$FAL_KEY` is configured and wired), and capture targets are explicitly supplied by the operator.
 
 For the full STRIDE threat analysis see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). Detailed security decisions live in [SDR-001](docs/sdr/SDR-001-acp-claude-confinement-and-cas-rollback.md) and [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md).
 
-## Security Boundaries & Guarantees
+## Security & Autonomy Controls: Honest Status
 
-### 1. Shared Whiteboard & CAS Filesystem Integrity
-- **No Direct Agent DB Access:** Specialist agents never open `.cutaway/whiteboard.db` directly; all queries and mutations pass through `cutaway mcp-board` over `stdio`.
-- **RO/RW Split & Optimistic Locking:** Read handlers open the database strictly read-only (`open_board_ro`). Writes execute through the single-writer MPSC actor (`open_board_rw`) with `foreign_keys = ON`, `expected_rev` compare-and-swap inside `BEGIN IMMEDIATE`, and a `1024`-byte ceiling on `metrics_json`.
-- **Symlink & Size Hardening:** `board_register_asset` enforces project-root containment, `lstat`s every path component below the project root (refusing symlinks and non-regular files), reads via `O_NOFOLLOW` with hard byte caps (`CAS_MAX_BLOB_BYTES = 256 MiB`, `FILM_MAX_FILE_BYTES = 4 MiB`), and writes blobs atomically to `.cutaway/cas/<sha256>.<ext>`.
-- **Commit Preconditions:** `board_commit_receipt` rejects receipts unless `owned_file` stays inside `film/`, `artifact_sha256` exists in `cas_assets`, and the referenced `.cutaway/cas/` blob is a regular file on disk.
+Status legend:
+- **Shipped (wired):** Enforced in live `cutaway` CLI / `mcp-board` / `build` / `preview` / `render` execution paths on `main`.
+- **Staged (unwired):** Implemented and unit-tested in `src/`, but not yet invoked directly by the live `orchestrator.blood` pipeline.
+- **Not implemented:** Required hardening not yet present in `src/`.
 
-### 2. Agent Confinement & CAS Rollback ([SDR-001](docs/sdr/SDR-001-acp-claude-confinement-and-cas-rollback.md))
-- **Pre/Post `owned_files` Guard:** `bdd.harness.guard_begin` snapshots every regular file under `film/` into CAS before launching a worker (failing closed if unsafe entries already exist). After the worker exits, `bdd.board.confine` removes planted symlinks, non-regular entries, unsafe extensions, and unapproved subdirectories without aborting early, and atomically restores every modified out-of-scope file from CAS. Any violation bounces the lease.
-- **Headless Claude (`claude -p`) Isolation:** Always passes `--setting-sources user` so untrusted `.claude/settings.json` hooks or `.mcp.json` files inside target WebApp repositories never auto-execute. Tool access is allowlisted to `Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*` (`scoped_tools` rejects `Bash(*)` and foreign MCP servers). `.claude/skills` is staged strictly as a relative symlink to `../.agents/skills`, refusing to replace foreign files, directories, or symlinks. Prompts are bounded to `65536` bytes.
-- **ACP (`agy`) Policy Gate (Planned Driver):** Cooperative `session/request_permission` handling will auto-approve only workspace/skills reads, writes matching the leased `owned_file` or `.cutaway/tmp/`, and allowlisted commands (`blood`, `./scripts/bloodshot`, `ffmpeg`, `afconvert`), denying all other requests fail-closed.
-
-### 3. Isolated `0.0.23` Bloodshot Subprocess Boundary ([ADR-001](docs/adr/ADR-001-dual-toolchain-and-ro-rw-wal-board.md))
-- Film compilation and catalogue lookups invoke `./scripts/bloodshot` inside the pinned Blood `0.0.23` workspace (`blood-0.0.23-f3fc22cb0`), never mixing compiler versions with the `0.0.27` orchestrator.
-- `board_bloodshot_catalog` (`30 s` timeout) and `board_check_module` (`120 s` timeout) validate `demo_slug` and `query` against leading `-` option injection and control bytes, and cap captured `stdout`/`stderr` at `8192` bytes per stream (`CMD_OUTPUT_MAX_BYTES`).
-
-### 4. Fal.ai HTTPS Host Allowlist & SSRF Defence ([SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md))
-- **Credential Protection:** `$FAL_KEY` is transmitted only in the `Authorization` header to `https://queue.fal.run` and is never written into error messages, receipts, or logs.
-- **Required Host Allowlist & SSRF Controls:** Before production wiring, `src/media/fal_client.blood` must enforce HTTPS-only requests and a strict host allowlist on all result download URLs (rejecting plaintext HTTP, IP literals, userinfo, non-443 ports, loopback/RFC1918/link-local/metadata ranges, and cross-origin redirects carrying credentials). Response sizes are bounded (`FAL_MAX_STATUS_BYTES = 1 MiB`, `FAL_MAX_AUDIO_BYTES = 128 MiB`).
-
-### 5. Managed `own_group` Capture & Dev-Server Subprocesses ([SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md))
-- **Required Child Lifecycle Contract:** Local dev servers (`--start-cmd`), `bloodwright`/Chromium capture processes, and media workers must be spawned in their own process group (`own_group` / `setpgid`) without detached shell `(&)` backgrounding, under explicit timeouts, and torn down cleanly via group signal (`SIGTERM` → grace → `SIGKILL` + reap) on exit, error, or cancellation.
-- **Loopback CDP & Auth Hygiene:** Remote CDP attachment (`--cdp-url`) is restricted to loopback endpoints (`127.0.0.1` / `[::1]`). Auth storage files (`--storage-state .cutaway/auth.json`) must never be committed to version control or registered into receipts/CAS.
-- **Privacy Note:** Visual blurring or cropping is defence-in-depth only; redact real secrets and credentials at the source before capturing a WebApp.
-
-## Known Hardening Backlog (Pre-Live-Pipeline)
-
-| Item | Current State | Tracking |
+| Control | Status | Details & Source |
 | :--- | :--- | :--- |
-| Fal download URL HTTPS host allowlist & redirect guard | Queue base is fixed to `https://queue.fal.run`, but `fal_client.download` does not yet validate the result URL host/scheme | [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md) |
-| Replace detached `sh -c "(cmd) &"` in `capture_ingest.boot_argv` with managed `own_group` spawn/reap | `boot_argv` currently detaches without a tracked PGID | [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md) |
-| Wire `acp_driver.blood` cooperative permission gate | Planned Wave 1 driver | [SDR-001](docs/sdr/SDR-001-acp-claude-confinement-and-cas-rollback.md) |
-| Align `owned_file_of` in `src/harness/prompts.blood` to `film/`-prefixed paths | Currently returns bare filenames (e.g. `spec.blood`) | [SPEC.md §6](SPEC.md) |
+| No direct agent DB access; RO/RW WAL split & `expected_rev` CAS | **Shipped (wired)** | `open_board_ro` (bounded `Busy` retry, `5000 ms` timeout) vs single-writer MPSC `open_board_rw` (`QUEUE_CAPACITY = 64`, schema **v2**, `BEGIN IMMEDIATE`, `METRICS_MAX_BYTES = 1024`). (`src/board/{schema,store,mcp_stdio,mcp_tools}.blood`) |
+| CAS symlink/size hardening & commit preconditions | **Shipped (wired)** | `board_register_asset` confines to `project_dir`/`work_dir`, `lstat`s every component, reads via `O_NOFOLLOW` (`CAS_MAX_BLOB_BYTES = 256 MiB`, `FILM_MAX_FILE_BYTES = 4 MiB`), writes atomically; `board_commit_receipt` checks `cas_assets` row, regular file on disk, and `film/`-prefixed `owned_file`. (`src/board/{cas,catalog_batch,mcp_tools,mcp_validate}.blood`) |
+| Pre/post `owned_files` CAS snapshot/rollback & Wave 2 staging | **Shipped (wired)** | `cutaway.harness.guard_begin` snapshots `film/` into CAS; Wave 2 workers run in isolated `.cutaway/stage/<slot_id>/` trees and commit only `owned_file` serially on join; `cutaway.board.confine` removes planted symlinks, non-regular entries, and unsafe extensions and restores out-of-scope files atomically. (`src/harness/driver.blood`, `src/pipeline/orchestrator_staging.blood`) |
+| Headless Claude (`claude -p`) isolation | **Shipped (wired)** | Mandatory `--setting-sources user`, `--mcp-config .cutaway/mcp.json`, allowlisted `--allowedTools "Read,Edit,Write,Bash,mcp__cutaway_whiteboard__*"`, relative `.claude/skills -> ../.agents/skills` symlink (`LinkState.Foreign` refusal), `own_group: true`, `detached: false`, `CLAUDE_TIMEOUT_NS = 300 s`, `CLAUDE_MAX_STDOUT_BYTES = 8 MiB`. (`src/harness/claude_driver.blood`) |
+| `agy acp` cooperative permission gate & Critic verdict extraction | **Shipped (wired)** | `run_acp_slot` wires `start_acp_session`, `decide_permission_fs` (`call_mcp_tool` envelope unwrapping strictly for the 5 `cutaway_whiteboard` `board_*` tools, `lstat` symlink checks, read/write confinement), `abort_live` teardown, `ACP_PROMPT_MAX_BYTES = 64 KiB`, `ACP_READ_TIMEOUT_NS = 180 s`, `ACP_SESSION_TIMEOUT_NS = 900 s`, `ACP_EXIT_WAIT_NS = 5 s`, and fail-closed `acp_critic.blood` verdict extraction. *(Standalone `run_acp_worker` wrapper in `acp_driver.blood` is **Staged (unwired)**.)* |
+| Isolated Blood `0.0.23` subprocess, catalogue batch & cache boundary | **Shipped (wired)** | Validates `demo_slug` (`1..=64` B, no leading `-`) and `query`/`queries` (max `16`/call, `1..=200` B, no leading `-`/controls), `30 s`/`120 s` timeouts, `8 KiB` per-stream output caps, fingerprint-keyed `1 h` TTL catalogue cache refusing symlinks, and symlink-safe atomic film staging into `<bloodshot_root>/src/examples/studies/<demo_slug>/`. (`src/board/{mcp_validate,catalog_batch,mcp_catalog_cache,mcp_tools}.blood`, `src/pipeline/verifier_stage.blood`) |
+| Pre-lint craft checks, Tier 3 staged overrides & QA gate | **Shipped (wired)** | Static v5 `prelint.blood` (refuses symlinks, `1 MiB` file cap), Tier 3 verification via `.cutaway/params.override.tmp.json` before atomic promotion, streaming merged render output, `1 MiB` chunked SHA-256, and mandatory `bloodshot qa --flicker --json` before writing `.cutaway/render-receipt.json`. (`src/pipeline/{prelint,verifier,runner,runner_render}.blood`) |
+| Optional Telltale UDS metrics hygiene | **Shipped (wired)** | Validates socket path (`valid_socket_path`), caps HTTP response at `1024` B, skips non-finite (`NaN`/`±inf`) samples, degrades silently to no-op on error. (`src/telemetry/telltale.blood`) |
+| Fal.ai HTTPS host allowlist, redirect guard & `$FAL_KEY` isolation | **Staged (unwired)** | `validate_download_url` enforces HTTPS-only, port `443` only, DNS labels blocking IP literals, and `fal.media`/`*.fal.media`/`fal.run`/`*.fal.run` allowlist; `download(url)` omits `Authorization` and does not follow redirects; caps `1 MiB` status / `128 MiB` audio. Implemented & unit-tested, **not yet called** by `orchestrator.blood`. (`src/media/fal_client.blood`, [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md)) |
+| Managed `own_group` dev-server & capture ingest lifecycle | **Staged (unwired)** | `start_options` (`own_group: true`, `detached: false`), direct-argv `start_argv` (rejects shell metacharacters), `ensure_ready`/`stop_server` (`IoChild.abort()`), `FFPROBE_TIMEOUT_NS = 30 s`, `FFMPEG_TIMEOUT_NS = 300 s`, and `PROBE_MAX_OUTPUT_BYTES = 64 KiB`. Implemented & unit-tested, **not yet called** by `orchestrator.blood`. (`src/media/capture_ingest.blood`, [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md)) |
+| BloodCap MCP stdio client confinement | **Staged (unwired)** | Safe absolute path validation, `own_group` spawn options, `1 MiB` frame cap, `30 s` RPC timeout. Path resolver `resolve_bloodcap_bin` is **Shipped (wired)** in `src/cli/doctor.blood`; RPC calls are **Staged (unwired)**. (`src/media/bloodcap_client.blood`) |
+| Bloodsynth direct-argv subprocess client | **Staged (unwired)** | Safe path validation (rejects `..`, leading `-`, backslashes, control bytes), direct `argv` execution, `60 s`/`10 s` timeouts, `1 MiB` stdout cap. Path/version probe is **Shipped (wired)** in `src/cli/doctor.blood`; synthesis calls are **Staged (unwired)**. (`src/media/bloodsynth_client.blood`) |
+| Loopback-only `--cdp-url` validation & `.cutaway/auth.json` hygiene (`TM-12`) | **Not implemented** | `--cdp-url` and `--storage-state` are parsed in `src/cli/args.blood` without a loopback validator and are not yet forwarded to `OrchestratorConfig`. Never commit `.cutaway/auth.json` or ingest it into CAS/receipts. |
+
+## Residual Risks
+
+- `Bash` remains in the default `claude -p` worker allowlist (`--allowedTools`) because workers may need compiler/media CLI access; OS-level sandboxing or tighter per-role command gating is deferred beyond MVP v0.1.
+- Pre-worker `film/` snapshot/restore detects mutations after exit rather than preventing in-flight writes; concurrent Wave 2 workers therefore run in isolated `.cutaway/stage/<slot_id>/` directories and commit only `owned_file` serially after join.
+- `board_commit_receipt` verifies `artifact_sha256` exists in `cas_assets` and is a regular file on disk, relying on ingest-time hashing rather than re-hashing up to `256 MiB` on every commit.
+- Visual blurring or cropping is defence-in-depth only; redact real secrets and credentials at the source before capturing a WebApp.
 
 ## Reporting a Vulnerability
 

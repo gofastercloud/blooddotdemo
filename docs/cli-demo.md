@@ -1,32 +1,21 @@
-# `cutaway demo` — Flagship Showcase Renderer
+# `cutaway demo` — Archived Legacy v0 Reference
 
-`cutaway demo` renders the built-in 16:9 `hero-launch` showcase (aligned with
-`examples/hero-launch.json`) completely offline with procedural beat-synced foley
-audio (`-14.0 LUFS` / `-1.0 dBTP`) and synced `.vtt`/`.srt` captions.
+> **Status: Archived (Legacy v0 — git tag `archive/v0-legacy`).**
+> The `cutaway demo` subcommand described below belonged to the legacy single-binary 2.5D engine archived at `archive/v0-legacy`. It does **not** exist in Cutaway `0.1.0` (`src/cli/args.blood` accepts only `doctor`, `build`, `preview`, `render`, and `mcp-board`, and `examples/hero-launch.json` / `src/verify` are no longer in the repository).
 
-## Usage
+For the live MVP v0.1 CLI and workflow on **Blood `0.0.28`**, see:
 
-```sh
-cutaway demo [--out <path>] [--preset <name>] [--force] [--json]
-```
+- [QUICKSTART.md](../QUICKSTART.md) — Current `doctor`, `build`, `preview`, `render`, and `mcp-board` guide
+- [SPEC.md](../SPEC.md) — Locked MVP v0.1 technical specification
+- [README.md](../README.md) — Project overview
 
-## Options
+## Historical Summary (Legacy v0)
 
-- `--out <path>`: Output video path (defaults to `cutaway-launch.mp4`). Empty,
-  directory-only, control-character, and `..` traversal paths are rejected.
-- `--preset <name>`: Delivery preset override (`master`, `web`, `social-9x16`,
-  `prores`). Defaults to the storyboard's `master` 16:9 1080p60 preset.
-- `--force`: Allow overwriting an existing target file. Without `--force`,
-  existing targets fail closed with exit code `1`.
-- `--json`: Emit structured `RenderTelemetry` JSON on stdout (or `{"error": ...}`
-  on failure).
+In legacy v0 (`archive/v0-legacy`), `cutaway demo [--out <path>] [--preset <name>] [--force] [--json]` rendered a built-in 16:9 `hero-launch` showcase completely offline with procedural beat-synced Foley (`-14.0 LUFS` / `-1.0 dBTP`) and synced `.vtt`/`.srt` captions:
 
-## Guarantees
+- **`--out <path>`:** Output video path (defaulted to `cutaway-launch.mp4`), rejecting empty, directory-only, control-character, and `..` traversal paths.
+- **`--preset <name>`:** Delivery preset override (`master`, `web`, `social-9x16`, `prores`).
+- **`--force`:** Permitted overwriting an existing target file.
+- **`--json`:** Emitted structured `RenderTelemetry` JSON on stdout.
 
-1. **Zero-render preflight first:** Runs `src/verify` across all frames before
-   encoding and fails closed with a non-zero exit code on any non-`CLEAN` defect.
-2. **Deterministic pure-function rendering:** Frame evaluation (`t_ns -> Frame`)
-   and procedural foley audio synthesis produce bit-identical outputs across
-   repeated runs.
-3. **Atomic non-destructive writes:** Stages artefacts and publishes atomically
-   without clobbering existing files unless `--force` is supplied.
+It ran a zero-render `src/verify` preflight before encoding, evaluated deterministic pure frames (`t_ns -> Frame`), and published artefacts atomically without clobbering existing targets unless `--force` was supplied.
