@@ -1,0 +1,147 @@
+/// Extracts structured JSON Critic verdicts from ACP v1 session transcripts (SPEC.md §5.1, §8).
+///
+/// `acp_transport.blood` records incoming JSON-RPC 2.0 frames prefixed with `<- ` into
+/// `.cutaway/logs/<slot_id>.stdout.log`. This module reassembles assistant `agent_message_chunk`
+/// text (ignoring outgoing `-> ` lines, thought chunks, tool calls, and `stopReason: "end_turn"`
+/// responses) and extracts the last valid balanced JSON object carrying a Critic verdict.
+namespace cutaway.harness
+
+/// Extracts concatenated `agent_message_chunk` assistant text from an ACP session transcript.
+/// Skips outgoing `-> ` lines, non-message updates, and JSON-RPC responses such as `stopReason`.
+pub fn extract_acp_assistant_text(transcript: str) -> str {
+    let out = ""
+    for raw_line in std.text.lines(transcript) {
+        if raw_line.starts_with("-> ") { continue }
+        let line = if raw_line.starts_with("<- ") { raw_line[3..raw_line.len()].clone() } else { raw_line.clone() }
+        if line.len() == 0 { continue }
+        let msg = std.json.Value.parse(line) catch { _ => continue }
+        if !msg.is_object() { continue }
+        let chunk = acp_line_assistant_text(msg)
+        if chunk.len() > 0 { out.push(chunk) }
+    }
+    out
+}
+
+/// Extracts the last valid balanced JSON object with a Critic verdict (`Clean`, `ParamTuned`,
+/// or `BounceSlot`) from assistant text, ignoring markdown fences, prose, and `end_turn`.
+pub fn extract_critic_verdict_json(text: str) -> Option<str> {
+    let best: Option<str> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != 123 {
+            i += 1
+            continue
+        }
+        let .Some(end) = find_matching_brace(text, i) else {
+            i += 1
+            continue
+        }
+        let cand = text[i..(end + 1)].clone()
+        if is_critic_verdict_object(cand) {
+            best = .Some(cand)
+            i = end + 1
+        } else {
+            i += 1
+        }
+    }
+    best
+}
+
+/// Extracts the last structured Critic verdict JSON object from a raw ACP session transcript.
+pub fn extract_acp_critic_json(transcript: str) -> Option<str> {
+    let text = extract_acp_assistant_text(transcript)
+    if text.len() == 0 { return .None }
+    extract_critic_verdict_json(text)
+}
+
+/// Reads `.cutaway/logs/<slot_id>.stdout.log` boundedly (refusing symlinks) and extracts the
+/// structured Critic verdict JSON object. Returns `.Ok(.None)` if absent or no verdict is present.
+pub fn read_acp_critic_json(project_dir: str, slot_id: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let log_path = stdout_log_path(project_dir, slot_id)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(log_path, ACP_MAX_STDOUT_LOG_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return .Ok(.None),
+        _ => return .Err("cannot read ACP stdout log for ${slot_id}"),
+    }
+    let text = data.to_str() catch { _ => return .Err("ACP stdout log for ${slot_id} is not valid UTF-8") }
+    .Ok(extract_acp_critic_json(text))
+}
+
+/// Extracts assistant message chunk text from a parsed incoming JSON-RPC 2.0 object.
+priv fn acp_line_assistant_text(msg: std.json.Value) -> str {
+    if acp_str(msg, "method") != "session/update" { return "" }
+    let .Some(params) = acp_obj(msg, "params") else { return "" }
+    let .Some(update) = acp_obj(params, "update") else { return "" }
+    let kind = acp_str(update, "sessionUpdate")
+    if kind.len() > 0 && kind != "agent_message_chunk" { return "" }
+    match acp_val(update, "content") {
+        .Some(content) => acp_content_text(content),
+        .None => acp_str(update, "text"),
+    }
+}
+
+/// Extracts text from an ACP `content` value (string, text block object, or array of blocks).
+priv fn acp_content_text(content: std.json.Value) -> str {
+    if content.is_str() { return content.as_str() ?? "" }
+    if content.is_object() {
+        let ctype = acp_str(content, "type")
+        if ctype.len() == 0 || ctype == "text" { return acp_str(content, "text") }
+        return ""
+    }
+    if !content.is_array() { return "" }
+    let out = ""
+    for i in 0..content.len() {
+        let .Some(item) = acp_at(content, i) else { continue }
+        let part = acp_content_text(item)
+        if part.len() > 0 { out.push(part) }
+    }
+    out
+}
+
+/// Finds the byte index of the `}` matching the `{` at `start`, respecting JSON strings/escapes.
+priv fn find_matching_brace(text: str, start: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if in_str {
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 34 { in_str = false }
+        } else {
+            if b == 34 { in_str = true }
+            else if b == 123 { depth += 1 }
+            else if b == 125 {
+                if depth == 0 { return .None }
+                depth -= 1
+                if depth == 0 { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+/// True when `cand` parses as a JSON object whose `verdict` is a valid Critic verdict.
+priv fn is_critic_verdict_object(cand: str) -> bool {
+    if !cand.contains("\"verdict\"") { return false }
+    let v = std.json.Value.parse(cand) catch { _ => return false }
+    if !v.is_object() { return false }
+    let verdict = acp_str(v, "verdict")
+    verdict == "Clean" || verdict == "ParamTuned" || verdict == "BounceSlot"
+}
+
+priv fn acp_val(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { _ => .None }
+}
+
+priv fn acp_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match acp_val(v, key) { .Some(x) if x.is_object() => .Some(x), _ => .None }
+}
+
+priv fn acp_at(v: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    try { .Some(v.at(idx)?) } catch { _ => .None }
+}
+
+priv fn acp_str(v: std.json.Value, key: str) -> str {
+    match acp_val(v, key) { .Some(x) => x.as_str() ?? "", _ => "" }
+}

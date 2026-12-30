@@ -1,0 +1,132 @@
+/// Wave 4 live verification and ACP Critic verdict resolution helpers (SPEC.md §5.1, §8).
+///
+/// Keeps `orchestrator.blood` within the 450 non-blank LOC budget while enforcing fail-closed
+/// extraction of Critic verdicts (never copying `stop_reason` `"end_turn"` into `critic_json`)
+/// and threading `verify_frame` into live Tier 3 override verification stills.
+namespace cutaway.pipeline
+
+/// Converts a completed live ACP slot outcome into a `SlotResult`, extracting structured Critic
+/// verdict JSON from `.cutaway/logs/<slot_id>.stdout.log` only for Wave 4 (`Verify`).
+/// Never copies `stop_reason` (such as `"end_turn"`) into `critic_json`.
+pub fn acp_slot_result_live(project_dir: str, p: SlotPlan, res: Result<cutaway.harness.AcpOutcome, str>) -> SlotResult needs { std.sys.Fs } {
+    match res {
+        .Ok(.Success { stop_reason: _ }) => {
+            let critic_json = if p.wave >= 4 {
+                match cutaway.harness.read_acp_critic_json(project_dir, p.slot_id) {
+                    .Ok(.Some(v)) => v,
+                    _ => "",
+                }
+            } else {
+                ""
+            }
+            SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: critic_json }
+        }
+        .Ok(.Failed { reason }) => slot_fail(p.slot_id, reason),
+        .Err(why) => slot_fail(p.slot_id, why),
+    }
+}
+
+/// Reconstructs a structured Critic verdict JSON object from a committed `Verify` receipt.
+/// Returns `.None` (fail-closed) when required verdict fields are missing or invalid.
+pub fn critic_json_from_receipt(r: cutaway.harness.Receipt) -> Option<str> {
+    if r.verdict == "Clean" {
+        return .Some("{\"verdict\":\"Clean\"}")
+    }
+    let meta = std.json.Value.parse(r.metrics_json) catch { _ => return .None }
+    if !meta.is_object() { return .None }
+    if r.verdict == "ParamTuned" {
+        return encode_param_tuned_receipt(meta)
+    }
+    if r.verdict == "BounceSlot" {
+        return encode_bounce_receipt(meta)
+    }
+    .None
+}
+
+/// Falls back to a newly committed `Verify` receipt when a completed Wave 4 run produced no
+/// structured Critic verdict JSON in its transcript.
+pub fn attach_verify_receipt(project_dir: str, p: SlotPlan, before_id: i64, move res: SlotResult) -> SlotResult needs { std.sys.Fs } {
+    if !(res.outcome is .Completed) || res.critic_json.len() > 0 { return res }
+    match read_slot_receipt_after(project_dir, p.slot_id, before_id) {
+        .Ok(.Some(r)) => match critic_json_from_receipt(r) {
+            .Some(verdict_json) => SlotResult { slot_id: res.slot_id, outcome: .Completed, receipt: .Some(r), critic_json: verdict_json },
+            .None => res,
+        },
+        .Ok(.None) => res,
+        .Err(why) => slot_fail(p.slot_id, why),
+    }
+}
+
+/// Builds the Tier 3 live verification command for `temp_path` at the requested `verify_frame`.
+pub fn verify_override_cmd(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<std.sys.Command, str> {
+    verify_still_with_params_cmd(ver_cfg, "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}", verify_frame, temp_path)
+}
+
+/// Runs Tier 1, Tier 2, and the live Wave 4 Visual Critic step with upstream `receipts`.
+pub fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig, receipts: Vec<cutaway.harness.Receipt>) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    let t1 = run_tier1(ver_cfg)?
+    let _ = cutaway.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
+    if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
+    let t2 = run_tier2(ver_cfg, cfg.shots)?
+    if !t2.ok { return .Ok(CriticAction.BounceSlot { slot_id: "Lighting", reason: "3D pick probe missed geometry on ${t2.failed_probe}" }) }
+    let prompt = cutaway.harness.build_prompt(.Critic, "Verify", "", receipts)?
+    let critic_plan = slot_plan_for(.Critic, cfg.shots[0].shot_id)
+    let c_start = std.sys.Clock.now()
+    let res = run_harness_slot(cfg, critic_plan, prompt)
+    emit_slot_ms(cfg, critic_plan, ms_since(c_start))
+    match res.outcome {
+        .Completed => parse_critic_action(res.critic_json),
+        .Bounced { reason } => .Err("critic bounced: ${reason}"),
+        .Failed { reason } => .Err("critic failed: ${reason}"),
+    }
+}
+
+/// Verifies a staged Tier 3 override file by rendering `verify_frame` with `--params-json`.
+pub fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let out_dir = "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}"
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => return .Err("cannot create ${out_dir}") }
+    let out = std.sys.run_bytes(verify_override_cmd(ver_cfg, temp_path, verify_frame)?, VERIFIER_MAX_OUTPUT_BYTES) catch { _ => return .Err("tier3 override verification failed to start") }
+    if out.timed_out || out.truncated { return .Err("tier3 override verification timed out") }
+    match out.status {
+        .Code { code } => if code.to_u64() == 0 { .Ok(()) } else { .Err("tier3 override verification exited ${code}") },
+        _ => .Err("tier3 override verification terminated by signal"),
+    }
+}
+
+priv fn encode_param_tuned_receipt(meta: std.json.Value) -> Option<str> {
+    let key = if meta.get_view("override_json") is .Some(_) { "override_json" } else if meta.get_view("params_override") is .Some(_) { "params_override" } else { return .None }
+    let val = meta.get(key) catch { _ => return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("verdict", "ParamTuned")
+    if meta.get_view("shot_id") is .Some(sv) {
+        if sv.as_str() is .Some(sid) { w.field_str("shot_id", sid) }
+    }
+    if meta.get_view("verify_frame") is .Some(fv) {
+        if fv.as_u64() is .Some(vf) { w.field_u64("verify_frame", vf) }
+    }
+    if val.is_object() {
+        w.field_raw("override_json", std.json.Value.encode(val)) catch { _ => return .None }
+    } else if val.is_str() {
+        let raw = val.as_str() ?? return .None
+        if validate_override_json(raw) is .Err(_) { return .None }
+        w.field_raw("override_json", raw) catch { _ => return .None }
+    } else {
+        return .None
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn encode_bounce_receipt(meta: std.json.Value) -> Option<str> {
+    let slot_id = match meta.get_view("slot_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let reason = match meta.get_view("reason") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if !cutaway.board.valid_slot_id(slot_id) || reason.trim().len() == 0 { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("verdict", "BounceSlot")
+    w.field_str("slot_id", slot_id)
+    w.field_str("reason", reason)
+    w.end_object()
+    .Some(w.finish())
+}

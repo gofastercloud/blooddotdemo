@@ -286,11 +286,11 @@ priv fn run_wave4_live_loop(cfg: OrchestratorConfig, plan: [SlotPlan], ver_cfg: 
     loop {
         let w4_start = std.sys.Clock.now()
         record_event(mut state, 4, "Verify", "critic", .Running, state.critic_cycles + 1, "verifying", on_progress)
-        let action = match run_live_verify_step(cfg, ver_cfg) { .Ok(a) => a, .Err(why) => { emit_wave_ms(cfg, 4, w4_start); return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)) } }
+        let action = match run_live_verify_step(cfg, ver_cfg, state.receipts.clone()) { .Ok(a) => a, .Err(why) => { emit_wave_ms(cfg, 4, w4_start); return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)) } }
         emit_wave_ms(cfg, 4, w4_start)
         match action {
             .Clean => return finish_clean(cfg, mut state, on_progress, "clean"),
-            .ParamTuned { override_json, shot_id: _, verify_frame: _ } => match apply_tier3_override_with(cfg.project_dir, override_json, { tp => verify_override_live(ver_cfg, tp) }) {
+            .ParamTuned { override_json, shot_id: _, verify_frame } => match apply_tier3_override_with(cfg.project_dir, override_json, { tp => verify_override_live(ver_cfg, tp, verify_frame) }) {
                 .Ok(_) => { state.params_applied = true; return finish_clean(cfg, mut state, on_progress, "param_tuned") }
                 .Err(why) => return .Ok(fail_outcome(4, "Verify", why, mut state, on_progress)),
             },
@@ -371,7 +371,7 @@ pub fn fail_outcome(wave: u64, slot_id: str, reason: str, mut state: RunState, o
 
 pub fn current_bounces(bounces: Map<str, i64>, slot_id: str) -> i64 { bounces.lookup(slot_id) ?? 0 }
 
-priv fn slot_plan_for(role: cutaway.harness.Role, primary_shot: str) -> SlotPlan {
+pub fn slot_plan_for(role: cutaway.harness.Role, primary_shot: str) -> SlotPlan {
     let domain = cutaway.harness.slot_domain_of(role)
     let shot_id = match role { .Producer => "", .Audio => "", .Critic => "", _ => primary_shot.clone() }
     SlotPlan { wave: cutaway.harness.wave_of(role), role: role.clone(), slot_id: domain.clone(), shot_id: shot_id, owned_file: cutaway.harness.owned_file_of(role), slot_domain: domain }
@@ -404,7 +404,7 @@ pub fn latest_receipt_id(project_dir: str, slot_id: str) -> Result<i64, str> nee
     match rows.cell(0, 0) { .Some(bsqlite.OwnedVal.Int(n)) => .Ok(n), _ => .Ok(0) }
 }
 
-priv fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -> Result<Option<cutaway.harness.Receipt>, str> needs { std.sys.Fs } {
+pub fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -> Result<Option<cutaway.harness.Receipt>, str> needs { std.sys.Fs } {
     let .Some(db) = open_board_ro_if_present(project_dir)? else { return .Ok(.None) }
     defer bsqlite.Database.close(move db)
     let rows = db.query_params("SELECT COALESCE(shot_id, ''), domain, artifact_sha256, metrics_json, verdict FROM receipts WHERE slot_id = ? AND receipt_id > ? ORDER BY receipt_id DESC LIMIT 1", [bsqlite.OwnedVal.text(slot_id), bsqlite.OwnedVal.Int(after_id)]) catch { e => return .Err("cannot query latest receipt for ${slot_id}: ${bsqlite.error_text(e)}") }
@@ -417,7 +417,8 @@ priv fn read_slot_receipt_after(project_dir: str, slot_id: str, after_id: i64) -
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str { match rows.cell(row, col) { .Some(v) => v.as_str() ?? "", .None => "" } }
 
 pub fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move res: SlotResult) -> SlotResult needs { std.sys.Fs } {
-    if p.wave >= 4 || !(res.outcome is .Completed) || res.receipt is .Some(_) { return res }
+    if p.wave >= 4 { return attach_verify_receipt(project_dir, p, before_id, move res) }
+    if !(res.outcome is .Completed) || res.receipt is .Some(_) { return res }
     match read_slot_receipt_after(project_dir, p.slot_id, before_id) {
         .Ok(.Some(r)) => if r.verdict == "BounceSlot" { SlotResult { slot_id: res.slot_id, outcome: .Bounced { reason: "slot ${p.slot_id} committed BounceSlot receipt" }, receipt: .None, critic_json: res.critic_json } } else { SlotResult { slot_id: res.slot_id, outcome: .Completed, receipt: .Some(r), critic_json: res.critic_json } },
         .Ok(.None) => slot_fail(p.slot_id, cutaway.harness.no_receipt_reason(project_dir, p.slot_id)),
@@ -425,14 +426,14 @@ pub fn attach_live_receipt(project_dir: str, p: SlotPlan, before_id: i64, move r
     }
 }
 
-priv fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn run_harness_slot(cfg: OrchestratorConfig, p: SlotPlan, prompt: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     run_harness_slot_in(cfg, p, prompt, "${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas", cfg.work_dir)
 }
 
 pub fn run_harness_slot_in(cfg: OrchestratorConfig, p: SlotPlan, prompt: str, film_dir: str, cas_dir: str, work_dir: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if cutaway.harness.ensure_work_dir(work_dir) is .Err(why) { return slot_fail(p.slot_id, why) }
     let driver = match cutaway.harness.open_driver(cfg.harness.clone(), p.slot_id.clone(), p.owned_file.clone(), film_dir.clone(), cas_dir.clone()) { .Ok(d) => d, .Err(why) => return slot_fail(p.slot_id, why) }
-    let before_id = if p.wave < 4 { match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) } } else { 0 }
+    let before_id = match latest_receipt_id(cfg.project_dir, p.slot_id) { .Ok(id) => id, .Err(why) => return slot_fail(p.slot_id, why) }
     let res = match cfg.harness {
         .Claude => match cutaway.harness.run_worker(move driver, work_dir.clone(), prompt.clone(), cutaway.harness.default_tools()) {
             .Ok(.Success { result }) => { cutaway.harness.write_slot_stdout_log(cfg.project_dir, p.slot_id, result); SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: result } },
@@ -447,6 +448,7 @@ pub fn run_harness_slot_in(cfg: OrchestratorConfig, p: SlotPlan, prompt: str, fi
 priv fn run_acp_slot(move driver: cutaway.harness.AgentDriver, cfg: OrchestratorConfig, p: SlotPlan, prompt: str, work_dir: str) -> SlotResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let acp_cfg = cutaway.harness.AcpConfig { work_dir: work_dir.clone(), project_dir: cfg.project_dir.clone(), cutaway_bin: cfg.cutaway_bin.clone(), slot_id: p.slot_id.clone(), owned_file: p.owned_file.clone(), prompt: prompt.clone(), skill_refs: Vec.new() }
     let (session, init_line) = match cutaway.harness.start_acp_session(move acp_cfg) { .Ok(pair) => pair, .Err(why) => return slot_fail(p.slot_id, why) }
+    if cutaway.harness.stage_skills_from(cfg.project_dir, work_dir.clone()) is .Err(why) { return slot_fail(p.slot_id, why) }
     let log_path = match cutaway.harness.stderr_log_path(cfg.project_dir, p.slot_id) { .Ok(s) => s, .Err(_) => "" }
     let snap = match cutaway.harness.guard_begin(cutaway.harness.AgentDriver { kind: driver.kind.clone(), slot_id: driver.slot_id.clone(), owned_file: driver.owned_file.clone(), film_dir: driver.film_dir.clone(), cas_dir: driver.cas_dir.clone() }) { .Ok(s) => s, .Err(why) => return slot_fail(p.slot_id, why) }
     let res: Result<cutaway.harness.AcpOutcome, str> = match cutaway.harness.spawn_acp(work_dir, cutaway.harness.driver_argv(.Agy, "", "")) {
@@ -455,38 +457,15 @@ priv fn run_acp_slot(move driver: cutaway.harness.AgentDriver, cfg: Orchestrator
     }
     match cutaway.harness.guard_end(move driver, snap) {
         .Bounced { slot_id } => SlotResult { slot_id: slot_id, outcome: .Bounced { reason: "out-of-scope mutation rolled back" }, receipt: .None, critic_json: "" },
-        .Accepted => acp_slot_result(p.slot_id, res),
+        .Accepted => acp_slot_result_live(cfg.project_dir, p, res),
     }
 }
 
-priv fn slot_fail(slot_id: str, reason: str) -> SlotResult { SlotResult { slot_id: slot_id.clone(), outcome: .Failed { reason: reason.clone() }, receipt: .None, critic_json: "" } }
-
-priv fn acp_slot_result(slot_id: str, res: Result<cutaway.harness.AcpOutcome, str>) -> SlotResult {
-    match res { .Ok(.Success { stop_reason }) => SlotResult { slot_id: slot_id.clone(), outcome: .Completed, receipt: .None, critic_json: stop_reason.clone() }, .Ok(.Failed { reason }) => slot_fail(slot_id, reason), .Err(why) => slot_fail(slot_id, why) }
-}
-
-priv fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
-    let t1 = run_tier1(ver_cfg)?
-    let _ = cutaway.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
-    if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
-    let t2 = run_tier2(ver_cfg, cfg.shots)?
-    if !t2.ok { return .Ok(CriticAction.BounceSlot { slot_id: "Lighting", reason: "3D pick probe missed geometry on ${t2.failed_probe}" }) }
-    let prompt = cutaway.harness.build_prompt(.Critic, "Verify", "", Vec.new())?
-    let critic_plan = slot_plan_for(.Critic, cfg.shots[0].shot_id); let c_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, critic_plan, prompt); emit_slot_ms(cfg, critic_plan, ms_since(c_start))
-    match res.outcome { .Completed => parse_critic_action(res.critic_json), .Bounced { reason } => .Err("critic bounced: ${reason}"), .Failed { reason } => .Err("critic failed: ${reason}") }
-}
-
-priv fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    let out_dir = "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}"
-    try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => return .Err("cannot create ${out_dir}") }
-    let out = std.sys.run_bytes(verify_still_with_params_cmd(ver_cfg, out_dir, 0, temp_path)?, VERIFIER_MAX_OUTPUT_BYTES) catch { _ => return .Err("tier3 override verification failed to start") }
-    if out.timed_out || out.truncated { return .Err("tier3 override verification timed out") }
-    match out.status { .Code { code } => if code.to_u64() == 0 { .Ok(()) } else { .Err("tier3 override verification exited ${code}") }, _ => .Err("tier3 override verification terminated by signal") }
-}
+pub fn slot_fail(slot_id: str, reason: str) -> SlotResult { SlotResult { slot_id: slot_id.clone(), outcome: .Failed { reason: reason.clone() }, receipt: .None, critic_json: "" } }
 
 pub fn clone_plan(p: SlotPlan) -> SlotPlan { SlotPlan { wave: p.wave, role: p.role.clone(), slot_id: p.slot_id.clone(), shot_id: p.shot_id.clone(), owned_file: p.owned_file.clone(), slot_domain: p.slot_domain.clone() } }
 
-priv fn telltale_cfg(cfg: OrchestratorConfig) -> cutaway.telemetry.TelltaleConfig { cutaway.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
+pub fn telltale_cfg(cfg: OrchestratorConfig) -> cutaway.telemetry.TelltaleConfig { cutaway.telemetry.config_from_cli(cfg.telltale_uds, cfg.no_telltale) }
 pub fn ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } { let now_ns = std.sys.Clock.now(); if now_ns >= start_ns { (now_ns - start_ns) / 1000000 } else { 0 } }
 priv fn emit_wave_ms(cfg: OrchestratorConfig, wave: u64, start_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = cutaway.telemetry.emit_wave_duration(telltale_cfg(cfg), cfg.demo_slug, wave, ms_since(start_ns)) }
 pub fn emit_slot_ms(cfg: OrchestratorConfig, p: SlotPlan, duration_ms: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } { let _ = cutaway.telemetry.emit_slot_duration(telltale_cfg(cfg), cfg.demo_slug, p.wave, p.slot_id, duration_ms) }

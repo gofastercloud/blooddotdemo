@@ -1,0 +1,268 @@
+/// Regression tests for Wave A ACP Critic verdict extraction, receipt fallback, skill staging,
+/// and `verify_frame` threading into live Tier 3 override verification (SPEC.md §5.1, §8).
+///
+/// Uses `std.sys.MemFs` and `std.test.TempDir` with zero wall-clock sleeps and zero `pub` items.
+namespace cutaway.pipeline
+
+priv const CRITIC_TEST_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn acp_chunk_line(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "session/update")
+    w.field_object("params") { p =>
+        p.field_str("sessionId", "sess-1")
+        p.field_object("update") { u =>
+            u.field_str("sessionUpdate", "agent_message_chunk")
+            u.field_object("content") { c =>
+                c.field_str("type", "text")
+                c.field_str("text", text)
+            }
+        }
+    }
+    w.end_object()
+    "<- ${w.finish()}\n"
+}
+
+priv fn acp_thought_line(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "session/update")
+    w.field_object("params") { p =>
+        p.field_str("sessionId", "sess-1")
+        p.field_object("update") { u =>
+            u.field_str("sessionUpdate", "agent_thought_chunk")
+            u.field_object("content") { c =>
+                c.field_str("type", "text")
+                c.field_str("text", text)
+            }
+        }
+    }
+    w.end_object()
+    "<- ${w.finish()}\n"
+}
+
+priv fn acp_end_turn_line() -> str {
+    "<- {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+}
+
+test "regression: acp_slot_result_live never copies end_turn into critic_json" {
+    provide { std.sys.MemFs } {
+        let project = "/proj_end_turn"
+        let log_dir = "${project}/.cutaway/logs"
+        std.sys.Fs.make_dir_all(log_dir)?
+        let plan = slot_plan_for(.Critic, "S01")
+        let end_only = acp_end_turn_line()
+        std.sys.Fs.write_atomic("${log_dir}/Verify.stdout.log", std.bytes.of_str(end_only))?
+        let r1 = acp_slot_result_live(project, plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert r1.outcome is .Completed
+        assert r1.critic_json == ""
+        assert parse_critic_action(r1.critic_json).is_err()
+
+        let prose = acp_chunk_line("All stills look sharp and well lit.")
+        std.sys.Fs.write_atomic("${log_dir}/Verify.stdout.log", std.bytes.of_str("${prose}${end_only}"))?
+        let r2 = acp_slot_result_live(project, plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert r2.outcome is .Completed
+        assert r2.critic_json == ""
+
+        let empty = acp_slot_result_live("/proj_missing_log", plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert empty.critic_json == ""
+    }
+}
+
+test "regression: extract_acp_critic_json reassembles split chunks and ignores thoughts and outgoing prompt" {
+    let outgoing = "-> {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"text\":\"example {\\\"verdict\\\":\\\"Clean\\\"}\"}}\n"
+    let thought = acp_thought_line("Thinking about {\"verdict\":\"Clean\"} before checking.")
+    let c1 = acp_chunk_line("Review complete:\n```json\n{\"verdict\":\"ParamTuned\",")
+    let c2 = acp_chunk_line("\"shot_id\":\"S02\",\"verify_frame\":144,\"override_json\":{\"exposure\":0.35}}\n```\n")
+    let transcript = "${outgoing}${thought}${c1}${c2}${acp_end_turn_line()}"
+
+    match cutaway.harness.extract_acp_critic_json(transcript) {
+        .Some(raw) => match parse_critic_action(raw) {
+            .Ok(.ParamTuned { override_json, shot_id, verify_frame }) => {
+                assert shot_id == "S02"
+                assert verify_frame == 144
+                assert override_json.contains("exposure")
+            }
+            _ => std.test.fail_msg("expected ParamTuned extracted from split ACP chunks"),
+        },
+        .None => std.test.fail_msg("expected extracted ParamTuned JSON"),
+    }
+}
+
+test "regression: extract_critic_verdict_json skips non-critic Ready receipts and keeps last verdict" {
+    let text = "Receipt: {\"shot_id\":\"S01\",\"domain\":\"Geo\",\"artifact_sha256\":\"${CRITIC_TEST_SHA}\",\"metrics_json\":\"{}\",\"verdict\":\"Ready\"}\n"
+    let no_critic = cutaway.harness.extract_critic_verdict_json(text)
+    assert no_critic is .None
+
+    let with_bounce = "${text}Draft: {\"verdict\":\"Clean\"}\nFinal: {\"verdict\":\"BounceSlot\",\"slot_id\":\"Geo\",\"reason\":\"unmatched } brace in text\"}"
+    match cutaway.harness.extract_critic_verdict_json(with_bounce) {
+        .Some(raw) => match parse_critic_action(raw) {
+            .Ok(.BounceSlot { slot_id, reason }) => {
+                assert slot_id == "Geo"
+                assert reason == "unmatched } brace in text"
+            }
+            _ => std.test.fail_msg("expected BounceSlot as final critic verdict"),
+        },
+        .None => std.test.fail_msg("expected extracted BounceSlot verdict"),
+    }
+}
+
+test "regression: extract_critic_verdict_json supports array content blocks and rejects bogus verdicts" {
+    let line = "<- {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"verdict\\\":\\\"Clean\\\"}\"}]}}}\n"
+    assert cutaway.harness.extract_acp_critic_json(line) is .Some("{\"verdict\":\"Clean\"}")
+    assert cutaway.harness.extract_critic_verdict_json("{\"verdict\":\"Invented\"}") is .None
+    assert cutaway.harness.extract_critic_verdict_json("{\"exposure\":0.5}") is .None
+}
+
+test "regression: read_acp_critic_json reads stdout log on MemFs and refuses symlinks" {
+    provide { std.sys.MemFs } {
+        let project = "/proj_acp"
+        let log_dir = "${project}/.cutaway/logs"
+        std.sys.Fs.make_dir_all(log_dir)?
+        let transcript = "${acp_chunk_line("{\"verdict\":\"Clean\"}")}${acp_end_turn_line()}"
+        std.sys.Fs.write_atomic("${log_dir}/Verify.stdout.log", std.bytes.of_str(transcript))?
+        let plan = slot_plan_for(.Critic, "S01")
+        let res = acp_slot_result_live(project, plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert res.outcome is .Completed
+        assert parse_critic_action(res.critic_json) is .Ok(.Clean)
+
+        // Wave 2 slots never treat stdout transcripts as critic_json.
+        let geo_plan = slot_plan_for(.Geo, "S01")
+        std.sys.Fs.write_atomic("${log_dir}/Geo.stdout.log", std.bytes.of_str(transcript))?
+        let geo_res = acp_slot_result_live(project, geo_plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert geo_res.critic_json == ""
+
+        // Symlinked log file fails closed and leaves critic_json empty.
+        let sym_proj = "/proj_acp_sym"
+        std.sys.Fs.make_dir_all("${sym_proj}/.cutaway/logs")?
+        std.sys.Fs.symlink("${log_dir}/Verify.stdout.log", "${sym_proj}/.cutaway/logs/Verify.stdout.log")?
+        assert cutaway.harness.read_acp_critic_json(sym_proj, "Verify") is .Err(_)
+        let sym_res = acp_slot_result_live(sym_proj, plan, .Ok(.Success { stop_reason: "end_turn" }))
+        assert sym_res.critic_json == ""
+    }
+}
+
+test "regression: critic_json_from_receipt handles Clean, ParamTuned, BounceSlot and fails closed" {
+    let clean = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{}", verdict: "Clean" }
+    assert critic_json_from_receipt(clean) is .Some("{\"verdict\":\"Clean\"}")
+
+    let tuned = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{\"shot_id\":\"S01\",\"verify_frame\":90,\"override_json\":{\"exposure\":0.25}}", verdict: "ParamTuned" }
+    match critic_json_from_receipt(tuned) {
+        .Some(raw) => match parse_critic_action(raw) {
+            .Ok(.ParamTuned { override_json, shot_id, verify_frame }) => {
+                assert shot_id == "S01"
+                assert verify_frame == 90
+                assert override_json.contains("exposure")
+            }
+            _ => std.test.fail_msg("expected ParamTuned from receipt"),
+        },
+        .None => std.test.fail_msg("expected critic JSON from ParamTuned receipt"),
+    }
+
+    let tuned_str = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{\"shot_id\":\"S02\",\"verify_frame\":180,\"params_override\":\"{\\\"dof_stop\\\":2.8}\"}", verdict: "ParamTuned" }
+    match critic_json_from_receipt(tuned_str) {
+        .Some(raw) => match parse_critic_action(raw) {
+            .Ok(.ParamTuned { override_json, shot_id, verify_frame }) => {
+                assert shot_id == "S02"
+                assert verify_frame == 180
+                assert override_json.contains("dof_stop")
+            }
+            _ => std.test.fail_msg("expected ParamTuned from string params_override receipt"),
+        },
+        .None => std.test.fail_msg("expected critic JSON from string params_override receipt"),
+    }
+
+    let bounce = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{\"slot_id\":\"Materials\",\"reason\":\"flat 0.55 plastic roughness\"}", verdict: "BounceSlot" }
+    match critic_json_from_receipt(bounce) {
+        .Some(raw) => match parse_critic_action(raw) {
+            .Ok(.BounceSlot { slot_id, reason }) => {
+                assert slot_id == "Materials"
+                assert reason == "flat 0.55 plastic roughness"
+            }
+            _ => std.test.fail_msg("expected BounceSlot from receipt"),
+        },
+        .None => std.test.fail_msg("expected critic JSON from BounceSlot receipt"),
+    }
+
+    // Missing required fields fail closed instead of inventing defaults.
+    let bad_tuned = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{\"ok\":true}", verdict: "ParamTuned" }
+    assert critic_json_from_receipt(bad_tuned) is .None
+    let bad_bounce = cutaway.harness.Receipt { shot_id: "", domain: "All", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{\"slot_id\":\"Geo\"}", verdict: "BounceSlot" }
+    assert critic_json_from_receipt(bad_bounce) is .None
+    let ready = cutaway.harness.Receipt { shot_id: "S01", domain: "Geo", artifact_sha256: CRITIC_TEST_SHA.clone(), metrics_json: "{}", verdict: "Ready" }
+    assert critic_json_from_receipt(ready) is .None
+}
+
+test "regression: attach_verify_receipt falls back to committed Verify receipt after before_id" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verify-receipt-fallback")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.path()
+        let seeds = cutaway.board.canonical_slot_seeds()
+        match cutaway.board.ensure_whiteboard_seeded(project, "demo_verify", "prompt", "http://localhost:3000", 1800, seeds) {
+            .Ok(_) => (),
+            .Err(why) => { std.test.fail_msg(why); return }
+        }
+        let db = cutaway.board.open_board_rw("${project}/.cutaway/whiteboard.db")?
+        defer bsqlite.Database.close(move db)
+        let before = match latest_receipt_id(project, "Verify") {
+            .Ok(id) => id,
+            .Err(why) => { std.test.fail_msg(why); return }
+        }
+        let _ = db.exec("INSERT INTO receipts (slot_id, shot_id, domain, artifact_sha256, metrics_json, verdict, created_at_ms) VALUES ('Verify', NULL, 'Verify', '${CRITIC_TEST_SHA}', '{\"shot_id\":\"S02\",\"verify_frame\":144,\"override_json\":{\"exposure\":0.2}}', 'ParamTuned', 100)")?
+
+        let plan = slot_plan_for(.Critic, "S01")
+        let empty_res = SlotResult { slot_id: "Verify", outcome: .Completed, receipt: .None, critic_json: "" }
+        let resolved = attach_live_receipt(project, plan, before, move empty_res)
+        assert resolved.outcome is .Completed
+        match parse_critic_action(resolved.critic_json) {
+            .Ok(.ParamTuned { override_json, shot_id, verify_frame }) => {
+                assert shot_id == "S02"
+                assert verify_frame == 144
+                assert override_json.contains("exposure")
+            }
+            _ => std.test.fail_msg("expected ParamTuned from committed Verify receipt"),
+        }
+
+        // Stale receipts at or before before_id are ignored.
+        let latest = match latest_receipt_id(project, "Verify") {
+            .Ok(id) => id,
+            .Err(why) => { std.test.fail_msg(why); return }
+        }
+        let stale_res = SlotResult { slot_id: "Verify", outcome: .Completed, receipt: .None, critic_json: "" }
+        let untouched = attach_live_receipt(project, plan, latest, move stale_res)
+        assert untouched.critic_json == ""
+    }
+}
+
+test "regression: verify_override_cmd threads verify_frame instead of hardcoding frame 0" {
+    let ver_cfg = default_config("/proj", "demo_one")
+    let temp_path = "/proj/.cutaway/params.override.tmp.json"
+    let cmd = match verify_override_cmd(ver_cfg, temp_path, 144) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert cmd.program == "./target/demo_one"
+    assert cmd.args[0] == "--stills"
+    assert cmd.args[1] == "/proj/${STILLS_VERIFY_TMP_DIR}"
+    assert cmd.args[2] == "--at"
+    assert cmd.args[3] == "f144"
+    assert cmd.args[4] == "--params-json"
+    assert cmd.args[5] == temp_path
+    assert cmd.args[6] == "--json"
+
+    let zero_cmd = match verify_override_cmd(ver_cfg, temp_path, 0) {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    assert zero_cmd.args[3] == "f0"
+}
