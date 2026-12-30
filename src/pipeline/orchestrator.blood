@@ -19,7 +19,7 @@ pub const MAX_CRITIC_CYCLES: u64 = 2
 priv const PROGRESS_DETAIL_MAX_BYTES: u64 = 200
 
 /// Configuration for one `cutaway build` orchestration run.
-pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub prompt: str, pub webapp_url: str, pub duration_frames: u64, pub harness: cutaway.harness.DriverKind, pub concurrency: u64, pub cutaway_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub telltale_uds: str, pub no_telltale: bool }
+pub struct OrchestratorConfig { pub project_dir: str, pub demo_slug: str, pub prompt: str, pub webapp_url: str, pub duration_frames: u64, pub harness: cutaway.harness.DriverKind, pub concurrency: u64, pub cutaway_bin: str, pub work_dir: str, pub shots: Vec<ShotFrameSpec>, pub max_bounces: u64, pub audio_backend: cutaway.cli.AudioBackend, pub telltale_uds: str, pub no_telltale: bool }
 /// One scheduled DAG node derived from a specialist role (SPEC.md §6).
 pub struct SlotPlan { pub wave: u64, pub role: cutaway.harness.Role, pub slot_id: str, pub shot_id: str, pub owned_file: str, pub slot_domain: str }
 /// Lifecycle state reported on a plain single-line progress record.
@@ -43,7 +43,7 @@ priv struct Wave2Input { cfg: OrchestratorConfig, plan: SlotPlan, prompt: str, a
 
 /// Returns an `OrchestratorConfig` populated with SPEC.md §3.2 / §8 / §9.2 defaults.
 pub fn default_orchestrator_config(project_dir: str, demo_slug: str, harness: cutaway.harness.DriverKind, cutaway_bin: str, move shots: Vec<ShotFrameSpec>) -> OrchestratorConfig {
-    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), prompt: "", webapp_url: "", duration_frames: DEFAULT_DURATION_FRAMES, harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, cutaway_bin: cutaway_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, telltale_uds: "", no_telltale: false }
+    OrchestratorConfig { project_dir: project_dir.clone(), demo_slug: demo_slug.clone(), prompt: "", webapp_url: "", duration_frames: DEFAULT_DURATION_FRAMES, harness: harness.clone(), concurrency: DEFAULT_CONCURRENCY, cutaway_bin: cutaway_bin.clone(), work_dir: "${project_dir}/.cutaway/work", shots: shots, max_bounces: MAX_CRITIC_CYCLES, audio_backend: .Auto, telltale_uds: "", no_telltale: false }
 }
 
 /// Validates slug, paths, metadata, concurrency, bounce ceiling and shot list before running any wave.
@@ -184,7 +184,7 @@ priv fn run_initial_waves(cfg: OrchestratorConfig, plan: [SlotPlan], mut state: 
     let inputs = Vec.with_capacity(w2.len())
     for p in w2 {
         let attempt = current_bounces(state.bounces, p.slot_id).to_u64() + 1
-        let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(text) => text, .Err(why) => return .Some(fail_outcome(2, p.slot_id, why, mut state, on_progress)) }
+        let prompt = match slot_prompt_for(cfg, p, state.receipts.clone()) { .Ok(text) => text, .Err(why) => return .Some(fail_outcome(2, p.slot_id, why, mut state, on_progress)) }
         record_event(mut state, 2, p.slot_id, cutaway.harness.role_name(p.role), .Running, attempt, "started", on_progress)
         inputs.push(Wave2Input { cfg: clone_config(cfg), plan: clone_plan(p), prompt: prompt, attempt: attempt })
     }
@@ -239,7 +239,7 @@ pub fn next_slot_attempt(p: SlotPlan, mut state: RunState, on_progress: (Progres
 }
 
 priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, run_slot: fn(OrchestratorConfig, SlotPlan, str, u64) -> SlotResult, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> {
-    let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
+    let prompt = match slot_prompt_for(cfg, p, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
         match handle_slot_outcome(cfg, p, run_slot(cfg, p, prompt, attempt), attempt, mut state, on_progress) {
@@ -250,7 +250,7 @@ priv fn run_slot_with_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: R
 }
 
 priv fn run_live_slot_retries(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
-    let prompt = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
+    let prompt = match slot_prompt_for(cfg, p, state.receipts.clone()) { .Ok(t) => t, .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) }
     loop {
         let attempt = next_slot_attempt(p, mut state, on_progress)
         let s_start = std.sys.Clock.now(); let res = run_harness_slot(cfg, p, prompt); emit_slot_ms(cfg, p, ms_since(s_start)); emit_capture_receipt(cfg, p, res)
@@ -473,5 +473,5 @@ pub fn emit_capture_receipt(cfg: OrchestratorConfig, p: SlotPlan, res: SlotResul
 pub fn clone_config(c: OrchestratorConfig) -> OrchestratorConfig {
     let shots = Vec.with_capacity(c.shots.len())
     for s in c.shots { shots.push(ShotFrameSpec { shot_id: s.shot_id.clone(), mid_frame: s.mid_frame, hero_frame: s.hero_frame, is_3d: s.is_3d }) }
-    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), prompt: c.prompt.clone(), webapp_url: c.webapp_url.clone(), duration_frames: c.duration_frames, harness: c.harness.clone(), concurrency: c.concurrency, cutaway_bin: c.cutaway_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
+    OrchestratorConfig { project_dir: c.project_dir.clone(), demo_slug: c.demo_slug.clone(), prompt: c.prompt.clone(), webapp_url: c.webapp_url.clone(), duration_frames: c.duration_frames, harness: c.harness.clone(), concurrency: c.concurrency, cutaway_bin: c.cutaway_bin.clone(), work_dir: c.work_dir.clone(), shots: shots, max_bounces: c.max_bounces, audio_backend: c.audio_backend, telltale_uds: c.telltale_uds.clone(), no_telltale: c.no_telltale }
 }

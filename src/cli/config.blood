@@ -17,6 +17,7 @@ pub fn parse_demo_toml(text: str) -> Invocation fails { ArgError } {
     let doc = toml_document(text)?
     let project = doc.get_table("project") ?? empty_table()
     let harness = doc.get_table("harness") ?? empty_table()
+    let audio = doc.get_table("audio") ?? empty_table()
     let render = doc.get_table("render") ?? empty_table()
     let inv = defaults(.Build)
     inv.name = project.get_str("name") ?? inv.name
@@ -26,6 +27,7 @@ pub fn parse_demo_toml(text: str) -> Invocation fails { ArgError } {
     inv.duration_s = positive(project, "project", "duration_s", 30)?
     inv.harness = harness.get_str("driver") ?? inv.harness
     inv.concurrency = positive(harness, "harness", "concurrency", 4)?
+    inv.audio_backend = audio_backend_config(audio)?
     inv.preset = render.get_str("preset") ?? inv.preset
     inv.spp = positive(render, "render", "spp", 64)?
     inv.bounces = positive(render, "render", "bounces", 8)?
@@ -55,6 +57,17 @@ fn positive(table: toml.Value, section: str, key: str, fallback: u64) -> u64 fai
             }
             n.to_u64()
         }
+    }
+}
+
+/// Reads `[audio].backend`, defaulting to `AudioBackend.Auto` when absent.
+fn audio_backend_config(table: toml.Value) -> AudioBackend fails { ArgError } {
+    match table.get_str("backend") {
+        .None => .Auto,
+        .Some(raw) => match parse_audio_backend_opt(raw) {
+            .Some(backend) => backend,
+            .None => fail .BadConfig { key: "audio.backend", reason: "must be bloodsynth, fal or auto" },
+        },
     }
 }
 

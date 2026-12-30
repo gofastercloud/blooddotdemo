@@ -101,6 +101,7 @@ pub fn build_orchestrator_config(project_dir: str, cutaway_bin: str, inv: cutawa
     cfg.webapp_url = inv.url.clone()
     cfg.duration_frames = duration_frames
     cfg.concurrency = inv.concurrency
+    cfg.audio_backend = inv.audio_backend
     cfg.telltale_uds = inv.telltale_uds.clone()
     cfg.no_telltale = inv.no_telltale
     let _ = cutaway.pipeline.validate_orchestrator_config(cfg)?

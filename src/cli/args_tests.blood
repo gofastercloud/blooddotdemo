@@ -43,7 +43,22 @@ test "build applies SPEC defaults when options are omitted" {
     assert inv.concurrency == 4
     assert inv.duration_s == 30
     assert !inv.draft_audio
+    assert inv.audio_backend is .Auto
     assert inv.cdp_url == ""
+}
+
+test "build parses --audio-backend and rejects unknown values" {
+    let bs = parse(["build", "--prompt", "p", "--url", "u", "--audio-backend", "bloodsynth"])?
+    assert bs.audio_backend is .Bloodsynth
+    assert audio_backend_name(bs.audio_backend) == "bloodsynth"
+    let fal = parse(["build", "--prompt", "p", "--url", "u", "--audio-backend=fal"])?
+    assert fal.audio_backend is .Fal
+    assert audio_backend_name(fal.audio_backend) == "fal"
+    let auto = parse(["build", "--prompt", "p", "--url", "u", "--audio-backend=auto"])?
+    assert auto.audio_backend is .Auto
+    assert audio_backend_name(auto.audio_backend) == "auto"
+    assert args_error(["build", "--prompt", "p", "--url", "u", "--audio-backend", "eleven"]) == "--audio-backend must be one of bloodsynth|fal|auto, got 'eleven'"
+    assert args_error(["preview", "--audio-backend", "fal"]) == "option '--audio-backend' does not apply to 'cutaway preview'"
 }
 
 test "build accepts the claude harness and rejects others" {
@@ -166,12 +181,27 @@ test "demo.toml values populate a build invocation" {
     assert inv.denoise == "builtin"
 }
 
+test "demo.toml audio.backend parses valid values and rejects unknown ones" {
+    let bs = parse_demo_toml("[audio]\nbackend = \"bloodsynth\"\n")?
+    assert bs.audio_backend is .Bloodsynth
+    let fal = parse_demo_toml("[audio]\nbackend = \"fal\"\n")?
+    assert fal.audio_backend is .Fal
+    let auto = parse_demo_toml("[audio]\nbackend = \"auto\"\n")?
+    assert auto.audio_backend is .Auto
+    let bad = match parse_demo_toml_result("[audio]\nbackend = \"midi\"\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert bad == "demo.toml key 'audio.backend': must be bloodsynth, fal or auto"
+}
+
 test "demo.toml missing sections fall back to SPEC defaults" {
     let inv = parse_demo_toml("[project]\nname = \"x\"\n")?
     assert inv.start_cmd == ""
     assert inv.harness == "agy"
     assert inv.concurrency == 4
     assert inv.duration_s == 30
+    assert inv.audio_backend is .Auto
     assert inv.preset == "print"
     assert inv.spp == 64
     assert inv.bounces == 8

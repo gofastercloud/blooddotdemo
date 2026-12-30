@@ -150,3 +150,52 @@ test "resolve_project_dir ignores stale PWD and resolve_cutaway_bin falls back s
         assert resolve_project_dir() == "."
     }
 }
+
+test "build_orchestrator_config forwards --audio-backend and defaults to Auto" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/demo.toml", std.bytes.of_str("[project]\nname = \"aud_demo\"\n"))?
+
+        let def_inv = cutaway.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173"])?
+        assert match build_orchestrator_config("/proj", "/usr/local/bin/cutaway", def_inv) {
+            .Ok(c) => c.audio_backend is .Auto,
+            .Err(_) => false,
+        }
+
+        let bs_inv = cutaway.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173", "--audio-backend", "bloodsynth"])?
+        assert match build_orchestrator_config("/proj", "/usr/local/bin/cutaway", bs_inv) {
+            .Ok(c) => c.audio_backend is .Bloodsynth,
+            .Err(_) => false,
+        }
+
+        let fal_inv = cutaway.cli.parse(["build", "--prompt", "hi", "--url", "http://127.0.0.1:4173", "--audio-backend=fal"])?
+        assert match build_orchestrator_config("/proj", "/usr/local/bin/cutaway", fal_inv) {
+            .Ok(c) => c.audio_backend is .Fal,
+            .Err(_) => false,
+        }
+
+        let auto_dir = cutaway.pipeline.audio_backend_directive(.Auto)
+        assert auto_dir.contains("Audio backend (auto)")
+        assert auto_dir.contains("offline Bloodsynth")
+        assert auto_dir.contains("Fal/TTS strictly for voiceover and word_cues")
+        let bs_dir = cutaway.pipeline.audio_backend_directive(.Bloodsynth)
+        assert bs_dir.contains("Audio backend (bloodsynth)")
+        assert bs_dir.contains("bloodsynth_client")
+        let fal_dir = cutaway.pipeline.audio_backend_directive(.Fal)
+        assert fal_dir.contains("Audio backend (fal)")
+
+        let cfg = cutaway.pipeline.default_orchestrator_config("/proj", "aud_demo", cutaway.harness.DriverKind.Agy, "/usr/local/bin/cutaway", [cutaway.pipeline.ShotFrameSpec { shot_id: "S01", mid_frame: 30, hero_frame: 59, is_3d: true }])
+        let aud_plan = cutaway.pipeline.slot_plan_for(.Audio, "S01")
+        let aud_prompt = cutaway.pipeline.slot_prompt_for(cfg, aud_plan, Vec.new())
+        assert match aud_prompt {
+            .Ok(t) => t.contains("Audio backend (auto)") && t.contains("BeatGrid-aligned Bloodsynth JSON cue sheets"),
+            .Err(_) => false,
+        }
+        let geo_plan = cutaway.pipeline.slot_plan_for(.Geo, "S01")
+        let geo_prompt = cutaway.pipeline.slot_prompt_for(cfg, geo_plan, Vec.new())
+        assert match geo_prompt {
+            .Ok(t) => !t.contains("Audio backend ("),
+            .Err(_) => false,
+        }
+    }
+}

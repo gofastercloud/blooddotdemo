@@ -136,13 +136,7 @@ test "format_receipt refuses metrics over the 1024-byte limit and accepts just u
 test "build_prompt names the slot, owned file and upstream receipts" {
     let rs = Vec.new()
     rs.push(sample_receipt())
-    let text = match build_prompt(.Capture, "Capture", "S01", rs) {
-        .Ok(t) => t,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            ""
-        }
-    }
+    let text = match build_prompt(.Capture, "Capture", "S01", rs) { .Ok(t) => t, .Err(why) => { std.test.fail_msg(why); "" } }
     assert text.contains("Slot: Capture   Shot: S01")
     assert text.contains("Edit ONLY film/captures.blood")
     assert !text.contains("film/film/")
@@ -166,13 +160,7 @@ test "prompts are prefix-stable across roles and across slots or shots" {
 }
 
 test "critic prompt is read-only, parameter-first, and emits override_json in ParamTuned" {
-    let text = match build_prompt(.Critic, "Critic", "S03", Vec.new()) {
-        .Ok(t) => t,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            ""
-        }
-    }
+    let text = prompt_or_fail(.Critic, "Critic", "S03")
     assert text.contains("READ-ONLY")
     assert !text.contains("Edit ONLY film/")
     assert text.contains("ParamTuned")
@@ -189,13 +177,7 @@ test "critic prompt is read-only, parameter-first, and emits override_json in Pa
 }
 
 test "producer prompt is self-contained without cutaway-director SKILL.md and keeps the keyframe-first rule" {
-    let text = match build_prompt(.Producer, "Producer", "S01", Vec.new()) {
-        .Ok(t) => t,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            ""
-        }
-    }
+    let text = prompt_or_fail(.Producer, "Producer", "S01")
     assert !text.contains(".agents/skills/cutaway-director/SKILL.md")
     assert !text.contains("cutaway-director")
     assert text.contains("Director guide:")
@@ -212,22 +194,10 @@ test "producer prompt is self-contained without cutaway-director SKILL.md and ke
 test "only the producer prompt carries the director guide" {
     let rs = Vec.new()
     rs.push(sample_receipt())
-    let capture = match build_prompt(.Capture, "Capture", "S01", rs) {
-        .Ok(t) => t,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            ""
-        }
-    }
+    let capture = match build_prompt(.Capture, "Capture", "S01", rs) { .Ok(t) => t, .Err(why) => { std.test.fail_msg(why); "" } }
     assert !capture.contains("cutaway-director")
     assert !capture.contains("Director guide:")
-    let critic = match build_prompt(.Critic, "Critic", "S01", Vec.new()) {
-        .Ok(t) => t,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            ""
-        }
-    }
+    let critic = prompt_or_fail(.Critic, "Critic", "S01")
     assert !critic.contains("cutaway-director")
     assert !critic.contains("Director guide:")
 }
@@ -286,7 +256,13 @@ test "enriched Wave 1-4 prompts carry verified Bloodshot reference idioms under 
     assert mat.len() <= PROMPT_MAX_BYTES
 
     let aud = prompt_or_fail(.Audio, "Audio", "")
-    assert aud.contains("BeatGrid")
+    assert aud.contains("BeatGrid-aligned Bloodsynth JSON cue sheets")
+    assert aud.contains("music beds, transitions, Foley, and BeatGrid-synced UI SFX")
+    assert aud.contains("bloodsynth_client")
+    assert aud.contains("wav_mux")
+    assert aud.contains("PCM16")
+    assert aud.contains("Fal/TTS strictly for voiceover and word_cues")
+    assert aud.contains("48 kHz")
     assert aud.contains("-16.5 LUFS")
     assert aud.contains("-1.6 dBTP")
     assert aud.contains("bounce_loop")

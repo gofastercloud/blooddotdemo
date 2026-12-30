@@ -14,6 +14,16 @@ pub enum Command {
     McpBoard
 }
 
+/// Audio synthesis backend for music beds, transitions, Foley, and BeatGrid-synced UI SFX.
+/// Under `Auto`, Cutaway uses offline Bloodsynth for those stems and keeps Fal/TTS strictly for
+/// voiceover and `word_cues`.
+@derive(Copy)
+pub enum AudioBackend {
+    Bloodsynth
+    Fal
+    Auto
+}
+
 /// Every option `cutaway` understands, normalised into one record. Fields a subcommand does not
 /// use keep their defaults from `defaults`.
 pub struct Invocation {
@@ -27,6 +37,7 @@ pub struct Invocation {
     pub cdp_url: str
     pub storage_state: str
     pub draft_audio: bool
+    pub audio_backend: AudioBackend
     pub concurrency: u64
     pub mode: str
     pub shot: str
@@ -160,6 +171,7 @@ pub fn defaults(move command: Command) -> Invocation {
         cdp_url: "",
         storage_state: "",
         draft_audio: false,
+        audio_backend: .Auto,
         concurrency: 4,
         mode: "interactive",
         shot: "",
@@ -230,7 +242,7 @@ fn known_flag(flag: str) -> bool {
 
 /// The option set of `cutaway build`.
 fn build_flag(flag: str) -> bool {
-    flag == "--prompt" || flag == "--url" || flag == "--name" || flag == "--duration" || flag == "--harness" || flag == "--cdp-url" || flag == "--storage-state" || flag == "--draft-audio" || flag == "--concurrency"
+    flag == "--prompt" || flag == "--url" || flag == "--name" || flag == "--duration" || flag == "--harness" || flag == "--cdp-url" || flag == "--storage-state" || flag == "--draft-audio" || flag == "--audio-backend" || flag == "--concurrency"
 }
 
 /// Applies one `--flag value` pair. Rejects flags that the subcommand does not accept.
@@ -249,6 +261,7 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
     if flag == "--cdp-url" { inv.cdp_url = value.clone() }
     if flag == "--storage-state" { inv.storage_state = value.clone() }
     if flag == "--draft-audio" { inv.draft_audio = value == "true" }
+    if flag == "--audio-backend" { inv.audio_backend = parse_audio_backend(flag, value)? }
     if flag == "--concurrency" { inv.concurrency = count(flag, value)? }
     if flag == "--mode" { inv.mode = value.clone() }
     if flag == "--shot" { inv.shot = value.clone() }
@@ -386,5 +399,30 @@ fn command_label(command: Command) -> str {
         .Preview => "preview",
         .Render => "render",
         .McpBoard => "mcp-board",
+    }
+}
+
+/// Stable lowercase name of an `AudioBackend`.
+pub fn audio_backend_name(backend: AudioBackend) -> str {
+    match backend {
+        .Bloodsynth => "bloodsynth",
+        .Fal => "fal",
+        .Auto => "auto",
+    }
+}
+
+/// Parses `"bloodsynth"`, `"fal"` or `"auto"` into an `AudioBackend`.
+pub fn parse_audio_backend_opt(value: str) -> Option<AudioBackend> {
+    if value == "bloodsynth" { return .Some(.Bloodsynth) }
+    if value == "fal" { return .Some(.Fal) }
+    if value == "auto" { return .Some(.Auto) }
+    .None
+}
+
+/// Parses `--audio-backend` value, failing with `BadChoice` on unknown names.
+fn parse_audio_backend(flag: str, value: str) -> AudioBackend fails { ArgError } {
+    match parse_audio_backend_opt(value) {
+        .Some(backend) => backend,
+        .None => fail .BadChoice { flag: flag.clone(), value: value.clone(), allowed: "bloodsynth|fal|auto" },
     }
 }

@@ -1,0 +1,27 @@
+/// Orchestrator audio-backend prompt helpers split from `orchestrator.blood` to keep modules
+/// within the 450 non-blank LOC budget.
+namespace cutaway.pipeline
+
+/// Returns the Wave 2 `Role.Audio` directive for the selected `AudioBackend`.
+pub fn audio_backend_directive(backend: cutaway.cli.AudioBackend) -> str {
+    let name = cutaway.cli.audio_backend_name(backend)
+    match backend {
+        .Auto => "Audio backend (${name}): use offline Bloodsynth for music beds, transitions, Foley, and BeatGrid-synced UI SFX; keep Fal/TTS strictly for voiceover and word_cues.",
+        .Bloodsynth => "Audio backend (${name}): synthesise all music beds, transitions, Foley, and BeatGrid-synced UI SFX offline via bloodsynth_client and convert stems to 48 kHz PCM16 via wav_mux.",
+        .Fal => "Audio backend (${name}): use Fal.ai stems and TTS for audio assets while keeping 48 kHz PCM16 output and master targets unchanged.",
+    }
+}
+
+/// Builds a slot prompt and, for `Role.Audio`, appends the selected `audio_backend` directive.
+pub fn slot_prompt_for(cfg: OrchestratorConfig, p: SlotPlan, receipts: Vec<cutaway.harness.Receipt>) -> Result<str, str> {
+    let prompt = cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, receipts)?
+    if !(p.role is .Audio) {
+        return .Ok(prompt)
+    }
+    let directive = audio_backend_directive(cfg.audio_backend)
+    let full = "${prompt}\n${directive}\n"
+    if full.len() > cutaway.harness.PROMPT_MAX_BYTES {
+        return .Err("prompt exceeds 8 KiB: ${full.len()} bytes")
+    }
+    .Ok(full)
+}
