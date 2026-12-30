@@ -1,0 +1,223 @@
+/// Deterministic tests for the persistent `board_bloodshot_catalog` cache (`src/board/mcp_catalog_cache.blood`).
+/// All tests run on `std.sys.MemFs`, `std.sys.Env.Test`, `std.sys.Clock.Fixed`, and `std.sys.Process.Test`
+/// with zero `std.sys.Host` access and zero wall-clock sleeps.
+namespace cutaway.board
+
+/// Seeds a minimal Bloodshot workspace under `root` with wrapper script, `BLOOD_SHA`, and `workspace.blood`.
+priv fn cc_seed_workspace(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/scripts")?
+    std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\necho v1\n")?
+    std.sys.write_text("${root}/scripts/BLOOD_SHA", "f3fc22cb0beab5bef698feaf274a7d472deb61af\n")?
+    std.sys.write_text("${root}/workspace.blood", "Workspace { toolchain: \"0.0.23\" }\n")?
+}
+
+/// Builds a canned exit-0 `BytesOutput` carrying `body`.
+priv fn cc_ok_output(body: str) -> std.sys.BytesOutput {
+    std.sys.BytesOutput {
+        status: std.sys.Exit.Code { code: 0 },
+        stdout: std.bytes.of_str(body),
+        stderr: Vec.new<u8>(),
+        truncated: false,
+        timed_out: false,
+        elapsed_ms: 0,
+        spawn: .None,
+    }
+}
+
+/// Parses a `board_bloodshot_catalog` query JSON object, failing the test if malformed.
+priv fn cc_args(query: str, limit: i64) -> std.json.Value needs { std.test.Asserts } {
+    match parse_args("{\"query\":\"${query}\",\"limit\":${limit}}") {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            std.json.Value.Null
+        }
+    }
+}
+
+/// Returns the computed cache path or fails the test.
+priv fn cc_path(root: str, query: str, limit: i64) -> str needs { std.sys.Fs, std.test.Asserts } {
+    match catalog_cache_path(root, "./scripts/bloodshot", query, limit) {
+        .Some(p) => p,
+        .None => {
+            std.test.fail_msg("expected cache path")
+            ""
+        }
+    }
+}
+
+test "valid_catalog_json accepts ok:true objects and rejects errors or plain text" {
+    assert valid_catalog_json("{\"ok\":true,\"query\":\"Mesh3D\",\"total\":0,\"results\":[]}")
+    assert !valid_catalog_json("{\"ok\":false,\"error\":\"boom\"}")
+    assert !valid_catalog_json("{\"query\":\"Mesh3D\"}")
+    assert !valid_catalog_json("not json at all")
+    assert !valid_catalog_json("")
+    assert !valid_catalog_json("[]")
+}
+
+test "catalog_cache_path incorporates script content hash and Bloodshot toolchain fingerprint" {
+    provide { std.sys.MemFs } {
+        let root = "/demo"
+        cc_seed_workspace(root)?
+        let p0 = cc_path(root, "Camera3D", 5)
+        let p_same = cc_path(root, "Camera3D", 5)
+        assert p0 == p_same
+
+        // Changing query or limit yields a different cache key.
+        assert cc_path(root, "Mesh3D", 5) != p0
+        assert cc_path(root, "Camera3D", 6) != p0
+
+        // Changing script contents invalidates the cache key.
+        std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\necho v2\n")?
+        let p_script = cc_path(root, "Camera3D", 5)
+        assert p_script != p0
+
+        // Changing BLOOD_SHA invalidates the cache key.
+        std.sys.write_text("${root}/scripts/BLOOD_SHA", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")?
+        let p_sha = cc_path(root, "Camera3D", 5)
+        assert p_sha != p_script
+
+        // Changing workspace.blood invalidates the cache key.
+        std.sys.write_text("${root}/workspace.blood", "Workspace { toolchain: \"0.0.24\" }\n")?
+        let p_ws = cc_path(root, "Camera3D", 5)
+        assert p_ws != p_sha
+    }
+}
+
+test "bloodshot_catalog_with hits persistent cache and invalidates on script or toolchain change" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        cc_seed_workspace(root)?
+        let obj = cc_args("Camera3D", 3)
+        let payload_v1 = "{\"ok\":true,\"query\":\"Camera3D\",\"total\":1,\"results\":[]}"
+        let payload_v2 = "{\"ok\":true,\"query\":\"Camera3D\",\"total\":2,\"results\":[]}"
+        let payload_v3 = "{\"ok\":true,\"query\":\"Camera3D\",\"total\":3,\"results\":[]}"
+        let calls: u64 = 0
+
+        // First call executes and persists the reply.
+        let r1 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(payload_v1))
+        }
+        assert r1 == .Ok(payload_v1.clone())
+        assert calls == 1
+
+        // Second identical call serves from cache without invoking exec.
+        let r2 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(payload_v2))
+        }
+        assert r2 == .Ok(payload_v1)
+        assert calls == 1
+
+        // Updating the Bloodshot script forces a fresh lookup.
+        std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\necho v2\n")?
+        let r3 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(payload_v2))
+        }
+        assert r3 == .Ok(payload_v2)
+        assert calls == 2
+
+        // Updating BLOOD_SHA forces another fresh lookup.
+        std.sys.write_text("${root}/scripts/BLOOD_SHA", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")?
+        let r4 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(payload_v3))
+        }
+        assert r4 == .Ok(payload_v3)
+        assert calls == 3
+    }
+}
+
+test "catalog cache enforces bounded TTL and rejects future mtimes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        cc_seed_workspace(root)?
+        let obj = cc_args("BevelOptions", 2)
+        let path = cc_path(root, "BevelOptions", 2)
+        let cached = "{\"ok\":true,\"query\":\"BevelOptions\",\"total\":1,\"results\":[]}"
+        let fresh = "{\"ok\":true,\"query\":\"BevelOptions\",\"total\":9,\"results\":[]}"
+
+        write_catalog_cache(root, .Some(path.clone()), cached)
+        // Within TTL relative to Clock.Fixed (ns: 0) -> hit.
+        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: -1000 } })?
+        assert read_catalog_cache(root, .Some(path.clone()), 0) == .Some(cached)
+
+        // Older than CATALOG_CACHE_TTL_NS relative to Clock.Fixed (ns: 0) -> expired miss.
+        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: -(CATALOG_CACHE_TTL_NS + 1) } })?
+        assert read_catalog_cache(root, .Some(path.clone()), 0) == .None
+        let calls: u64 = 0
+        let r = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(fresh))
+        }
+        assert r == .Ok(fresh)
+        assert calls == 1
+
+        // Future mtime relative to now_ns -> fail-closed miss.
+        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 5000 } })?
+        assert read_catalog_cache(root, .Some(path.clone()), 0) == .None
+    }
+}
+
+test "catalog cache bypasses non-ok and non-JSON payloads" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        cc_seed_workspace(root)?
+        let obj = cc_args("Material3D", 4)
+        let err_json = "{\"ok\":false,\"error\":\"nope\"}"
+        let good_json = "{\"ok\":true,\"query\":\"Material3D\",\"total\":1,\"results\":[]}"
+        let calls: u64 = 0
+
+        let r1 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(err_json))
+        }
+        assert r1 == .Ok(err_json)
+        assert calls == 1
+
+        // Must miss because err_json was not cached.
+        let r2 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(good_json))
+        }
+        assert r2 == .Ok(good_json)
+        assert calls == 2
+    }
+}
+
+test "catalog cache refuses symlinked cache directory and symlinked cache entry under MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        let outside = "/outside"
+        cc_seed_workspace(root)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all("${root}/.cutaway")?
+        std.sys.write_text("${outside}/sentinel.json", "{\"ok\":true,\"query\":\"secret\",\"total\":1,\"results\":[]}")?
+
+        // (1) Symlinked .cutaway/cache directory is refused for both read and write.
+        std.sys.Fs.symlink(outside, "${root}/.cutaway/cache")?
+        assert !cache_dirs_safe(root, false)
+        assert !cache_dirs_safe(root, true)
+        let obj = cc_args("Mesh3D", 2)
+        let live = "{\"ok\":true,\"query\":\"Mesh3D\",\"total\":5,\"results\":[]}"
+        let calls: u64 = 0
+        let r1 = bloodshot_catalog_with(root, obj) { _cmd, _limit =>
+            calls += 1
+            .Ok(cc_ok_output(live))
+        }
+        assert r1 == .Ok(live.clone())
+        assert calls == 1
+        assert std.sys.Fs.read_text("${outside}/sentinel.json")? == "{\"ok\":true,\"query\":\"secret\",\"total\":1,\"results\":[]}"
+
+        // (2) Symlinked cache entry file inside real directories is refused and never overwritten.
+        std.sys.Fs.remove("${root}/.cutaway/cache")?
+        assert cache_dirs_safe(root, true)
+        let entry = cc_path(root, "Mesh3D", 2)
+        std.sys.Fs.symlink("${outside}/sentinel.json", entry)?
+        assert read_catalog_cache(root, .Some(entry.clone()), 0) == .None
+        write_catalog_cache(root, .Some(entry.clone()), live)
+        assert std.sys.Fs.read_text("${outside}/sentinel.json")? == "{\"ok\":true,\"query\":\"secret\",\"total\":1,\"results\":[]}"
+    }
+}

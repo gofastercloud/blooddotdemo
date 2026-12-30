@@ -227,7 +227,7 @@ priv fn get_lease(project: str, obj: std.json.Value) -> Result<str, str> needs {
 }
 
 /// Hard byte cap per stream for `board_bloodshot_catalog` subprocess output (64 KiB).
-priv const CATALOG_OUTPUT_MAX_BYTES: u64 = 65536
+pub const CATALOG_OUTPUT_MAX_BYTES: u64 = 65536
 
 /// Executes `cmd` via `std.sys.run_bytes`, capping stdout and stderr at `max_bytes`.
 priv fn spawn_bytes(cmd: std.sys.Command, max_bytes: u64) -> Result<std.sys.BytesOutput, std.sys.IoError> needs { std.sys.Process } {
@@ -239,21 +239,27 @@ priv fn spawn_bytes(cmd: std.sys.Command, max_bytes: u64) -> Result<std.sys.Byte
 }
 
 /// `board_bloodshot_catalog`: runs the resolved `scripts/bloodshot catalog <query> --limit N --json`
-/// with a timeout and `<= 64 KiB` capture cap.
-priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// with a timeout, persistent validated cache and `<= 64 KiB` capture cap.
+priv fn bloodshot_catalog(project: str, obj: std.json.Value) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     bloodshot_catalog_with(project, obj) { cmd, max_bytes => spawn_bytes(cmd, max_bytes) }
 }
 
-/// Runs `board_bloodshot_catalog` through `exec`, keeping command building and truncation testable.
-pub fn bloodshot_catalog_with(project: str, obj: std.json.Value, exec: (std.sys.Command, u64) -> Result<std.sys.BytesOutput, std.sys.IoError> from {}) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Runs `board_bloodshot_catalog` through `exec`, keeping command building, caching and truncation testable.
+pub fn bloodshot_catalog_with(project: str, obj: std.json.Value, exec: (std.sys.Command, u64) -> Result<std.sys.BytesOutput, std.sys.IoError> from {}) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let text = arg_str(obj, "query")?
     let limit = arg_i64(obj, "limit")?
     if !valid_limit(limit) || !valid_catalog_query(text) {
         return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
     }
     let script = resolve_bloodshot_script(project)
+    let cache_path = catalog_cache_path(project, script, text, limit)
+    if read_catalog_cache(project, cache_path, std.sys.Clock.wall().ns) is .Some(hit) {
+        return .Ok(hit)
+    }
     let out = run_in_with(project, script, ["catalog", text, "--limit", "${limit}", "--json"], CATALOG_TIMEOUT_NS, CATALOG_OUTPUT_MAX_BYTES, exec)?
-    finish_run(out, CATALOG_OUTPUT_MAX_BYTES)
+    let body = finish_run(out, CATALOG_OUTPUT_MAX_BYTES)?
+    write_catalog_cache(project, cache_path, body)
+    .Ok(body)
 }
 
 /// `board_check_module`: runs the isolated 0.0.23 `scripts/bloodshot verify <slug>` with a

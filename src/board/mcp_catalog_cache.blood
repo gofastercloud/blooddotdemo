@@ -1,0 +1,184 @@
+/// Persistent, fingerprint-keyed, TTL-bounded disk cache for `board_bloodshot_catalog` replies.
+///
+/// Cache entries live under `<project>/.cutaway/cache/bloodshot-catalog/<sha256>.json`. Every key
+/// incorporates the resolved script path, the script file's SHA-256 content hash, the Bloodshot
+/// workspace version/toolchain fingerprint (`scripts/BLOOD_SHA` and `workspace.blood`), the query,
+/// and the limit. Symlinks anywhere along the cache directory chain or at the entry path are
+/// refused fail-closed, and entries older than `CATALOG_CACHE_TTL_NS` (or with future mtimes) are
+/// ignored so stale catalogue replies are never served indefinitely.
+namespace cutaway.board
+
+/// Cache schema version folded into every cache key.
+priv const CATALOG_CACHE_VERSION: str = "cutaway-catalog-cache-v1"
+
+/// Maximum age for a cached `board_bloodshot_catalog` reply (1 hour, in nanoseconds).
+pub const CATALOG_CACHE_TTL_NS: i64 = 3600000000000
+
+/// Upper bound when reading the resolved Bloodshot script or fingerprint files (1 MiB).
+priv const CATALOG_FINGERPRINT_MAX_BYTES: u64 = 1048576
+
+/// Suffix of a workspace-resolved Bloodshot CLI wrapper path.
+priv const BLOODSHOT_WRAPPER_SUFFIX: str = "/scripts/bloodshot"
+
+/// Returns the SHA-256 cache entry path for `(script, query, limit)`, incorporating the script
+/// content hash and Bloodshot toolchain fingerprint. Returns `.None` if the script cannot be read
+/// safely as a regular file (failing closed on caching rather than serving an unkeyed entry).
+pub fn catalog_cache_path(project: str, script: str, query: str, limit: i64) -> Option<str> needs { std.sys.Fs } {
+    let script_path = script_file_path(project, script)
+    let .Some(script_hash) = file_sha256_nofollow(script_path) else {
+        return .None
+    }
+    let bs_root = bloodshot_root_of(project, script)
+    let blood_sha_hash = file_sha256_nofollow("${bs_root}/scripts/BLOOD_SHA") ?? "missing"
+    let workspace_hash = file_sha256_nofollow("${bs_root}/workspace.blood") ?? "missing"
+    let material = "${CATALOG_CACHE_VERSION}\nscript_path:${script.len()}:${script}\nscript_sha256:${script_hash}\nblood_sha:${blood_sha_hash}\nworkspace:${workspace_hash}\nquery:${query.len()}:${query}\nlimit:${limit}\n"
+    let key = match sha256_hex(std.bytes.of_str(material)) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    .Some("${project}/.cutaway/cache/bloodshot-catalog/${key}.json")
+}
+
+/// Checks that `.cutaway`, `.cutaway/cache`, and `.cutaway/cache/bloodshot-catalog` are real
+/// directories (never symlinks or files). When `create` is true, creates missing directories and
+/// re-checks each with `lstat`.
+pub fn cache_dirs_safe(project: str, create: bool) -> bool needs { std.sys.Fs } {
+    let dirs = ["${project}/.cutaway", "${project}/.cutaway/cache", "${project}/.cutaway/cache/bloodshot-catalog"]
+    for dir in dirs {
+        if !ensure_cache_dir(dir, create) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `text` is a valid, bounded Bloodshot catalogue JSON object with `"ok": true`.
+pub fn valid_catalog_json(text: str) -> bool {
+    if text.len() == 0 || text.len() > CATALOG_OUTPUT_MAX_BYTES {
+        return false
+    }
+    let obj = std.json.Value.parse(text) catch {
+        _ => return false,
+    }
+    if !obj.is_object() {
+        return false
+    }
+    let ok = obj.get("ok") catch {
+        _ => return false,
+    }
+    ok.as_bool() == .Some(true)
+}
+
+/// Reads a fresh, validated cached catalogue JSON reply from `cache_path`, or returns `.None` on
+/// any miss, symlink, expiry, future mtime, or corrupt payload.
+pub fn read_catalog_cache(project: str, cache_path: Option<str>, now_ns: i64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = cache_path else {
+        return .None
+    }
+    if !cache_dirs_safe(project, false) {
+        return .None
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => return .None,
+    }
+    if !is_regular_kind(st.kind) || !cache_fresh(st.modified.ns, now_ns) {
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CATALOG_OUTPUT_MAX_BYTES) catch {
+        _ => return .None,
+    }
+    let text = bytes.to_str() catch {
+        _ => return .None,
+    }
+    if !valid_catalog_json(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Persists `body` atomically into `cache_path` when it is valid catalogue JSON and the cache
+/// directory chain contains no symlinks. Cache write failures are non-fatal.
+pub fn write_catalog_cache(project: str, cache_path: Option<str>, body: str) -> () needs { std.sys.Fs } {
+    let .Some(path) = cache_path else {
+        return
+    }
+    if !valid_catalog_json(body) || !cache_dirs_safe(project, true) {
+        return
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => std.sys.Stat { kind: std.sys.FileKind.File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 },
+        _ => return,
+    }
+    if st.kind == std.sys.FileKind.Symlink || !is_regular_kind(st.kind) {
+        return
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(body)) catch {
+        _ => (),
+    }
+}
+
+/// Resolves a `./`-relative wrapper path against `project`; leaves absolute paths unchanged.
+priv fn script_file_path(project: str, script: str) -> str {
+    if script.starts_with("./") {
+        let rest: str = script[2..script.len()].clone()
+        return "${project}/${rest}"
+    }
+    script.clone()
+}
+
+/// Extracts the Bloodshot workspace root owning `script`.
+priv fn bloodshot_root_of(project: str, script: str) -> str {
+    if script == "./scripts/bloodshot" {
+        return project.clone()
+    }
+    if script.ends_with(BLOODSHOT_WRAPPER_SUFFIX) && script.len() > BLOODSHOT_WRAPPER_SUFFIX.len() {
+        let cut = script.len() - BLOODSHOT_WRAPPER_SUFFIX.len()
+        return script[0..cut].clone()
+    }
+    project.clone()
+}
+
+/// Computes the lowercase SHA-256 hex digest of a regular file without following symlinks.
+priv fn file_sha256_nofollow(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CATALOG_FINGERPRINT_MAX_BYTES) catch {
+        _ => return .None,
+    }
+    let digest = match sha256_hex(std.bytes.Bytes.into_vec(move bytes)) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    .Some(digest)
+}
+
+/// Verifies `dir` is a real directory, creating it first when `create` is true and it is absent.
+priv fn ensure_cache_dir(dir: str, create: bool) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => {
+            if !create {
+                return false
+            }
+            std.sys.Fs.make_dir_all(dir) catch {
+                _ => return false,
+            }
+            let created = std.sys.Fs.lstat(dir) catch {
+                _ => return false,
+            }
+            return is_dir_kind(created.kind)
+        }
+        _ => return false,
+    }
+    is_dir_kind(st.kind)
+}
+
+/// Overflow-safe TTL check: accepts entries aged `0..=CATALOG_CACHE_TTL_NS` and rejects future mtimes.
+priv fn cache_fresh(modified_ns: i64, now_ns: i64) -> bool {
+    if now_ns < modified_ns {
+        return false
+    }
+    let floor = if now_ns >= std.i64.MIN + CATALOG_CACHE_TTL_NS {
+        now_ns - CATALOG_CACHE_TTL_NS
+    } else {
+        std.i64.MIN
+    }
+    modified_ns >= floor
+}

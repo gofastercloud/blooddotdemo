@@ -350,7 +350,7 @@ priv fn canned_stdout_output(bytes: Vec<u8>, limit: u64) -> std.sys.BytesOutput 
 }
 
 /// Runs `bloodshot_catalog_with` against a canned stdout payload of `payload_len` bytes.
-priv fn run_canned_catalog(root: str, obj: std.json.Value, payload_len: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run_canned_catalog(root: str, obj: std.json.Value, payload_len: u64) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let payload = std.bytes.of_str(std.text.repeat("a", payload_len))
     bloodshot_catalog_with(root, obj) { cmd, limit =>
         assert cmd.program == "./scripts/bloodshot"

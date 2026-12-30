@@ -207,6 +207,9 @@ priv fn render_template(role: Role, slot_id: str, shot_id: str) -> str {
     text.push("\nScope: ${scope}\n")
     text.push(meta.director)
     text.push(critic_note(role))
+    if meta.wave == 1 || meta.wave == 2 {
+        text.push(BLOODSHOT_CHEATSHEET)
+    }
     text.push("\nSlot: ${slot_id}   Shot: ${shot_label}   Wave: ${meta.wave}   Domain: ${meta.domain}   Stage: ${meta.slot_domain}\n")
     text
 }
@@ -218,6 +221,10 @@ priv fn critic_note(role: Role) -> str {
         _ => "",
     }
 }
+
+/// Compact (~2 KiB) verified Bloodshot 0.0.23 API cheatsheet injected into Wave 1 and 2 prompts
+/// to cut `board_bloodshot_catalog` retries while keeping the prefix byte-stable across slots.
+priv const BLOODSHOT_CHEATSHEET: str = "\nBloodshot 0.0.23 API cheatsheet (verified; SI metres 1.0 = 1 m):\nTiming/Params:\n- BeatGrid.new(bpm: f64) -> BeatGrid; Seq.new() -> Seq\n- FilmParams.parse(args: Vec<str>) -> FilmParams fails { cli.Usage }\n- params.time_ms(TimeParam { name, domain: .Edit, default_ms, min_ms, max_ms })\n- params.float(FloatParam { name, domain: .Look/.Camera, initial, min, max, unit })\n- Ease.Bezier { x1: f32, y1: f32, x2: f32, y2: f32 } (no Smoothstep on spatial moves)\n- CanvasSpec { deep: true, ..CanvasSpec.hd1080p60() } (960x540 pt at 2x = 1920x1080 px)\nCapture/Video:\n- VideoSource.open(path: str) -> VideoSource needs { Host } fails { Error } (linear: close)\n- Stage.video_clipped(mut st, plate: VideoPlate, t_ns: u64, rect, clip, alpha, overlay)\n- Geometry3D.encoded_image(mut g, bytes: [u8]) -> Map3D fails { Error } (static PNG/JPEG)\nGeometry/Math:\n- v3(x: f32, y: f32, z: f32) -> V3; V3.srgb(r: u8, g: u8, b: u8) -> V3; Transform3D {}\n- Geometry3D {}.add(move mesh: Mesh3D) -> MeshId\n- Mesh3D.beveled(m, BevelOptions { width, segments, angle_deg }) -> Mesh3D\n- Mesh3D.creased_normals(m, crease_deg: f32) -> Mesh3D\n- Mesh3D.decimated(m, DecimateSpec { target_tris, crease_deg, preserve_border }, part_ids)\n- Mesh3D.slab(size: V3, radius: f32) | .panel() | .cylinder(r, h, segs, cap)\n- Mesh3D.ring(inner, outer, height, bevel, segs) | .icosphere(r, subdivs: u32)\n- Mesh3D.lathe(path: [Profile3D], segs) (profile3d(r, y)) | .cyclorama(w, front, back, r, h)\nMaterials (OpenPBR Material3D; avoid default roughness 0.55):\n- Material3D { albedo: V3, roughness, metallic, base_ior, clearcoat, coat_roughness, coat_ior, emission: V3, albedo_map, roughness_map, normal_map, ao_map, emissive_map, triplanar_scale, specular_aa, weather: Weathering {}, masks: MaterialMasks3D {} }\nAudio:\n- MixGraph.new(duration_ns: u64, sample_rate: u32) -> MixGraph (.add_voice, .add_music, .bounce_report)\n- SampleKit.load(dir: str) -> SampleKit needs { Fs } fails { Error }\n- write_wav_i16(path: str, buf: audio.Buffer); audio_to_wav(move src, path: str) -> u64\n- AudioClip.single(path: str) -> AudioClip\nScene/Camera/Grade:\n- Scene3D.instance(mut s, mesh, xf, mat); Scene3D.area_light(mut s, panel, c, t, up, w, h, flux)\n- Camera3D.photograph(eye, target, focus, sensor_height, focal, stop) -> Camera3D\n- CinemaGrade.studio_neutral() -> CinemaGrade\n"
 
 /// Rules shared by every role. They match the lease, whiteboard and receipt contracts.
 // bandage-ignore-next-line test-only-definition -- Wave 1 scaffold: no production caller until the acp/claude drivers and orchestrator wire the harness (SPEC 5, 10); exercised by src/harness/prompts_tests.blood
