@@ -74,6 +74,7 @@ pub fn valid_verdict(verdict: str) -> bool {
 pub fn valid_asset_kind(kind: str) -> bool {
     kind == "ScreenshotPng" || kind == "CaptureMov" || kind == "CaptureWebm"
         || kind == "AudioWav" || kind == "TimestampsJson" || kind == "StillPng"
+        || kind == "BloodModule"
 }
 
 /// True when `rel` is a relative, `/`-separated path with no empty, `.` or `..` segments.

@@ -317,12 +317,13 @@ priv fn row_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
     }
 }
 
-/// Resolves the project directory from `$PWD` when absolute, otherwise `"."`.
-pub fn resolve_project_dir() -> str needs { std.sys.Env } {
-    match std.sys.Env.var_non_empty("PWD") {
-        .Some(p) => if p.starts_with("/") { std.path.normalize(p) } else { "." },
-        .None => ".",
+/// Resolves the project directory from the process working directory via `std.sys.Fs.resolve(".")`
+/// (ignoring potentially stale `$PWD`), falling back to `"."` when unavailable or relative.
+pub fn resolve_project_dir() -> str needs { std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") catch {
+        _ => return ".",
     }
+    if cwd.starts_with("/") { std.path.normalize(cwd) } else { "." }
 }
 
 /// Resolves `cutaway`'s executable path from `argv[0]` when available, otherwise `"cutaway"`.

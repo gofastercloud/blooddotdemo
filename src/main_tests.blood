@@ -134,13 +134,19 @@ test "build_orchestrator_config and build_render_config forward --telltale-uds a
     }
 }
 
-test "resolve_project_dir and resolve_cutaway_bin normalise paths and fall back safely" {
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("PWD", "/work/demo/sub/..")
-        assert resolve_project_dir() == "/work/demo"
+test "resolve_project_dir ignores stale PWD and resolve_cutaway_bin falls back safely" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PWD", "/tmp/stale-pwd-should-be-ignored")
+        let expected = std.path.normalize(std.sys.Fs.resolve(".")?)
+        let got = resolve_project_dir()
+        assert got.starts_with("/")
+        assert got == expected
+        assert got != "/tmp/stale-pwd-should-be-ignored"
         // `std.sys.Env.Test` omits `arg0_bytes`, so `std.os.argv0_bytes()` returns `.None` here.
-        assert resolve_cutaway_bin("/work/demo") == "cutaway"
-        std.sys.Env.Test.set("PWD", "relative")
+        assert resolve_cutaway_bin(got) == "cutaway"
+    }
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PWD", "/tmp/stale-pwd-should-be-ignored")
         assert resolve_project_dir() == "."
     }
 }

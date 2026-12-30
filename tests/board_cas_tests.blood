@@ -27,7 +27,7 @@ test "migrate creates the v1 tables and is idempotent" {
         let db2 = migrate(bsqlite.Database.open_rw(path)?)?
         defer bsqlite.Database.close(move db2)
         assert cas_test_count(mut db2, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")? == 5
-        assert cas_test_count(mut db2, "PRAGMA user_version")? == 1
+        assert cas_test_count(mut db2, "PRAGMA user_version")? == SCHEMA_VERSION
     }
 }
 
@@ -147,6 +147,65 @@ test "RegisterAsset persists cas_assets rows idempotently" {
         assert outs[1] is .AssetRegistered { sha256: _, rel_path: _ }
         assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets")? == 1
         assert cas_test_count(mut db, "SELECT byte_size FROM cas_assets")? == 42
+    }
+}
+
+test "RegisterAsset accepts BloodModule and rejects unknown kinds" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-asset-blood")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let db = open_board_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let sha_ok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let sha_bad = "1111111111111111111111111111111111111111111111111111111111111111"
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha_ok.clone(), kind: "BloodModule", rel_path: ".cutaway/cas/${sha_ok}.blood", byte_size: 128, meta_json: "{}" })
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha_bad.clone(), kind: "InvalidKind", rel_path: ".cutaway/cas/${sha_bad}.blood", byte_size: 128, meta_json: "{}" })
+        let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+        assert outs[0] is .AssetRegistered { sha256: _, rel_path: _ }
+        assert outs[1] is .Rejected { slot_id: _, reason: _ }
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets WHERE kind = 'BloodModule'")? == 1
+    }
+}
+
+test "migrate upgrades existing v1 cas_assets CHECK constraint to accept BloodModule and preserves rows" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("board-migrate-v2")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("whiteboard.db")?
+        let sha_old = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let sha_new = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        {
+            let v1 = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move v1)
+            let _ = v1.exec("CREATE TABLE cas_assets (sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ScreenshotPng', 'CaptureMov', 'CaptureWebm', 'AudioWav', 'TimestampsJson', 'StillPng')), rel_path TEXT NOT NULL, byte_size INTEGER NOT NULL, meta_json TEXT NOT NULL)")?
+            let _ = v1.exec("PRAGMA user_version = 1")?
+            let _ = v1.exec_params("INSERT INTO cas_assets (sha256, kind, rel_path, byte_size, meta_json) VALUES (?, 'StillPng', ?, 42, '{\"w\":1920}')", [bsqlite.OwnedVal.text(sha_old), bsqlite.OwnedVal.text(".cutaway/cas/${sha_old}.png")])?
+            let rejected: Result<i64, bsqlite.Error> = try {
+                .Ok(v1.exec_params("INSERT INTO cas_assets (sha256, kind, rel_path, byte_size, meta_json) VALUES (?, 'BloodModule', ?, 10, '{}')", [bsqlite.OwnedVal.text(sha_new), bsqlite.OwnedVal.text(".cutaway/cas/${sha_new}.blood")])?)
+            } catch {
+                e => .Err(e),
+            }
+            assert rejected.is_err()
+        }
+        let db = open_board_rw(path)?
+        defer bsqlite.Database.close(move db)
+        assert cas_test_count(mut db, "PRAGMA user_version")? == SCHEMA_VERSION
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets WHERE kind = 'StillPng' AND byte_size = 42")? == 1
+        let ch: std.sync.Channel<WriteCmd> = std.sync.Channel.new<WriteCmd>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let _ = submit(ch, WriteCmd.RegisterAsset { sha256: sha_new.clone(), kind: "BloodModule", rel_path: ".cutaway/cas/${sha_new}.blood", byte_size: 99, meta_json: "{}" })
+        let outs = drain(mut db, ch, Vec.new<WriteOutcome>())
+        assert outs[0] is .AssetRegistered { sha256: _, rel_path: _ }
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets")? == 2
+        assert cas_test_count(mut db, "SELECT COUNT(*) FROM cas_assets WHERE kind = 'BloodModule' AND byte_size = 99")? == 1
+        // Re-running migrate on the upgraded database preserves all rows.
+        let db2 = open_board_rw(path)?
+        defer bsqlite.Database.close(move db2)
+        assert cas_test_count(mut db2, "PRAGMA user_version")? == SCHEMA_VERSION
+        assert cas_test_count(mut db2, "SELECT COUNT(*) FROM cas_assets")? == 2
     }
 }
 

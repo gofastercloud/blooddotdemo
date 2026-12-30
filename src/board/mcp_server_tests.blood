@@ -69,12 +69,49 @@ test "plain_ext_of accepts only short lowercase extensions" {
     assert plain_ext_of("film/a.P NG") == ""
 }
 
-test "the tool catalogue builds with all five tools" {
+test "the tool catalogue builds with all five tools and documents asset kind enum" {
     let catalog = build_catalog()
     assert catalog is .Ok(_)
     match catalog {
-        .Ok(c) => assert mcp.Catalog.tools(c).len() == 5,
+        .Ok(c) => {
+            let tools = mcp.Catalog.tools(c)
+            assert tools.len() == 5
+            let schema = mcp.Schema.as_str(tools[1].input_schema)
+            assert tools[1].name == "board_register_asset"
+            assert schema.contains("\"enum\":[\"ScreenshotPng\",\"CaptureMov\",\"CaptureWebm\",\"AudioWav\",\"TimestampsJson\",\"StillPng\",\"BloodModule\"]")
+        }
         .Err(_) => assert false,
+    }
+}
+
+test "valid_asset_kind accepts all seven CAS kinds including BloodModule" {
+    assert valid_asset_kind("ScreenshotPng")
+    assert valid_asset_kind("CaptureMov")
+    assert valid_asset_kind("CaptureWebm")
+    assert valid_asset_kind("AudioWav")
+    assert valid_asset_kind("TimestampsJson")
+    assert valid_asset_kind("StillPng")
+    assert valid_asset_kind("BloodModule")
+    assert !valid_asset_kind("UnknownKind")
+    assert !valid_asset_kind("")
+}
+
+test "register_asset accepts BloodModule and reports accepted kinds on rejection" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Unix.Live } {
+        let root = "demo"
+        mt_project(root)?
+        std.sys.write_text("${root}/film/spec.blood", "namespace demo\npub fn ok() -> bool { true }\n")?
+        let bad = dispatch(root, "board_register_asset", "{\"local_path\":\"film/spec.blood\",\"kind\":\"NotAKind\"}")
+        assert mt_failed(bad)
+        assert mt_text(bad).contains("BloodModule")
+        let ok = dispatch(root, "board_register_asset", "{\"local_path\":\"film/spec.blood\",\"kind\":\"BloodModule\"}")
+        assert !mt_failed(ok)
+        let db = open_board_ro("${root}/.cutaway/whiteboard.db")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT kind, rel_path FROM cas_assets")?
+        assert rows.len() == 1
+        assert mt_row_text(rows, 0, 0) == "BloodModule"
+        assert mt_row_text(rows, 0, 1).ends_with(".blood")
     }
 }
 

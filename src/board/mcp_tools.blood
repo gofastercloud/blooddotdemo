@@ -12,7 +12,7 @@ pub fn build_catalog() -> Result<mcp.Catalog, str> {
     try {
         let tools: Vec<mcp.Tool> = Vec.new()
         tools.push(tool("board_get_lease", "Lease a slot: owned_file, expected_rev, project_meta.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
-        tools.push(tool("board_register_asset", "Hash a project-local file into .cutaway/cas and return its immutable path and sha256.", "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"meta_json\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"kind\"]}")?)
+        tools.push(tool("board_register_asset", "Hash a project-local file into .cutaway/cas and return its immutable path and sha256. Accepted kind values: ScreenshotPng, CaptureMov, CaptureWebm, AudioWav, TimestampsJson, StillPng, BloodModule.", "{\"type\":\"object\",\"properties\":{\"local_path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"ScreenshotPng\",\"CaptureMov\",\"CaptureWebm\",\"AudioWav\",\"TimestampsJson\",\"StillPng\",\"BloodModule\"],\"description\":\"CAS asset kind (one of ScreenshotPng, CaptureMov, CaptureWebm, AudioWav, TimestampsJson, StillPng, BloodModule).\"},\"meta_json\":{\"type\":\"string\"}},\"required\":[\"local_path\",\"kind\"]}")?)
         tools.push(tool("board_bloodshot_catalog", "Search the pinned Bloodshot 0.0.23 catalogue for exact signatures.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\",\"limit\"]}")?)
         tools.push(tool("board_check_module", "Run the Blood type and effect checker for a slot and return its diagnostics.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"}},\"required\":[\"slot_id\"]}")?)
         tools.push(tool("board_commit_receipt", "Commit a receipt iff expected_rev matches the slot's current rev.", "{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"string\"},\"expected_rev\":{\"type\":\"integer\"},\"artifact_sha256\":{\"type\":\"string\"},\"metrics_json\":{\"type\":\"string\"},\"verdict\":{\"type\":\"string\"}},\"required\":[\"slot_id\",\"expected_rev\",\"artifact_sha256\",\"metrics_json\",\"verdict\"]}")?)
@@ -344,7 +344,7 @@ priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> ne
     let kind = arg_str(obj, "kind")?
     let meta_json = arg_opt_str(obj, "meta_json", "{}")?
     if !valid_asset_kind(kind) {
-        return .Err("invalid kind")
+        return .Err("invalid kind: expected one of ScreenshotPng, CaptureMov, CaptureWebm, AudioWav, TimestampsJson, StillPng, BloodModule")
     }
     if !valid_meta_json(meta_json) {
         return .Err("invalid meta_json")

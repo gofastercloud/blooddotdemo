@@ -2,21 +2,26 @@
 namespace cutaway.board
 
 /// Schema version recorded in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1
+pub const SCHEMA_VERSION: i64 = 2
 
-/// Returns the DDL statements that define the whiteboard schema v1.
+/// Returns the `CREATE TABLE IF NOT EXISTS` DDL for `cas_assets` targeting `table_name`.
+priv fn cas_assets_ddl(table_name: str) -> str {
+    "CREATE TABLE IF NOT EXISTS ${table_name} (sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ScreenshotPng', 'CaptureMov', 'CaptureWebm', 'AudioWav', 'TimestampsJson', 'StillPng', 'BloodModule')), rel_path TEXT NOT NULL, byte_size INTEGER NOT NULL, meta_json TEXT NOT NULL)"
+}
+
+/// Returns the DDL statements that define the whiteboard schema v2.
 pub fn ddl_statements() -> Vec<str> {
     let stmts: Vec<str> = Vec.new()
     stmts.push("CREATE TABLE IF NOT EXISTS project_meta (demo_slug TEXT PRIMARY KEY, prompt TEXT NOT NULL, webapp_url TEXT NOT NULL, fps INTEGER NOT NULL DEFAULT 60, width_pt INTEGER NOT NULL DEFAULT 960, height_pt INTEGER NOT NULL DEFAULT 540, dpi_scale INTEGER NOT NULL DEFAULT 2, bpm REAL NOT NULL DEFAULT 120.0, duration_frames INTEGER NOT NULL, lufs_target REAL NOT NULL DEFAULT -16.5, created_at_ms INTEGER NOT NULL)")
     stmts.push("CREATE TABLE IF NOT EXISTS shots (shot_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE, start_frame INTEGER NOT NULL, end_frame INTEGER NOT NULL, shot_kind TEXT NOT NULL CHECK (shot_kind IN ('Hero3DStaticScreen', 'Hero3DLiveVideo', 'FullBleedCapture', 'KineticTitle3D')), ui_route TEXT NOT NULL, narration_script TEXT NOT NULL, visual_brief TEXT NOT NULL, camera_brief TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1)")
     stmts.push("CREATE TABLE IF NOT EXISTS slots (slot_id TEXT PRIMARY KEY, shot_id TEXT, domain TEXT NOT NULL CHECK (domain IN ('Spec', 'Capture', 'Geo', 'Materials', 'Audio', 'Lighting', 'Composite', 'Verify')), owned_file TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('Pending', 'Leased', 'Ready', 'Verified', 'Bounced', 'Failed')), lease_owner TEXT, artifact_sha256 TEXT, bounce_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, rev INTEGER NOT NULL DEFAULT 1)")
     stmts.push("CREATE TABLE IF NOT EXISTS receipts (receipt_id INTEGER PRIMARY KEY AUTOINCREMENT, slot_id TEXT NOT NULL REFERENCES slots(slot_id), shot_id TEXT, domain TEXT NOT NULL, artifact_sha256 TEXT NOT NULL, metrics_json TEXT NOT NULL, verdict TEXT NOT NULL CHECK (verdict IN ('Ready', 'Clean', 'ParamTuned', 'BounceSlot')), created_at_ms INTEGER NOT NULL)")
-    stmts.push("CREATE TABLE IF NOT EXISTS cas_assets (sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ScreenshotPng', 'CaptureMov', 'CaptureWebm', 'AudioWav', 'TimestampsJson', 'StillPng')), rel_path TEXT NOT NULL, byte_size INTEGER NOT NULL, meta_json TEXT NOT NULL)")
+    stmts.push(cas_assets_ddl("cas_assets"))
     stmts
 }
 
-/// Applies WAL journaling, busy timeout and the v1 DDL, then stamps `user_version`.
-/// Idempotent: re-running on an existing database is a no-op for the tables.
+/// Applies WAL journaling, busy timeout, DDL and idempotent v1->v2 migrations, then stamps
+/// `user_version`. Re-running on an existing database preserves rows and is a no-op once current.
 pub fn migrate(move db: bsqlite.Database) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let status: Result<(), bsqlite.Error> = try {
         apply_ddl(mut db)?
@@ -42,20 +47,75 @@ pub fn open_board_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
 }
 
 /// Opens a writable whiteboard database (creating parent directories if needed) and applies
-/// WAL journaling, busy timeout and the idempotent v1 schema.
+/// WAL journaling, busy timeout and the idempotent schema migrations.
 pub fn open_board_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     migrate(bsqlite.Database.open_rw(path)?)?
 }
 
-/// Runs the pragmas and DDL against a borrowed connection.
+/// Reads the stored `PRAGMA user_version`, defaulting to `0` when absent.
+priv fn read_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA user_version")?
+    match rows.cell(0, 0) {
+        .Some(bsqlite.OwnedVal.Int(n)) => n,
+        _ => 0,
+    }
+}
+
+/// True when the existing `cas_assets` table definition lacks `'BloodModule'` in its CHECK constraint.
+priv fn cas_assets_needs_v2(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cas_assets'")?
+    match rows.cell(0, 0) {
+        .Some(v) => match v.as_str() {
+            .Some(sql) => !sql.contains("'BloodModule'"),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Rebuilds `cas_assets` inside a single transaction to widen its `kind` CHECK constraint while
+/// preserving all existing rows, and stamps `user_version = SCHEMA_VERSION`.
+priv fn rebuild_cas_assets_v2(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec("DROP TABLE IF EXISTS cas_assets_new")?
+        db.exec(cas_assets_ddl("cas_assets_new"))?
+        db.exec("INSERT INTO cas_assets_new (sha256, kind, rel_path, byte_size, meta_json) SELECT sha256, kind, rel_path, byte_size, meta_json FROM cas_assets")?
+        db.exec("DROP TABLE cas_assets")?
+        db.exec("ALTER TABLE cas_assets_new RENAME TO cas_assets")?
+        db.exec("PRAGMA user_version = ${SCHEMA_VERSION}")?
+        db.exec("COMMIT")?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = try {
+                let _ = db.exec("ROLLBACK")?
+            } catch {
+                _ => ()
+            }
+            fail e
+        }
+    }
+}
+
+/// Runs the pragmas, DDL and version-gated migrations against a borrowed connection.
 priv fn apply_ddl(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
     db.exec("PRAGMA journal_mode = WAL")?
     db.exec("PRAGMA synchronous = NORMAL")?
     db.exec("PRAGMA foreign_keys = ON")?
     db.set_busy_timeout(std.time.millis(5000))
+    let version = read_user_version(mut db)?
     for stmt in ddl_statements() {
         db.exec(stmt)?
     }
-    db.exec("PRAGMA user_version = ${SCHEMA_VERSION}")?
+    if cas_assets_needs_v2(mut db)? {
+        rebuild_cas_assets_v2(mut db)?
+    } else if version < SCHEMA_VERSION {
+        db.exec("PRAGMA user_version = ${SCHEMA_VERSION}")?
+    }
     ()
 }
