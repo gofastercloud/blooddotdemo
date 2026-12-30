@@ -1,5 +1,6 @@
 /// `cutaway doctor` preflight (SPEC.md §9.1): macOS 15+ arm64, MetalRT, clang `-std=c23`, the cached
-/// Bloodshot 0.0.23 workspace, OIDN 2.5.1, BloodCap, `ffmpeg`/`afconvert`, `$FAL_KEY` and a harness.
+/// Bloodshot 0.0.23 workspace, OIDN 2.5.1, BloodCap, Bloodsynth, `ffmpeg`/`afconvert`, `$FAL_KEY`
+/// and a harness.
 ///
 /// Two layers keep the checks testable. `probe` is the only code that touches the host (env, files,
 /// child processes). `evaluate` is pure: it judges a `HostFacts` record, so `blood test` never spawns.
@@ -14,6 +15,8 @@ pub struct HostFacts {
     pub bloodshot_ws: bool
     pub oidn_present: bool
     pub bloodcap_path: str
+    pub bloodsynth_path: str
+    pub bloodsynth_version: str
     pub ffmpeg: bool
     pub afconvert: bool
     pub fal_key: bool
@@ -43,6 +46,15 @@ pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         .Ok(candidate) => if exists_at(candidate) { candidate } else { "" },
         .Err(_) => "",
     }
+    let bloodsynth = match cutaway.media.resolve_bloodsynth_bin(home, std.sys.Env.var(cutaway.media.BLOODSYNTH_ENV_VAR)) {
+        .Ok(candidate) => if exists_at(candidate) { candidate } else { "" },
+        .Err(_) => "",
+    }
+    let bloodsynth_ver = if bloodsynth != "" {
+        cutaway.media.bloodsynth_version_from(run_stdout(bloodsynth, "--version") ?? "")
+    } else {
+        ""
+    }
     HostFacts {
         macos_version: (run_stdout("sw_vers", "-productVersion") ?? "").trim(),
         arch: (run_stdout("uname", "-m") ?? "").trim(),
@@ -51,6 +63,8 @@ pub fn probe() -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         bloodshot_ws: exists_at("${home}/.cache/cutaway/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}"),
         oidn_present: exists_at("${home}/.local/opt/oidn"),
         bloodcap_path: bloodcap,
+        bloodsynth_path: bloodsynth,
+        bloodsynth_version: bloodsynth_ver,
         ffmpeg: on_path(path_var, "ffmpeg"),
         afconvert: exists_at("/usr/bin/afconvert"),
         fal_key: std.sys.Env.var_non_empty("FAL_KEY").is_some(),
@@ -68,6 +82,7 @@ pub fn evaluate(f: HostFacts) -> Vec<DoctorCheck> {
     out.push(DoctorCheck { name: "Bloodshot 0.0.23 workspace", ok: f.bloodshot_ws, detail: found(f.bloodshot_ws, BLOODSHOT_TOOLCHAIN_DIR, "missing ~/.cache/cutaway/bloodshot/.toolchain/${BLOODSHOT_TOOLCHAIN_DIR}") })
     out.push(DoctorCheck { name: "OIDN 2.5.1", ok: f.oidn_present, detail: found(f.oidn_present, "~/.local/opt/oidn", "missing ~/.local/opt/oidn") })
     out.push(DoctorCheck { name: "BloodCap", ok: f.bloodcap_path != "", detail: found_text(f.bloodcap_path, f.bloodcap_path, "missing ${cutaway.media.DEFAULT_BLOODCAP_BIN} (or set ${cutaway.media.BLOODCAP_ENV_VAR})") })
+    out.push(DoctorCheck { name: "Bloodsynth", ok: f.bloodsynth_path != "" && f.bloodsynth_version != "", detail: bloodsynth_detail(f.bloodsynth_path, f.bloodsynth_version) })
     out.push(DoctorCheck { name: "ffmpeg", ok: f.ffmpeg, detail: found(f.ffmpeg, "on PATH", "not on PATH") })
     out.push(DoctorCheck { name: "afconvert", ok: f.afconvert, detail: found(f.afconvert, "/usr/bin/afconvert", "/usr/bin/afconvert missing") })
     out.push(DoctorCheck { name: "FAL_KEY", ok: f.fal_key, detail: found(f.fal_key, "set (value hidden)", "not set") })
@@ -174,6 +189,17 @@ fn found(ok: bool, yes: str, no: str) -> str {
 /// `detail` for a text check: `yes` when `value` is non-empty, `no` otherwise.
 fn found_text(value: str, yes: str, no: str) -> str {
     if value != "" { yes.clone() } else { no.clone() }
+}
+
+/// Formats the Bloodsynth check detail showing path and parsed `--version`.
+fn bloodsynth_detail(path: str, version: str) -> str {
+    if path == "" {
+        "missing ~/.local/bin/bloodsynth (or set ${cutaway.media.BLOODSYNTH_ENV_VAR})"
+    } else if version == "" {
+        "${path} (--version failed)"
+    } else {
+        "${path} (${version})"
+    }
 }
 
 /// Names which harness is available, or that neither is.

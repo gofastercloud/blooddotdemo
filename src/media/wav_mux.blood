@@ -1,10 +1,12 @@
-/// Pure-Blood 48 kHz RIFF/WAVE writer and word-cue generator for the Fal.ai audio bus (SPEC.md §7.2).
+/// Pure-Blood 48 kHz RIFF/WAVE writer, float32-to-PCM16 converter, and word-cue generator (SPEC.md §7.2).
 ///
 /// Voiceover and Score audio is 16-bit little-endian PCM at `WAV_RATE`. `wrap_pcm16` prepends the
 /// canonical 44-byte RIFF header so Bloodshot's `load_wav` ingests the bytes with zero resampling.
-/// `proportional_cues` spreads draft captions over a known duration by character length, for
-/// engines such as Kokoro that return no timestamps. Nothing here reads the clock, the filesystem
-/// or the network, so every function is deterministic.
+/// `float32_wav_to_pcm16` converts IEEE 754 float32 stereo 48 kHz WAVs (format tag 3, as emitted
+/// by Bloodsynth) into canonical 16-bit PCM WAVs (format tag 1) using pure integer bit decoding,
+/// clamping NaN/Inf and out-of-range samples safely. `proportional_cues` spreads draft captions
+/// over a known duration by character length, for engines such as Kokoro that return no timestamps.
+/// Nothing here reads the clock, the filesystem or the network, so every function is deterministic.
 namespace cutaway.media
 
 /// Sample rate of every WAV the pipeline writes, in hertz.
@@ -18,6 +20,22 @@ pub const WAV_HEADER_BYTES: u64 = 44
 /// Largest PCM payload whose RIFF size field (`36 + data_len`) still fits in 32 bits.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
 pub const WAV_MAX_DATA_BYTES: u64 = 4294967259
+
+/// RIFF WAVE format tag for uncompressed integer PCM.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: exercised by bloodsynth_client_tests.blood
+pub const WAV_FORMAT_PCM: u16 = 1
+
+/// RIFF WAVE format tag for IEEE 754 floating-point PCM.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: exercised by bloodsynth_client_tests.blood
+pub const WAV_FORMAT_IEEE_FLOAT: u16 = 3
+
+/// Expected channel count for Bloodsynth float32 stereo WAV output.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: exercised by bloodsynth_client_tests.blood
+pub const WAV_STEREO_CHANNELS: u64 = 2
+
+/// Parsed location of the `data` chunk within a validated 48 kHz stereo float32 WAV.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv struct FloatWavData { start: u64, len: u64 }
 
 /// One word of narration on the film timeline, with its span in whole milliseconds.
 // bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: no production caller until cutaway main wires the Fal pipeline (SPEC 7.2); exercised by tests/wav_cue_tests.blood
@@ -42,7 +60,7 @@ pub fn wav_header(data_len: u64, channels: u64) -> Result<Vec<u8>, str> {
     out.push_u32_le((36 + data_len).to_u32())
     out.push_str("WAVEfmt ")
     out.push_u32_le(16)
-    out.push_u16_le(1)
+    out.push_u16_le(WAV_FORMAT_PCM)
     out.push_u16_le(channels.to_u16())
     out.push_u32_le(WAV_RATE.to_u32())
     out.push_u32_le((WAV_RATE * block).to_u32())
@@ -61,6 +79,169 @@ pub fn wrap_pcm16(pcm: [u8], channels: u64) -> Result<Vec<u8>, str> {
     out.push_bytes(header.view_of())
     out.push_bytes(pcm)
     .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Converts one IEEE 754 binary32 sample (raw little-endian bits) to a clamped 16-bit PCM sample.
+///
+/// Pure integer arithmetic guarantees identical rounding across targets: NaN maps to `0`,
+/// subnormals and tiny magnitudes map to `0`, and `-Inf`/`+Inf`/out-of-range values clamp
+/// symmetrically to `-32767`/`32767`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: exercised by bloodsynth_client_tests.blood
+pub fn f32_bits_to_pcm16(bits: u32) -> i16 {
+    let raw = bits.to_u64()
+    let neg = ((raw >> 31) & 1) == 1
+    let exp = (raw >> 23) & 0xFF
+    let frac = raw & 0x7FFFFF
+    if exp == 0xFF {
+        if frac != 0 {
+            return 0
+        }
+        return if neg { -32767 } else { 32767 }
+    }
+    if exp == 0 || exp < 110 {
+        return 0
+    }
+    if exp >= 127 {
+        return if neg { -32767 } else { 32767 }
+    }
+    let mant: u64 = 0x800000 | frac
+    let shift: u64 = 150 - exp
+    let half: u64 = 1 << (shift - 1)
+    let mag: u64 = (mant * 32767 + half) >> shift
+    let clamped: u64 = if mag > 32767 { 32767 } else { mag }
+    let signed: i64 = if neg { 0 - clamped.to_i64() } else { clamped.to_i64() }
+    signed.to_i16()
+}
+
+/// Converts a 48 kHz stereo IEEE 754 float32 RIFF/WAVE file (format tag 3) into a canonical
+/// 44-byte-header 48 kHz stereo 16-bit PCM WAV (format tag 1) suitable for Bloodshot `load_wav`.
+/// Skips auxiliary RIFF chunks (such as `fact` or `LIST`) and clamps NaN/Inf/out-of-range samples.
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: exercised by bloodsynth_client_tests.blood
+pub fn float32_wav_to_pcm16(wav: [u8]) -> Result<Vec<u8>, str> {
+    let data = find_float32_stereo_data(wav)?
+    if data.len % 8 != 0 {
+        return .Err("float32 stereo WAV data chunk is not whole frames")
+    }
+    let pcm_len = data.len / 2
+    let header = wav_header(pcm_len, WAV_STEREO_CHANNELS)?
+    let out = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + pcm_len)
+    out.push_bytes(header.view_of())
+    let sample_count = data.len / 4
+    let r = std.bytes.Reader.new(wav)
+    r.skip(data.start)
+    for _ in 0..sample_count {
+        let .Some(bits) = r.u32_le() else { return .Err("truncated float32 WAV sample data") }
+        let sample = f32_bits_to_pcm16(bits)
+        out.push_u16_le(sample_to_u16_le(sample))
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn sample_to_u16_le(sample: i16) -> u16 {
+    let s = sample.to_i64()
+    let raw: u64 = if s < 0 { (65536 + s).to_u64() } else { s.to_u64() }
+    raw.to_u16()
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn tag_eq(bytes: [u8], off: u64, tag: str) -> bool {
+    if off + 4 > bytes.len() {
+        return false
+    }
+    let want = std.bytes.of_str(tag)
+    for i in 0..4 {
+        if bytes[off + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn read_u16_le_at(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn read_u32_le_at(bytes: [u8], off: u64) -> u64 {
+    read_u16_le_at(bytes, off) | (read_u16_le_at(bytes, off + 2) << 16)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn validate_float32_fmt(wav: [u8], off: u64, len: u64) -> Result<(), str> {
+    if len < 16 {
+        return .Err("WAV fmt chunk is shorter than 16 bytes")
+    }
+    let format = read_u16_le_at(wav, off)
+    let channels = read_u16_le_at(wav, off + 2)
+    let rate = read_u32_le_at(wav, off + 4)
+    let byte_rate = read_u32_le_at(wav, off + 8)
+    let block_align = read_u16_le_at(wav, off + 12)
+    let bits = read_u16_le_at(wav, off + 14)
+    if format != WAV_FORMAT_IEEE_FLOAT.to_u64() {
+        return .Err("WAV format tag is ${format}, expected IEEE float32 (3)")
+    }
+    if channels != WAV_STEREO_CHANNELS {
+        return .Err("WAV channel count is ${channels}, expected stereo (2)")
+    }
+    if rate != WAV_RATE {
+        return .Err("WAV sample rate is ${rate} Hz, expected 48000 Hz")
+    }
+    if bits != 32 {
+        return .Err("WAV bit depth is ${bits}, expected 32-bit float")
+    }
+    if block_align != 8 || byte_rate != WAV_RATE * 8 {
+        return .Err("WAV block align or byte rate does not match 48 kHz stereo float32")
+    }
+    .Ok(())
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 audio bus: internal helper for float32_wav_to_pcm16
+priv fn find_float32_stereo_data(wav: [u8]) -> Result<FloatWavData, str> {
+    if wav.len() < 12 || !tag_eq(wav, 0, "RIFF") || !tag_eq(wav, 8, "WAVE") {
+        return .Err("input is not a RIFF/WAVE file")
+    }
+    let riff_size = read_u32_le_at(wav, 4)
+    if riff_size < 4 || riff_size > wav.len() - 8 {
+        return .Err("WAV RIFF size exceeds file length or is too small")
+    }
+    let limit = 8 + riff_size
+    let pos: u64 = 12
+    let has_fmt = false
+    let has_data = false
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    while pos < limit {
+        if limit - pos < 8 {
+            return .Err("truncated WAV chunk header")
+        }
+        let chunk_len = read_u32_le_at(wav, pos + 4)
+        let body = pos + 8
+        if chunk_len > limit - body {
+            return .Err("WAV chunk extends past end of RIFF payload")
+        }
+        if tag_eq(wav, pos, "fmt ") {
+            validate_float32_fmt(wav, body, chunk_len)?
+            has_fmt = true
+        } else if tag_eq(wav, pos, "data") {
+            data_start = body
+            data_len = chunk_len
+            has_data = true
+        }
+        let pad = chunk_len & 1
+        if pad > limit - body - chunk_len {
+            return .Err("truncated WAV chunk alignment pad byte")
+        }
+        pos = body + chunk_len + pad
+    }
+    if !has_fmt {
+        return .Err("WAV is missing fmt chunk")
+    }
+    if !has_data {
+        return .Err("WAV is missing data chunk")
+    }
+    .Ok(FloatWavData { start: data_start, len: data_len })
 }
 
 /// Number of characters in `s`: UTF-8 lead bytes only, so a multi-byte character counts once.

@@ -1,0 +1,279 @@
+/// Headless CLI client for the standalone Bloodsynth binary (`~/.local/bin/bloodsynth`).
+///
+/// Wraps `sound list`, `sound sheet`, `sound measure`, `place`, and `--version` via direct `argv`
+/// subprocess execution with zero shell interpolation. All paths are validated strictly to reject
+/// `..`, leading `-`, control bytes, backslashes, and malformed segments before building argv.
+/// Pure request builders and `*_with` functions accept an injectable runner closure so unit tests
+/// run deterministically without spawning processes or touching the filesystem.
+namespace cutaway.media
+
+/// Environment variable overriding the default `~/.local/bin/bloodsynth` path.
+pub const BLOODSYNTH_ENV_VAR: str = "BLOODSYNTH_BIN"
+/// Path suffix under `$HOME` where the standalone Bloodsynth binary is installed.
+pub const BLOODSYNTH_REL_PATH: str = ".local/bin/bloodsynth"
+/// Default timeout for synthesis and sheet rendering calls, in nanoseconds (60 seconds).
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub const BLOODSYNTH_TIMEOUT_NS: u64 = 60000000000
+/// Timeout for lightweight metadata probes such as `--version` and `sound list` (10 seconds).
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub const BLOODSYNTH_PROBE_TIMEOUT_NS: u64 = 10000000000
+/// Maximum stdout byte count accepted from a Bloodsynth invocation (1 MiB).
+// bandage-ignore-next-line unused-const -- Wave 1 Bloodsynth client: reached only by live run_bloodsynth path
+pub const BLOODSYNTH_MAX_OUTPUT_BYTES: u64 = 1048576
+/// Maximum error detail bytes retained from stderr on subprocess failure.
+// bandage-ignore-next-line unused-const -- Wave 1 Bloodsynth client: reached only by live run_bloodsynth path
+pub const BLOODSYNTH_MAX_ERR_BYTES: u64 = 1024
+
+/// Configuration for one Bloodsynth CLI client.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub struct BloodsynthClient {
+    pub bin_path: str
+    pub timeout_ns: u64
+}
+
+/// A validated, direct-`argv` Bloodsynth invocation ready for execution or test inspection.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub struct BloodsynthRequest {
+    pub bin_path: str
+    pub args: Vec<str>
+    pub timeout_ns: u64
+}
+
+/// Returns `<home>/.local/bin/bloodsynth` when `home` is a safe absolute path.
+pub fn default_bloodsynth_bin(home: str) -> Result<str, str> {
+    if !cutaway.harness.safe_abs_path(home) || home.contains("..") {
+        return .Err("HOME must be a safe absolute path to locate bloodsynth")
+    }
+    .Ok("${home}/${BLOODSYNTH_REL_PATH}")
+}
+
+/// Resolves `bloodsynth` from `$BLOODSYNTH_BIN` or `<home>/.local/bin/bloodsynth`.
+/// Rejects control bytes before trimming and rejects `..` or non-absolute overrides.
+pub fn resolve_bloodsynth_bin(home: str, env_override: Option<str>) -> Result<str, str> {
+    let .Some(v) = env_override else { return default_bloodsynth_bin(home) }
+    if cutaway.harness.has_ctrl_byte(v) {
+        return .Err("${BLOODSYNTH_ENV_VAR} contains forbidden control bytes")
+    }
+    let raw = v.trim()
+    if raw.len() == 0 {
+        return default_bloodsynth_bin(home)
+    }
+    if !cutaway.harness.safe_abs_path(raw) || raw.contains("..") {
+        return .Err("${BLOODSYNTH_ENV_VAR} must be a safe absolute path without '..'")
+    }
+    .Ok(raw.clone())
+}
+
+/// Validates a file path argument passed to Bloodsynth.
+/// Rejects empty strings, leading `-`, `..`, `.` or empty segments, backslashes, and control bytes.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn validate_bloodsynth_path(p: str) -> Result<(), str> {
+    if p.len() == 0 || p.len() > 4096 {
+        return .Err("bloodsynth path must be between 1 and 4096 bytes")
+    }
+    if p.starts_with("-") {
+        return .Err("bloodsynth path must not start with '-'")
+    }
+    if cutaway.harness.has_ctrl_byte(p) {
+        return .Err("bloodsynth path contains forbidden control bytes")
+    }
+    if p.contains("\\") {
+        return .Err("bloodsynth path must not contain backslashes")
+    }
+    if p.contains("..") {
+        return .Err("bloodsynth path must not contain '..'")
+    }
+    if p.len() > 1 && p.ends_with("/") {
+        return .Err("bloodsynth path must not end with '/'")
+    }
+    if p.starts_with("/") {
+        if !cutaway.harness.safe_abs_path(p) {
+            return .Err("bloodsynth absolute path is invalid")
+        }
+        return .Ok(())
+    }
+    let parts = p.split("/")
+    for seg in parts {
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            return .Err("bloodsynth relative path contains invalid segment")
+        }
+    }
+    .Ok(())
+}
+
+/// Extracts the release version from `bloodsynth --version` output (e.g. `"Bloodsynth 0.21.0"`).
+pub fn bloodsynth_version_from(output: str) -> str {
+    let lines = output.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let first = lines[0].trim()
+    if first.starts_with("Bloodsynth ") {
+        let rest = first[11..first.len()].trim()
+        if starts_with_digit(rest) {
+            return rest.clone()
+        }
+        return ""
+    }
+    if starts_with_digit(first) { first.clone() } else { "" }
+}
+
+/// Constructs a validated `BloodsynthClient` pointing at `bin_path`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn new_bloodsynth_client(bin_path: str) -> Result<BloodsynthClient, str> {
+    if !cutaway.harness.safe_abs_path(bin_path) || bin_path.contains("..") {
+        return .Err("bloodsynth binary path must be a safe absolute path without '..'")
+    }
+    .Ok(BloodsynthClient { bin_path: bin_path.clone(), timeout_ns: BLOODSYNTH_TIMEOUT_NS })
+}
+
+/// Builds the validated request for `bloodsynth sound list`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn list_request(c: BloodsynthClient) -> Result<BloodsynthRequest, str> {
+    make_request(c, ["sound", "list"], BLOODSYNTH_PROBE_TIMEOUT_NS)
+}
+
+/// Builds the validated request for `bloodsynth sound sheet <cue_json> <out_wav> [--master]`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn sheet_request(c: BloodsynthClient, cue_json: str, out_wav: str, master: bool) -> Result<BloodsynthRequest, str> {
+    validate_bloodsynth_path(cue_json)?
+    validate_bloodsynth_path(out_wav)?
+    let args = Vec.new()
+    args.push("sound")
+    args.push("sheet")
+    args.push(cue_json.clone())
+    args.push(out_wav.clone())
+    if master {
+        args.push("--master")
+    }
+    make_request(c, move args, c.timeout_ns)
+}
+
+/// Builds the validated request for `bloodsynth sound measure <cue_json> [--master]`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn measure_request(c: BloodsynthClient, cue_json: str, master: bool) -> Result<BloodsynthRequest, str> {
+    validate_bloodsynth_path(cue_json)?
+    let args = Vec.new()
+    args.push("sound")
+    args.push("measure")
+    args.push(cue_json.clone())
+    if master {
+        args.push("--master")
+    }
+    make_request(c, move args, c.timeout_ns)
+}
+
+/// Builds the validated request for `bloodsynth place <project_json> <place_json>`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn place_request(c: BloodsynthClient, project_json: str, place_json: str) -> Result<BloodsynthRequest, str> {
+    validate_bloodsynth_path(project_json)?
+    validate_bloodsynth_path(place_json)?
+    make_request(c, ["place", project_json.clone(), place_json.clone()], c.timeout_ns)
+}
+
+/// Builds a direct-`argv` `std.sys.Command` for `req` with captured stdio and timeout.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn bloodsynth_command(req: BloodsynthRequest) -> Result<std.sys.Command, str> {
+    if !cutaway.harness.safe_abs_path(req.bin_path) || req.bin_path.contains("..") {
+        return .Err("bloodsynth binary path must be a safe absolute path without '..'")
+    }
+    let argv = Vec.new()
+    argv.push(req.bin_path.clone())
+    for arg in req.args.view_of() {
+        if cutaway.harness.has_ctrl_byte(arg) {
+            return .Err("bloodsynth argument contains forbidden control bytes")
+        }
+        argv.push(arg.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = req.timeout_ns
+    .Ok(cmd)
+}
+
+/// Runs `bloodsynth sound list` via the injected `runner`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn sound_list_with(c: BloodsynthClient, runner: (BloodsynthRequest) -> Result<str, str>) -> Result<str, str> {
+    runner(list_request(c)?)
+}
+
+/// Runs `bloodsynth sound sheet` via the injected `runner`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn sound_sheet_with(c: BloodsynthClient, cue_json: str, out_wav: str, master: bool, runner: (BloodsynthRequest) -> Result<str, str>) -> Result<str, str> {
+    runner(sheet_request(c, cue_json, out_wav, master)?)
+}
+
+/// Runs `bloodsynth sound measure` via the injected `runner`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn sound_measure_with(c: BloodsynthClient, cue_json: str, master: bool, runner: (BloodsynthRequest) -> Result<str, str>) -> Result<str, str> {
+    runner(measure_request(c, cue_json, master)?)
+}
+
+/// Runs `bloodsynth place` via the injected `runner`.
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: exercised by bloodsynth_client_tests.blood
+pub fn place_cue_with(c: BloodsynthClient, project_json: str, place_json: str, runner: (BloodsynthRequest) -> Result<str, str>) -> Result<str, str> {
+    runner(place_request(c, project_json, place_json)?)
+}
+
+/// Executes a validated `BloodsynthRequest` as a direct `argv` subprocess with bounded stdout.
+// bandage-ignore-next-line unused-function -- Wave 1 Bloodsynth client: wired when orchestrator runs audio synthesis
+pub fn run_bloodsynth(req: BloodsynthRequest) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = bloodsynth_command(req)?
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let err_text = output.stderr.trim()
+            let bounded = if err_text.len() > BLOODSYNTH_MAX_ERR_BYTES {
+                err_text[0..err_text.floor_char_boundary(BLOODSYNTH_MAX_ERR_BYTES)].clone()
+            } else {
+                err_text
+            }
+            return .Err("bloodsynth exited non-zero: ${bounded}")
+        },
+        std.sys.IoError { kind: _, path: _ } => return .Err("failed to execute bloodsynth"),
+    }
+    if out.stdout.len() > BLOODSYNTH_MAX_OUTPUT_BYTES {
+        return .Err("bloodsynth stdout exceeded ${BLOODSYNTH_MAX_OUTPUT_BYTES} bytes")
+    }
+    .Ok(out.stdout.clone())
+}
+
+/// Lists Bloodsynth voices and project signals as JSON.
+// bandage-ignore-next-line unused-function -- Wave 1 Bloodsynth client: wired when orchestrator runs audio synthesis
+pub fn sound_list(c: BloodsynthClient) -> Result<str, str> needs { std.sys.Process } {
+    run_bloodsynth(list_request(c)?)
+}
+
+/// Renders a Bloodsynth cue sheet JSON to a 48 kHz stereo float32 WAV at `out_wav`.
+// bandage-ignore-next-line unused-function -- Wave 1 Bloodsynth client: wired when orchestrator runs audio synthesis
+pub fn sound_sheet(c: BloodsynthClient, cue_json: str, out_wav: str, master: bool) -> Result<str, str> needs { std.sys.Process } {
+    run_bloodsynth(sheet_request(c, cue_json, out_wav, master)?)
+}
+
+/// Measures a Bloodsynth cue sheet JSON without writing an output WAV file.
+// bandage-ignore-next-line unused-function -- Wave 1 Bloodsynth client: wired when orchestrator runs audio synthesis
+pub fn sound_measure(c: BloodsynthClient, cue_json: str, master: bool) -> Result<str, str> needs { std.sys.Process } {
+    run_bloodsynth(measure_request(c, cue_json, master)?)
+}
+
+/// Runs `bloodsynth place <project_json> <place_json>` and returns the updated project JSON stdout.
+// bandage-ignore-next-line unused-function -- Wave 1 Bloodsynth client: wired when orchestrator runs audio synthesis
+pub fn place_cue(c: BloodsynthClient, project_json: str, place_json: str) -> Result<str, str> needs { std.sys.Process } {
+    run_bloodsynth(place_request(c, project_json, place_json)?)
+}
+
+// bandage-ignore-next-line test-only-definition -- Wave 1 Bloodsynth client: reached only from request builders exercised by bloodsynth_client_tests.blood
+priv fn make_request(c: BloodsynthClient, move args: Vec<str>, timeout_ns: u64) -> Result<BloodsynthRequest, str> {
+    if !cutaway.harness.safe_abs_path(c.bin_path) || c.bin_path.contains("..") {
+        return .Err("bloodsynth binary path must be a safe absolute path without '..'")
+    }
+    .Ok(BloodsynthRequest { bin_path: c.bin_path.clone(), args: args, timeout_ns: timeout_ns })
+}
+
+priv fn starts_with_digit(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let b = s.byte(0)
+    b >= 48 && b <= 57
+}

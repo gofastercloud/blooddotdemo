@@ -1,0 +1,286 @@
+/// Deterministic tests for the Bloodsynth CLI client and float32-to-PCM16 WAV converter.
+/// Uses an injected runner closure and in-memory bytes: zero subprocesses, disk I/O or sleeps.
+namespace cutaway.media
+
+priv fn bs_client() -> BloodsynthClient {
+    BloodsynthClient { bin_path: "/Users/dave/.local/bin/bloodsynth", timeout_ns: BLOODSYNTH_TIMEOUT_NS }
+}
+
+priv fn bs_u16(v: Vec<u8>, off: u64) -> u64 {
+    v[off].to_u64() | (v[off + 1].to_u64() << 8)
+}
+
+priv fn bs_u32(v: Vec<u8>, off: u64) -> u64 {
+    bs_u16(v, off) | (bs_u16(v, off + 2) << 16)
+}
+
+priv fn bs_i16(v: Vec<u8>, off: u64) -> i64 {
+    let raw = bs_u16(v, off).to_i64()
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn bs_tag(v: Vec<u8>, off: u64, tag: str) -> bool {
+    let want = std.bytes.of_str(tag)
+    if off + want.len() > v.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if v[off + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_f32_wav(samples: Vec<u32>, format: u16, channels: u16, rate: u32, bits: u16, extra_chunk: bool) -> Vec<u8> {
+    let byte_len = samples.len() * 4
+    let block = channels.to_u64() * (bits.to_u64() / 8)
+    let fact_size: u64 = if extra_chunk { 12 } else { 0 }
+    let list_size: u64 = if extra_chunk { 12 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((36 + fact_size + list_size + byte_len).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(format)
+    out.push_u16_le(channels)
+    out.push_u32_le(rate)
+    out.push_u32_le((rate.to_u64() * block).to_u32())
+    out.push_u16_le(block.to_u16())
+    out.push_u16_le(bits)
+    if extra_chunk {
+        out.push_str("fact")
+        out.push_u32_le(4)
+        out.push_u32_le((samples.len() / 2).to_u32())
+        out.push_str("JUNK")
+        out.push_u32_le(3)
+        out.push_str("abc")
+        out.push_byte(0)
+    }
+    out.push_str("data")
+    out.push_u32_le(byte_len.to_u32())
+    for s in samples {
+        out.push_u32_le(s)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "default_bloodsynth_bin and resolve_bloodsynth_bin handle overrides and unsafe paths" {
+    assert default_bloodsynth_bin("/Users/dave") == .Ok("/Users/dave/.local/bin/bloodsynth")
+    assert default_bloodsynth_bin("/").is_err()
+    assert default_bloodsynth_bin("relative/home").is_err()
+    assert default_bloodsynth_bin("/Users/../root").is_err()
+    assert resolve_bloodsynth_bin("/Users/dave", .None) == .Ok("/Users/dave/.local/bin/bloodsynth")
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("")) == .Ok("/Users/dave/.local/bin/bloodsynth")
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("   ")) == .Ok("/Users/dave/.local/bin/bloodsynth")
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("/opt/bin/bloodsynth")) == .Ok("/opt/bin/bloodsynth")
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("bloodsynth")).is_err()
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("/opt/../bin/bloodsynth")).is_err()
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("/opt/bin/bloodsynth\n")).is_err()
+    assert resolve_bloodsynth_bin("/Users/dave", .Some("/opt/bin/bloodsynth\0")).is_err()
+}
+
+test "validate_bloodsynth_path accepts clean paths and rejects traversal and flags" {
+    assert validate_bloodsynth_path("cues/demo.json").is_ok()
+    assert validate_bloodsynth_path("/tmp/out/mix.wav").is_ok()
+    assert validate_bloodsynth_path("mix.wav").is_ok()
+    assert validate_bloodsynth_path("").is_err()
+    assert validate_bloodsynth_path("--master").is_err()
+    assert validate_bloodsynth_path("-o").is_err()
+    assert validate_bloodsynth_path("../secret.json").is_err()
+    assert validate_bloodsynth_path("cues/../secret.json").is_err()
+    assert validate_bloodsynth_path("cues/a..b.json").is_err()
+    assert validate_bloodsynth_path("./cue.json").is_err()
+    assert validate_bloodsynth_path("cues//cue.json").is_err()
+    assert validate_bloodsynth_path("cues/dir/").is_err()
+    assert validate_bloodsynth_path("cues\\bad.json").is_err()
+    assert validate_bloodsynth_path("cues/bad\n.json").is_err()
+}
+
+test "bloodsynth_version_from parses Bloodsynth release output" {
+    assert bloodsynth_version_from("Bloodsynth 0.21.0\n") == "0.21.0"
+    assert bloodsynth_version_from("Bloodsynth 1.0.2") == "1.0.2"
+    assert bloodsynth_version_from("0.21.0\n") == "0.21.0"
+    assert bloodsynth_version_from("not a version") == ""
+    assert bloodsynth_version_from("") == ""
+}
+
+test "sound_list_with builds direct argv for sound list" {
+    let seen = Vec.new()
+    let res = sound_list_with(bs_client()) { req =>
+        seen.push(req.bin_path.clone())
+        for a in req.args.view_of() {
+            seen.push(a.clone())
+        }
+        .Ok("{\"schema\":1}")
+    }
+    assert res == .Ok("{\"schema\":1}")
+    assert seen.len() == 3
+    assert seen[0] == "/Users/dave/.local/bin/bloodsynth"
+    assert seen[1] == "sound"
+    assert seen[2] == "list"
+}
+
+test "sound_sheet_with passes exact argv with and without --master" {
+    let seen = Vec.new()
+    let r1 = sound_sheet_with(bs_client(), "film/cue.json", "out/sfx.wav", false) { req =>
+        for a in req.args.view_of() {
+            seen.push(a.clone())
+        }
+        .Ok("")
+    }
+    assert r1.is_ok()
+    assert seen.len() == 4
+    assert seen[0] == "sound"
+    assert seen[1] == "sheet"
+    assert seen[2] == "film/cue.json"
+    assert seen[3] == "out/sfx.wav"
+
+    let seen_m = Vec.new()
+    let r2 = sound_sheet_with(bs_client(), "/tmp/cue.json", "/tmp/sfx.wav", true) { req =>
+        for a in req.args.view_of() {
+            seen_m.push(a.clone())
+        }
+        .Ok("ok")
+    }
+    assert r2 == .Ok("ok")
+    assert seen_m.len() == 5
+    assert seen_m[4] == "--master"
+}
+
+test "sound_measure_with and place_cue_with build exact argv and propagate errors" {
+    let m_args = Vec.new()
+    let mr = sound_measure_with(bs_client(), "cues/hero.json", true) { req =>
+        for a in req.args.view_of() {
+            m_args.push(a.clone())
+        }
+        .Ok("{\"lufs\":-16.5}")
+    }
+    assert mr == .Ok("{\"lufs\":-16.5}")
+    assert m_args.len() == 4
+    assert m_args[0] == "sound"
+    assert m_args[1] == "measure"
+    assert m_args[2] == "cues/hero.json"
+    assert m_args[3] == "--master"
+
+    let p_args = Vec.new()
+    let pr = place_cue_with(bs_client(), "film/project.json", "film/place.json") { req =>
+        for a in req.args.view_of() {
+            p_args.push(a.clone())
+        }
+        .Ok("{\"placed\":true}")
+    }
+    assert pr == .Ok("{\"placed\":true}")
+    assert p_args.len() == 3
+    assert p_args[0] == "place"
+    assert p_args[1] == "film/project.json"
+    assert p_args[2] == "film/place.json"
+
+    let err = place_cue_with(bs_client(), "film/project.json", "film/place.json") { _ =>
+        .Err("runner boom")
+    }
+    assert err == .Err("runner boom")
+}
+
+test "client rejects '..' and leading '-' before invoking runner" {
+    let calls: u64 = 0
+    let c = bs_client()
+    assert sound_sheet_with(c, "../cue.json", "out.wav", false) { _ => calls += 1; .Ok("") }.is_err()
+    assert sound_sheet_with(c, "cue.json", "-out.wav", false) { _ => calls += 1; .Ok("") }.is_err()
+    assert sound_measure_with(c, "--help", false) { _ => calls += 1; .Ok("") }.is_err()
+    assert place_cue_with(c, "a/../p.json", "c.json") { _ => calls += 1; .Ok("") }.is_err()
+    assert place_cue_with(c, "p.json", "-c.json") { _ => calls += 1; .Ok("") }.is_err()
+    assert calls == 0
+}
+
+test "bloodsynth_command builds a direct argv command with captured streams" {
+    let req = match list_request(bs_client()) {
+        .Ok(r) => r,
+        .Err(why) => { std.test.fail_msg(why); return },
+    }
+    let cmd = match bloodsynth_command(req) {
+        .Ok(v) => v,
+        .Err(why) => { std.test.fail_msg(why); return },
+    }
+    assert cmd.program == "/Users/dave/.local/bin/bloodsynth"
+    assert cmd.args.len() == 2
+    assert cmd.args[0] == "sound"
+    assert cmd.args[1] == "list"
+    assert cmd.stdout is .Capture
+    assert cmd.stderr is .Capture
+    assert cmd.timeout_ns == BLOODSYNTH_PROBE_TIMEOUT_NS
+}
+
+test "new_bloodsynth_client rejects unsafe binary paths" {
+    assert new_bloodsynth_client("/Users/dave/.local/bin/bloodsynth").is_ok()
+    assert new_bloodsynth_client("bloodsynth").is_err()
+    assert new_bloodsynth_client("/Users/../bin/bloodsynth").is_err()
+    assert new_bloodsynth_client("-bloodsynth").is_err()
+}
+
+test "f32_bits_to_pcm16 decodes normal values and clamps NaN, Inf and out-of-range" {
+    assert f32_bits_to_pcm16(0x00000000) == 0
+    assert f32_bits_to_pcm16(0x80000000) == 0
+    assert f32_bits_to_pcm16(0x3F800000) == 32767
+    assert f32_bits_to_pcm16(0xBF800000) == -32767
+    assert f32_bits_to_pcm16(0x3F000000) == 16384
+    assert f32_bits_to_pcm16(0xBF000000) == -16384
+    assert f32_bits_to_pcm16(0x3E800000) == 8192
+    assert f32_bits_to_pcm16(0xBE800000) == -8192
+    assert f32_bits_to_pcm16(0x40000000) == 32767
+    assert f32_bits_to_pcm16(0xC0000000) == -32767
+    assert f32_bits_to_pcm16(0x7F800000) == 32767
+    assert f32_bits_to_pcm16(0xFF800000) == -32767
+    assert f32_bits_to_pcm16(0x7FC00000) == 0
+    assert f32_bits_to_pcm16(0x7F800001) == 0
+    assert f32_bits_to_pcm16(0xFFC00000) == 0
+    assert f32_bits_to_pcm16(0x00000001) == 0
+}
+
+test "float32_wav_to_pcm16 writes canonical 44-byte 48 kHz stereo PCM16 and skips extra chunks" {
+    let samples = Vec.new()
+    samples.push(0x3F800000)
+    samples.push(0xBF800000)
+    samples.push(0x7FC00000)
+    samples.push(0x7F800000)
+    samples.push(0xFF800000)
+    samples.push(0x3F000000)
+    let src = make_f32_wav(samples, 3, 2, 48000, 32, true)
+    let pcm = match float32_wav_to_pcm16(src.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => { std.test.fail_msg(why); return },
+    }
+    assert pcm.len() == 44 + 12
+    assert bs_tag(pcm, 0, "RIFF")
+    assert bs_u32(pcm, 4) == 36 + 12
+    assert bs_tag(pcm, 8, "WAVE")
+    assert bs_tag(pcm, 12, "fmt ")
+    assert bs_u32(pcm, 16) == 16
+    assert bs_u16(pcm, 20) == 1
+    assert bs_u16(pcm, 22) == 2
+    assert bs_u32(pcm, 24) == 48000
+    assert bs_u32(pcm, 28) == 192000
+    assert bs_u16(pcm, 32) == 4
+    assert bs_u16(pcm, 34) == 16
+    assert bs_tag(pcm, 36, "data")
+    assert bs_u32(pcm, 40) == 12
+    assert bs_i16(pcm, 44) == 32767
+    assert bs_i16(pcm, 46) == -32767
+    assert bs_i16(pcm, 48) == 0
+    assert bs_i16(pcm, 50) == 32767
+    assert bs_i16(pcm, 52) == -32767
+    assert bs_i16(pcm, 54) == 16384
+}
+
+test "float32_wav_to_pcm16 rejects invalid headers and formats" {
+    let empty_samples: Vec<u32> = Vec.new()
+    assert float32_wav_to_pcm16(std.bytes.of_str("not a wav")).is_err()
+    assert float32_wav_to_pcm16(make_f32_wav(empty_samples.clone(), 1, 2, 48000, 32, false)).is_err()
+    assert float32_wav_to_pcm16(make_f32_wav(empty_samples.clone(), 3, 1, 48000, 32, false)).is_err()
+    assert float32_wav_to_pcm16(make_f32_wav(empty_samples.clone(), 3, 2, 44100, 32, false)).is_err()
+    assert float32_wav_to_pcm16(make_f32_wav(empty_samples.clone(), 3, 2, 48000, 16, false)).is_err()
+    let odd_samples = Vec.new()
+    odd_samples.push(0x3F800000)
+    assert float32_wav_to_pcm16(make_f32_wav(odd_samples, 3, 2, 48000, 32, false)).is_err()
+}

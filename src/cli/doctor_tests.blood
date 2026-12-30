@@ -12,6 +12,8 @@ priv fn healthy_facts() -> HostFacts {
         bloodshot_ws: true,
         oidn_present: true,
         bloodcap_path: cutaway.media.DEFAULT_BLOODCAP_BIN,
+        bloodsynth_path: "/Users/dave/.local/bin/bloodsynth",
+        bloodsynth_version: "0.21.0",
         ffmpeg: true,
         afconvert: true,
         fal_key: true,
@@ -33,7 +35,7 @@ priv fn failing_names(facts: HostFacts) -> str {
 
 test "a healthy host passes every check" {
     let checks = evaluate(healthy_facts())
-    assert checks.len() == 10
+    assert checks.len() == 11
     assert all_passed(checks)
     assert failing_names(healthy_facts()) == ""
 }
@@ -92,22 +94,42 @@ test "each missing artefact fails only its own check" {
     assert failing_names(f) == "Bloodshot 0.0.23 workspace, OIDN 2.5.1"
     let g = healthy_facts()
     g.bloodcap_path = ""
+    g.bloodsynth_path = ""
     g.ffmpeg = false
     g.afconvert = false
-    assert failing_names(g) == "BloodCap, ffmpeg, afconvert"
+    assert failing_names(g) == "BloodCap, Bloodsynth, ffmpeg, afconvert"
     let h = healthy_facts()
     h.fal_key = false
     assert failing_names(h) == "FAL_KEY"
+}
+
+test "bloodsynth check requires both binary presence and parsed version" {
+    let missing = healthy_facts()
+    missing.bloodsynth_path = ""
+    missing.bloodsynth_version = ""
+    let c1 = evaluate(missing)[6]
+    assert !c1.ok
+    assert c1.detail.contains("BLOODSYNTH_BIN")
+
+    let no_ver = healthy_facts()
+    no_ver.bloodsynth_version = ""
+    let c2 = evaluate(no_ver)[6]
+    assert !c2.ok
+    assert c2.detail.contains("--version failed")
+
+    let ok_check = evaluate(healthy_facts())[6]
+    assert ok_check.ok
+    assert ok_check.detail == "/Users/dave/.local/bin/bloodsynth (0.21.0)"
 }
 
 test "the agent harness passes when agy or claude is present" {
     let f = healthy_facts()
     f.agy = false
     f.claude = true
-    assert evaluate(f)[9].ok
+    assert evaluate(f)[10].ok
     f.claude = false
-    assert !evaluate(f)[9].ok
-    assert evaluate(f)[9].detail == "neither agy nor claude on PATH"
+    assert !evaluate(f)[10].ok
+    assert evaluate(f)[10].detail == "neither agy nor claude on PATH"
 }
 
 test "Bloodshot workspace check names the pinned 0.0.23 toolchain" {
@@ -123,10 +145,10 @@ test "render prints one line per check and a summary" {
     f.fal_key = false
     let text = render(evaluate(f))
     let lines = text.split("\n")
-    assert lines.len() == 11
+    assert lines.len() == 12
     assert lines[0] == "[ok  ] macOS 15+ arm64: macOS 15.2 on arm64"
-    assert lines[8] == "[FAIL] FAL_KEY: not set"
-    assert lines[10] == "9 of 10 checks passed"
+    assert lines[9] == "[FAIL] FAL_KEY: not set"
+    assert lines[11] == "10 of 11 checks passed"
 }
 
 test "all_passed is false as soon as one check fails" {
