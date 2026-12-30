@@ -47,7 +47,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/captures.blood",
             slot_domain: "Capture",
             domain: "Edit",
-            brief: "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding native AVFoundation MP4/MOV VideoSource handles and static 1920x1080 PNG keyframes captured via ahmedh01/bloodcap MCP (list_screens, record_start with lead_mouse=true, mouse_to, record_pause/resume/stop, record_status, export_video, export_status; static PNGs go into Geometry3D, video plates stream on Stage.video_clipped), plus cursor/click timestamps (t_ns, u, v) aligned to the BeatGrid contact frames. Read .agents/skills/bloodcap-capture/SKILL.md.",
+            brief: "You are the Capture agent (Wave 2). Write film/captures.blood: CapturePlates holding native AVFoundation MP4/MOV VideoSource handles and static 1920x1080 PNG keyframes captured via ahmedh01/bloodcap MCP (list_screens, record_start with lead_mouse=true, mouse_to, record_pause/resume/stop, record_status, export_video, export_status; static PNGs go into Geometry3D, video plates stream on Stage.video_clipped), plus cursor/click timestamps (t_ns, u, v) aligned to the BeatGrid contact frames. Prefix private helpers/consts with cap_ and never re-declare spec.blood pub consts in the shared film namespace. Read .agents/skills/bloodcap-capture/SKILL.md.",
             director: "",
         },
         .Geo => RoleMeta {
@@ -56,7 +56,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/geo.blood",
             slot_domain: "Geo",
             domain: "Geo",
-            brief: "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry in SI metres (1.0 = 1 m) so lights, ao_radius, and lens units agree. Break razor edges with Mesh3D.beveled(BevelOptions { width, segments, angle_deg }) and Mesh3D.creased_normals(crease_deg); use lathe, slab, ring, cylinder, icosphere, cyclorama, or panel as in celadon and cyborg_squirrel. Pass per-triangle part_ids to Mesh3D.decimated(spec, part_ids) to lock seams. Upload static PNG screen textures into Geometry3D (never video plates).",
+            brief: "You are the 3D Geometry agent (Wave 2). Write film/geo.blood: DemoGeo and build_geometry in SI metres (1.0 = 1 m) so lights, ao_radius, and lens units agree. Break razor edges with Mesh3D.beveled(BevelOptions { width, segments, angle_deg }) and Mesh3D.creased_normals(crease_deg); use lathe, slab, ring, cylinder, icosphere, cyclorama, or panel as in celadon and cyborg_squirrel. Pass per-triangle part_ids to Mesh3D.decimated(spec, part_ids) to lock seams. Upload static PNG screen textures into Geometry3D (never video plates). Prefix private helpers/consts with geo_ and never re-declare spec.blood pub consts in the shared film namespace.",
             director: "",
         },
         .Materials => RoleMeta {
@@ -65,7 +65,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/materials.blood",
             slot_domain: "Materials",
             domain: "Look",
-            brief: "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55 (looks like flat plastic). Set explicit roughness, metallic, base_ior, clearcoat/coat_roughness/coat_ior (e.g. clearcoat: 0.3, coat_roughness: 0.08 on display glass), emission where lit, and surface breakup via roughness_map/normal_map/ao_map, UV-free weathering/Weathering, triplanar_scale, MaterialMasks3D, or specular_aa.",
+            brief: "You are the Materials agent (Wave 2). Write film/materials.blood: DemoMaterials and build_materials with OpenPBR Material3D values. Do not use the default roughness of 0.55 (looks like flat plastic). Set explicit roughness, metallic, base_ior, clearcoat/coat_roughness/coat_ior (e.g. clearcoat: 0.3, coat_roughness: 0.08 on display glass), emission where lit, and surface breakup via roughness_map/normal_map/ao_map, UV-free weathering/Weathering, triplanar_scale, MaterialMasks3D, or specular_aa. Prefix private helpers/consts with mat_ and never re-declare spec.blood pub consts in the shared film namespace.",
             director: "",
         },
         .Audio => RoleMeta {
@@ -74,7 +74,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/audio.blood",
             slot_domain: "Audio",
             domain: "Audio",
-            brief: "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues, and build_mix over 48 kHz Fal.ai stems (write_wav_i16, AudioClip.single). Drive UI clicks and harmonic ticks from the same BeatGrid and capture click timestamps as the picture (as in copper_relay). Master once to -16.5 LUFS and -1.6 dBTP (score.master_target and bounce_loop for seamless loops, verified doubled with qa --audio --loop). Silence stays silent — no hiss or room bed unless requested.",
+            brief: "You are the Audio agent (Wave 2). Write film/audio.blood: WordCue, word_cues, and build_mix over 48 kHz Fal.ai stems (write_wav_i16, AudioClip.single). Drive UI clicks and harmonic ticks from the same BeatGrid and capture click timestamps as the picture (as in copper_relay). Master once to -16.5 LUFS and -1.6 dBTP (score.master_target and bounce_loop for seamless loops, verified doubled with qa --audio --loop). Silence stays silent — no hiss or room bed unless requested. Prefix private helpers/consts with aud_ and never re-declare spec.blood pub consts in the shared film namespace.",
             director: "",
         },
         .Lighting => RoleMeta {
@@ -83,7 +83,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/lighting.blood",
             slot_domain: "Lighting",
             domain: "Camera",
-            brief: "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene, and project_screen_quad. Build a 3-point rig (key area_light/aimed_silk/softbox, fill or negative bounce_card, rim silk) plus Trace3D.hdri (Environment3D { studio: true }), exposure (2.0 = +1 stop), firefly_limit: 18.0, and filter_glossy. Frame in SI metres via Camera3D.photograph(eye, aim, focus, sensor_h, focal, stop) focusing on the hero near edge (e.g. 0.024 m sensor, 0.050-0.085 m focal, stop > 0.0). Zero Smoothstep or smoother on spatial camera moves: use ease_at(Ease.Bezier { .. }, u) or cyclic trig orbits. Emit stage.subject inside if stage.scouting.",
+            brief: "You are the Lighting and Camera agent (Wave 3). Write film/lighting.blood: pose_camera, light_scene, and project_screen_quad. Build a 3-point rig (key area_light/aimed_silk/softbox, fill or negative bounce_card, rim silk) plus Trace3D.hdri (Environment3D { studio: true }), exposure (2.0 = +1 stop), firefly_limit: 18.0, and filter_glossy. Frame in SI metres via Camera3D.photograph(eye, aim, focus, sensor_h, focal, stop) focusing on the hero near edge (e.g. 0.024 m sensor, 0.050-0.085 m focal, stop > 0.0). Zero Smoothstep or smoother on spatial camera moves: use ease_at(Ease.Bezier { .. }, u) or cyclic trig orbits. Emit stage.subject inside if stage.scouting. Prefix private helpers/consts with lit_ and never re-declare spec.blood pub consts in the shared film namespace.",
             director: "",
         },
         .Compositor => RoleMeta {
@@ -92,7 +92,7 @@ priv fn role_meta(role: Role) -> RoleMeta {
             owned_file: "film/main.blood",
             slot_domain: "Composite",
             domain: "All",
-            brief: "You are the Compositor agent (Wave 3). Write film/main.blood: Rig implementing Painter, CanvasSpec { deep: true, ..CanvasSpec.hd1080p60() } (16-bit linear grading; SubSamples(8u8) for 2D, 1 outer tap + in-path Scene3D.begin_shutter and moving_instance_trs for 3D), Stage.video_clipped on project_screen_quad, TextReveal captions from word_cues, AgX CinemaGrade (studio_neutral(), apple_dark(), or explicit log_contrast/bloom/vignette; optional agx_ocio: true), <= 4,096 UI tris/quads/strokes, <= 256 shader rects/pass, <= 2 flashes/s, and run_parametric_cli inside provide { bloodshot.FilmHost }.",
+            brief: "You are the Compositor agent (Wave 3). Write film/main.blood: Rig implementing Painter, CanvasSpec { deep: true, ..CanvasSpec.hd1080p60() } (16-bit linear grading; SubSamples(8u8) for 2D, 1 outer tap + in-path Scene3D.begin_shutter and moving_instance_trs for 3D), Stage.video_clipped on project_screen_quad, TextReveal captions from word_cues, AgX CinemaGrade (studio_neutral(), apple_dark(), or explicit log_contrast/bloom/vignette; optional agx_ocio: true), <= 4,096 UI tris/quads/strokes, <= 256 shader rects/pass, <= 2 flashes/s, and run_parametric_cli inside provide { bloodshot.FilmHost }. Prefix private helpers/consts with comp_ and never re-declare spec.blood pub consts in the shared film namespace.",
             director: "",
         },
         .Critic => RoleMeta {
