@@ -1,6 +1,6 @@
 # Security Policy — Cutaway (`cutaway`)
 
-`Cutaway` (`cutaway`) is a local-first, pure-Blood (`0.0.26`) orchestrator with zero telemetry and zero Python or Node runtime dependencies. Only the optional Fal.ai audio client initiates outbound internet requests (when `$FAL_KEY` is configured), and capture targets are explicitly supplied by the operator.
+`Cutaway` (`cutaway`) is a local-first, pure-Blood (`0.0.27`) orchestrator with zero telemetry and zero Python or Node runtime dependencies. Only the optional Fal.ai audio client initiates outbound internet requests (when `$FAL_KEY` is configured), and capture targets are explicitly supplied by the operator.
 
 For the full STRIDE threat analysis see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). Detailed security decisions live in [SDR-001](docs/sdr/SDR-001-acp-claude-confinement-and-cas-rollback.md) and [SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md).
 
@@ -18,7 +18,7 @@ For the full STRIDE threat analysis see [docs/THREAT_MODEL.md](docs/THREAT_MODEL
 - **ACP (`agy`) Policy Gate (Planned Driver):** Cooperative `session/request_permission` handling will auto-approve only workspace/skills reads, writes matching the leased `owned_file` or `.cutaway/tmp/`, and allowlisted commands (`blood`, `./scripts/bloodshot`, `ffmpeg`, `afconvert`), denying all other requests fail-closed.
 
 ### 3. Isolated `0.0.23` Bloodshot Subprocess Boundary ([ADR-001](docs/adr/ADR-001-dual-toolchain-and-ro-rw-wal-board.md))
-- Film compilation and catalogue lookups invoke `./scripts/bloodshot` inside the pinned Blood `0.0.23` workspace (`blood-0.0.23-f3fc22cb0`), never mixing compiler versions with the `0.0.26` orchestrator.
+- Film compilation and catalogue lookups invoke `./scripts/bloodshot` inside the pinned Blood `0.0.23` workspace (`blood-0.0.23-f3fc22cb0`), never mixing compiler versions with the `0.0.27` orchestrator.
 - `board_bloodshot_catalog` (`30 s` timeout) and `board_check_module` (`120 s` timeout) validate `demo_slug` and `query` against leading `-` option injection and control bytes, and cap captured `stdout`/`stderr` at `8192` bytes per stream (`CMD_OUTPUT_MAX_BYTES`).
 
 ### 4. Fal.ai HTTPS Host Allowlist & SSRF Defence ([SDR-002](docs/sdr/SDR-002-fal-ssrf-and-managed-capture-subprocesses.md))

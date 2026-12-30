@@ -15,7 +15,7 @@ Standalone, pure-Blood multi-agent Product Demo studio CLI built around a **Shar
 
 ## Dual-Toolchain Design
 
-`cutaway` compiles on **Blood `0.0.26`**. Generated Bloodshot film packages (`film/*.blood`) and `bloodwright` capture scripts execute strictly inside the isolated **Blood `0.0.23`** Bloodshot workspace (`~/.cache/cutaway/bloodshot/.toolchain/blood-0.0.23-f3fc22cb0`).
+`cutaway` compiles on **Blood `0.0.27`**. Generated Bloodshot film packages (`film/*.blood`) and `bloodwright` capture scripts execute strictly inside the isolated **Blood `0.0.23`** Bloodshot workspace (`~/.cache/cutaway/bloodshot/.toolchain/blood-0.0.23-f3fc22cb0`).
 
 ## Quick Commands (Target MVP v0.1)
 

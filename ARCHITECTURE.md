@@ -1,6 +1,6 @@
 # Architecture — Cutaway (`cutaway`)
 
-`Cutaway` (`cutaway`) is a standalone, pure-Blood (`0.0.26`) multi-agent Product Demo studio CLI built around a **Shared Whiteboard** architecture (`.cutaway/whiteboard.db`). The legacy v0 single-binary 2.5D engine (legacy v0) is archived at git tag `archive/v0-legacy`.
+`Cutaway` (`cutaway`) is a standalone, pure-Blood (`0.0.27`) multi-agent Product Demo studio CLI built around a **Shared Whiteboard** architecture (`.cutaway/whiteboard.db`). The legacy v0 single-binary 2.5D engine (legacy v0) is archived at git tag `archive/v0-legacy`.
 
 For locked product requirements see [SPEC.md](SPEC.md). For security controls and risk analysis see [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
@@ -37,7 +37,7 @@ flowchart TD
 ## Key Architectural Decisions
 
 1. **Dual-Toolchain Isolation ([ADR-001](docs/adr/ADR-001-dual-toolchain-and-ro-rw-wal-board.md)):**
-   - The `cutaway` orchestrator compiles on **Blood `0.0.26`** using first-party packages (`bsqlite`, `toml`, `mcp`, `mcp.stdio`, `jsonrpc`, `http`).
+   - The `cutaway` orchestrator compiles on **Blood `0.0.27`** using first-party packages (`bsqlite`, `toml`, `mcp`, `mcp.stdio`, `jsonrpc`, `http`).
    - Generated film packages (`film/*.blood`) and `bloodwright` capture scripts execute strictly inside the isolated **Blood `0.0.23`** Bloodshot workspace (`~/.cache/cutaway/bloodshot/.toolchain/blood-0.0.23-f3fc22cb0`).
    - `cutaway mcp-board` invokes `./scripts/bloodshot catalog` (`30 s` timeout) and `./scripts/bloodshot verify <slug>` (`120 s` timeout) as bounded subprocesses with `<= 8 KiB` per-stream output caps (`CMD_OUTPUT_MAX_BYTES = 8192`).
 2. **RO/RW SQLite WAL Split ([ADR-001](docs/adr/ADR-001-dual-toolchain-and-ro-rw-wal-board.md)):**
