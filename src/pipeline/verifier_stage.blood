@@ -1,0 +1,170 @@
+/// Stages `project_dir/film/*.blood` into `<bloodshot_root>/src/examples/studies/<demo_slug>/`
+/// before live Wave 4 verification (`scripts/bloodshot verify <slug>`).
+///
+/// Validates `demo_slug`, refuses symlinks and non-regular entries across both source and
+/// destination paths, reads each `.blood` module with a bounded `O_NOFOLLOW` read, and writes
+/// files atomically only after every source and destination check has passed.
+namespace cutaway.pipeline
+
+priv const BLOODSHOT_WRAPPER_SUFFIX: str = "/scripts/bloodshot"
+
+/// Resolves the Bloodshot workspace root owning `project_dir`'s helper script.
+pub fn resolve_bloodshot_root(project_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    bloodshot_root_for_script(project_dir, resolve_bloodshot_script(project_dir))
+}
+
+/// Extracts the Bloodshot workspace root from a resolved `scripts/bloodshot` path.
+pub fn bloodshot_root_for_script(project_dir: str, script: str) -> str {
+    if script == "./scripts/bloodshot" {
+        return project_dir.clone()
+    }
+    if script.ends_with(BLOODSHOT_WRAPPER_SUFFIX) && script.len() > BLOODSHOT_WRAPPER_SUFFIX.len() {
+        let cut = script.len() - BLOODSHOT_WRAPPER_SUFFIX.len()
+        return script[0..cut].clone()
+    }
+    project_dir.clone()
+}
+
+/// Validates `demo_slug`, refuses symlinks and non-regular files, and atomically copies
+/// `project_dir/film/*.blood` into `<bloodshot_root>/src/examples/studies/<demo_slug>/`.
+/// Returns the number of `.blood` modules staged.
+pub fn stage_film_for_bloodshot(project_dir: str, bloodshot_root: str, demo_slug: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if !cutaway.board.valid_slug(demo_slug) {
+        return .Err("invalid demo_slug for staging: ${demo_slug}")
+    }
+    if !valid_stage_root(project_dir) {
+        return .Err("invalid project_dir for staging")
+    }
+    if !valid_stage_root(bloodshot_root) {
+        return .Err("invalid bloodshot_root for staging")
+    }
+    let film_dir = "${project_dir}/film"
+    require_real_dir_stage(film_dir, "film directory")?
+    require_real_dir_stage(bloodshot_root, "bloodshot_root")?
+    let names = sorted_blood_filenames(film_dir)?
+    if names.len() == 0 {
+        return .Err("no .blood files found to stage in ${film_dir}")
+    }
+    let checked_dest = check_or_create_study_dir(bloodshot_root, demo_slug, false)?
+    let staged = read_and_validate_modules(film_dir, checked_dest, names)?
+    let dest_dir = check_or_create_study_dir(bloodshot_root, demo_slug, true)?
+    let count: u64 = 0
+    for (name, data) in staged {
+        let dst = "${dest_dir}/${name}"
+        try {
+            std.sys.Fs.write_atomic(dst, data)?
+            count += 1
+        } catch {
+            _ => return .Err("failed to atomically stage ${dst}"),
+        }
+    }
+    .Ok(count)
+}
+
+priv fn valid_stage_root(path: str) -> bool {
+    path.len() > 0 && !cutaway.harness.has_ctrl_byte(path)
+}
+
+priv fn valid_blood_filename(name: str) -> bool {
+    if name.len() <= 6 || !name.ends_with(".blood") {
+        return false
+    }
+    !name.contains("/") && !name.contains("\\") && !cutaway.harness.has_ctrl_byte(name)
+}
+
+priv fn sorted_blood_filenames(film_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(film_dir)? } catch {
+        _ => return .Err("cannot list film directory: ${film_dir}"),
+    }
+    let names: Vec<str> = Vec.new()
+    for e in entries {
+        if e.name.ends_with(".blood") {
+            if !valid_blood_filename(e.name) {
+                return .Err("unsafe .blood filename in film/: ${e.name}")
+            }
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    .Ok(names)
+}
+
+priv fn read_and_validate_modules(film_dir: str, dest_dir: str, names: [str]) -> Result<Vec<(str, Vec<u8>)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(names.len())
+    for name in names {
+        let src = "${film_dir}/${name}"
+        let st = std.sys.Fs.lstat(src) catch { _ => return .Err("cannot inspect film module: ${src}") }
+        if st.kind != std.sys.FileKind.File {
+            return .Err("refusing non-regular film module (symlink or non-file): ${src}")
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(src, cutaway.board.FILM_MAX_FILE_BYTES) catch {
+            _ => return .Err("refusing unreadable or unsafe film module: ${src}"),
+        }
+        let dst = "${dest_dir}/${name}"
+        ensure_dest_slot_safe(dst)?
+        out.push((name.clone(), std.bytes.Bytes.into_vec(move bytes)))
+    }
+    .Ok(out)
+}
+
+priv fn ensure_dest_slot_safe(dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dst)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect staging destination: ${dst}"),
+    }
+    if st is .Some(existing) && existing.kind != std.sys.FileKind.File {
+        return .Err("refusing to overwrite non-regular staging destination: ${dst}")
+    }
+    .Ok(())
+}
+
+priv fn check_or_create_study_dir(bloodshot_root: str, demo_slug: str, create: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let cur = bloodshot_root.clone()
+    let missing_seen = false
+    let segments = ["src", "examples", "studies"]
+    for seg in segments {
+        cur = "${cur}/${seg}"
+        missing_seen = check_or_create_segment(cur, create, missing_seen)?
+    }
+    cur = "${cur}/${demo_slug}"
+    let _ = check_or_create_segment(cur, create, missing_seen)?
+    .Ok(cur)
+}
+
+priv fn check_or_create_segment(path: str, create: bool, missing_seen: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    if missing_seen && !create {
+        return .Ok(true)
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect staging directory: ${path}"),
+    }
+    if st is .Some(existing) {
+        if existing.kind != std.sys.FileKind.Dir {
+            return .Err("refusing non-directory staging path (symlink or non-dir): ${path}")
+        }
+        return .Ok(false)
+    }
+    if !create {
+        return .Ok(true)
+    }
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => return .Err("cannot create staging directory: ${path}"),
+    }
+    require_real_dir_stage(path, "staging directory")?
+    .Ok(false)
+}
+
+priv fn require_real_dir_stage(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return .Err("cannot inspect ${label}: ${path}") }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Err("refusing non-directory ${label} (symlink or non-dir): ${path}")
+    }
+    .Ok(())
+}

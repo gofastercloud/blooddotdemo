@@ -304,3 +304,121 @@ test "stills_cmd and verify_still_with_params_cmd pass custom size, scale 1 and 
         assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 48, "/proj/.cutaway/params.override.tmp.json").is_err()
     }
 }
+
+test "stage_film_for_bloodshot stages .blood modules atomically and skips non-blood files" {
+    provide { std.sys.MemFs } {
+        let proj = "/stage_proj"
+        let bs = "/stage_bs"
+        std.sys.Fs.make_dir_all("${proj}/film")?
+        std.sys.Fs.make_dir_all(bs)?
+        std.sys.Fs.write_atomic("${proj}/film/spec.blood", std.bytes.of_str("pub const FPS: u64 = 60"))?
+        std.sys.Fs.write_atomic("${proj}/film/main.blood", std.bytes.of_str("fn main() {}"))?
+        std.sys.Fs.write_atomic("${proj}/film/notes.md", std.bytes.of_str("ignore"))?
+
+        assert stage_film_for_bloodshot(proj, bs, "dancing_squirrel") == .Ok(2)
+        let dst = "${bs}/src/examples/studies/dancing_squirrel"
+        assert std.sys.Fs.read_text("${dst}/spec.blood")? == "pub const FPS: u64 = 60"
+        assert std.sys.Fs.read_text("${dst}/main.blood")? == "fn main() {}"
+        assert !(std.sys.Fs.exists("${dst}/notes.md")?)
+
+        // Re-staging updates regular destination files atomically.
+        std.sys.Fs.write_atomic("${proj}/film/spec.blood", std.bytes.of_str("pub const FPS: u64 = 30"))?
+        assert stage_film_for_bloodshot(proj, bs, "dancing_squirrel") == .Ok(2)
+        assert std.sys.Fs.read_text("${dst}/spec.blood")? == "pub const FPS: u64 = 30"
+
+        // Empty film directory fails closed.
+        let empty = "/stage_empty"
+        std.sys.Fs.make_dir_all("${empty}/film")?
+        assert stage_film_for_bloodshot(empty, bs, "empty_demo") is .Err(_)
+    }
+}
+
+test "stage_film_for_bloodshot rejects invalid demo_slug and bad roots without creating study dirs" {
+    provide { std.sys.MemFs } {
+        let proj = "/slug_proj"
+        let bs = "/slug_bs"
+        std.sys.Fs.make_dir_all("${proj}/film")?
+        std.sys.Fs.make_dir_all(bs)?
+        std.sys.Fs.write_atomic("${proj}/film/spec.blood", std.bytes.of_str("pub const A: u64 = 1"))?
+
+        assert stage_film_for_bloodshot(proj, bs, "") is .Err(_)
+        assert stage_film_for_bloodshot(proj, bs, "../escape") is .Err(_)
+        assert stage_film_for_bloodshot(proj, bs, "-flag") is .Err(_)
+        assert stage_film_for_bloodshot(proj, bs, "a/b") is .Err(_)
+        assert stage_film_for_bloodshot(proj, bs, "bad slug") is .Err(_)
+        assert stage_film_for_bloodshot("", bs, "ok_slug") is .Err(_)
+        assert stage_film_for_bloodshot(proj, "", "ok_slug") is .Err(_)
+        assert !(std.sys.Fs.exists("${bs}/src")?)
+    }
+}
+
+test "stage_film_for_bloodshot refuses symlinks across source, roots, study path and destination" {
+    provide { std.sys.MemFs } {
+        let proj = "/sym_proj"
+        let bs = "/sym_bs"
+        let outside = "/outside_secret.blood"
+        std.sys.Fs.make_dir_all("${proj}/film")?
+        std.sys.Fs.make_dir_all(bs)?
+        std.sys.Fs.write_atomic(outside, std.bytes.of_str("secret"))?
+        std.sys.Fs.write_atomic("${proj}/film/spec.blood", std.bytes.of_str("pub const A: u64 = 1"))?
+
+        // Symlinked source module fails before creating study directory or writing anything.
+        std.sys.Fs.symlink(outside, "${proj}/film/evil.blood")?
+        assert stage_film_for_bloodshot(proj, bs, "sym_src") is .Err(_)
+        assert !(std.sys.Fs.exists("${bs}/src")?)
+        std.sys.Fs.remove("${proj}/film/evil.blood")?
+
+        // Symlinked film/ directory and bloodshot_root are refused.
+        let sym_proj = "/sym_proj_dir"
+        std.sys.Fs.make_dir_all(sym_proj)?
+        std.sys.Fs.symlink("${proj}/film", "${sym_proj}/film")?
+        assert stage_film_for_bloodshot(sym_proj, bs, "sym_film") is .Err(_)
+        let sym_bs = "/sym_bs_dir"
+        std.sys.Fs.symlink(bs, sym_bs)?
+        assert stage_film_for_bloodshot(proj, sym_bs, "sym_bs") is .Err(_)
+
+        // Symlinked study path segment is refused.
+        let seg_bs = "/seg_bs"
+        std.sys.Fs.make_dir_all("${seg_bs}/src/examples")?
+        std.sys.Fs.symlink("/tmp", "${seg_bs}/src/examples/studies")?
+        assert stage_film_for_bloodshot(proj, seg_bs, "sym_seg") is .Err(_)
+
+        // Symlinked destination file is refused and leaves outside target unchanged.
+        let dst_bs = "/dst_bs"
+        let dst_dir = "${dst_bs}/src/examples/studies/sym_dst"
+        std.sys.Fs.make_dir_all(dst_dir)?
+        std.sys.Fs.symlink(outside, "${dst_dir}/spec.blood")?
+        assert stage_film_for_bloodshot(proj, dst_bs, "sym_dst") is .Err(_)
+        assert std.sys.Fs.read_text(outside)? == "secret"
+    }
+}
+
+test "bloodshot_root_for_script derives workspace root from helper script path" {
+    assert bloodshot_root_for_script("/proj", "./scripts/bloodshot") == "/proj"
+    assert bloodshot_root_for_script("/proj", "/opt/bloodshot/scripts/bloodshot") == "/opt/bloodshot"
+    assert bloodshot_root_for_script("/proj", "/scripts/bloodshot") == "/proj"
+}
+
+test "Wave 2-3 role briefs enforce slot-prefixed private helpers and forbid spec.blood re-declarations" {
+    let cases: Vec<(cutaway.harness.Role, str, str)> = [
+        (.Capture, "Capture", "cap_"),
+        (.Geo, "Geo", "geo_"),
+        (.Materials, "Materials", "mat_"),
+        (.Audio, "Audio", "aud_"),
+        (.Lighting, "Lighting", "lit_"),
+        (.Compositor, "Compositor", "comp_"),
+    ]
+    for (role, slot, prefix) in cases {
+        let shot = if role is .Audio { "" } else { "S01" }
+        let text = match cutaway.harness.build_prompt(role, slot, shot, Vec.new()) {
+            .Ok(t) => t,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert text.contains("Prefix private helpers/consts with ${prefix}")
+        assert text.contains("never re-declare spec.blood pub consts")
+        assert text.len() <= cutaway.harness.PROMPT_MAX_BYTES
+    }
+}

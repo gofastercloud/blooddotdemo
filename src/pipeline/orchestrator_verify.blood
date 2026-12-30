@@ -64,6 +64,8 @@ pub fn verify_override_cmd(ver_cfg: VerifierConfig, temp_path: str, verify_frame
 
 /// Runs Tier 1, Tier 2, and the live Wave 4 Visual Critic step with upstream `receipts`.
 pub fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig, receipts: Vec<cutaway.harness.Receipt>) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
+    let bloodshot_root = resolve_bloodshot_root(ver_cfg.project_dir)
+    let _ = stage_film_for_bloodshot(ver_cfg.project_dir, bloodshot_root, ver_cfg.demo_slug)?
     let t1 = run_tier1(ver_cfg)?
     let _ = cutaway.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
     if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
