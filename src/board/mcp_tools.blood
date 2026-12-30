@@ -413,7 +413,7 @@ priv fn register_asset(project: str, obj: std.json.Value) -> Result<str, str> ne
 priv fn refuse_unsafe_path(project: str, abs: str) -> Result<(), str> needs { std.sys.Fs } {
     let root_depth = project.split("/").len()
     let parts = abs.split("/")
-    let prefix = project
+    let prefix = project.clone()
     for i in root_depth..parts.len() {
         prefix = "${prefix}/${parts[i]}"
         let st = lstat_of(prefix)?
