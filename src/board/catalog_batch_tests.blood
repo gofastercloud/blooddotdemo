@@ -1,0 +1,277 @@
+/// Deterministic regression tests for batched `board_bloodshot_catalog` lookups, schema updates,
+/// and `board_register_asset` path confinement (`src/board/catalog_batch.blood`, `mcp_tools.blood`).
+/// Runs on `std.sys.MemFs`, `std.sys.Env.Test`, `std.sys.Clock.Fixed`, `std.sys.Process.Test`
+/// with zero `std.sys.Host` access and zero wall-clock sleeps.
+namespace cutaway.board
+
+/// Seeds a minimal Bloodshot workspace under `root` for deterministic catalogue tests.
+priv fn cb_seed_workspace(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/scripts")?
+    std.sys.write_text("${root}/scripts/bloodshot", "#!/bin/sh\necho v1\n")?
+    std.sys.write_text("${root}/scripts/BLOOD_SHA", "f3fc22cb0beab5bef698feaf274a7d472deb61af\n")?
+    std.sys.write_text("${root}/workspace.blood", "Workspace { toolchain: \"0.0.23\" }\n")?
+}
+
+/// Seeds a project root with `film/materials.blood` and an initialised whiteboard DB.
+priv fn cb_seed_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("${root}/film")?
+    std.sys.Fs.make_dir_all("${root}/.cutaway")?
+    std.sys.write_text("${root}/film/materials.blood", "namespace demo\n")?
+    let db = open_board_rw("${root}/.cutaway/whiteboard.db")?
+    bsqlite.Database.close(move db)
+}
+
+/// Parses JSON arguments, failing the test if invalid.
+priv fn cb_args(raw: str) -> std.json.Value needs { std.test.Asserts } {
+    match parse_args(raw) {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            std.json.Value.Null
+        }
+    }
+}
+
+/// Builds a canned exit-0 `BytesOutput` carrying `body`.
+priv fn cb_ok(body: str) -> std.sys.BytesOutput {
+    std.sys.BytesOutput {
+        status: std.sys.Exit.Code { code: 0 },
+        stdout: std.bytes.of_str(body),
+        stderr: Vec.new<u8>(),
+        truncated: false,
+        timed_out: false,
+        elapsed_ms: 0,
+        spawn: .None,
+    }
+}
+
+/// Builds a canned nonzero `BytesOutput` carrying `err_text` on stderr.
+priv fn cb_err(err_text: str) -> std.sys.BytesOutput {
+    std.sys.BytesOutput {
+        status: std.sys.Exit.Code { code: 1 },
+        stdout: Vec.new<u8>(),
+        stderr: std.bytes.of_str(err_text),
+        truncated: false,
+        timed_out: false,
+        elapsed_ms: 0,
+        spawn: .None,
+    }
+}
+
+/// Extracts the text payload of an MCP tool result.
+priv fn cb_result_text(r: mcp.Tool.Result) -> str {
+    let items = r.content
+    if items.len() == 0 {
+        return ""
+    }
+    match items[0] {
+        .Text { text } => text.clone(),
+        _ => "",
+    }
+}
+
+/// Builds a JSON array of `count` valid query strings (`["Sym0","Sym1",...]`).
+priv fn cb_query_list_json(count: u64) -> str {
+    let out = "["
+    for i in 0..count {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\"Sym${i}\"")
+    }
+    out.push("]")
+    out
+}
+
+test "resolve_asset_in_project accepts relative or confined absolute paths and rejects escapes" {
+    assert resolve_asset_in_project("/proj", "film/materials.blood") == .Ok("/proj/film/materials.blood")
+    assert resolve_asset_in_project("/proj", "/proj/film/materials.blood") == .Ok("/proj/film/materials.blood")
+    assert resolve_asset_in_project("/proj", "/proj/.cutaway/work/film/materials.blood") == .Ok("/proj/.cutaway/work/film/materials.blood")
+    assert resolve_asset_in_project("demo", "film/materials.blood") == .Ok("demo/film/materials.blood")
+    assert resolve_asset_in_project("/proj", "/other/film/materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj_evil/film/materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj/") is .Err(_)
+    assert resolve_asset_in_project("/proj", "film/../secret.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj/film/../secret.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "film/./materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj/film/./materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "film//materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "/proj/film//materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "film\\materials.blood") is .Err(_)
+    assert resolve_asset_in_project("/proj", "") is .Err(_)
+    assert resolve_asset_in_project("/proj/", "film/materials.blood") is .Err(_)
+}
+
+test "board_register_asset accepts relative and confined absolute film paths and denies escapes or symlinks" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Process.Test, std.sys.Unix.Live } {
+        let root = "/proj"
+        cb_seed_project(root)?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/secret.blood", "secret")?
+        std.sys.Fs.symlink("/outside/secret.blood", "${root}/film/evil.blood")?
+
+        let rel_res = dispatch(root, "board_register_asset", "{\"local_path\":\"film/materials.blood\",\"kind\":\"BloodModule\"}")
+        assert !mcp.Tool.Result.is_error(rel_res)
+        let abs_res = dispatch(root, "board_register_asset", "{\"local_path\":\"/proj/film/materials.blood\",\"kind\":\"BloodModule\"}")
+        assert !mcp.Tool.Result.is_error(abs_res)
+        assert cb_result_text(abs_res).contains(".cutaway/cas/")
+
+        assert mcp.Tool.Result.is_error(dispatch(root, "board_register_asset", "{\"local_path\":\"/outside/secret.blood\",\"kind\":\"BloodModule\"}"))
+        assert mcp.Tool.Result.is_error(dispatch(root, "board_register_asset", "{\"local_path\":\"/proj/film/../outside/secret.blood\",\"kind\":\"BloodModule\"}"))
+        assert mcp.Tool.Result.is_error(dispatch(root, "board_register_asset", "{\"local_path\":\"/proj/film/evil.blood\",\"kind\":\"BloodModule\"}"))
+        assert mcp.Tool.Result.is_error(dispatch(root, "board_register_asset", "{\"local_path\":\"film/evil.blood\",\"kind\":\"BloodModule\"}"))
+    }
+}
+
+test "tool catalogue documents relative local_path and batched queries up to 16" {
+    let catalog = match build_catalog() {
+        .Ok(c) => c,
+        .Err(why) => {
+            std.test.fail_msg(why)
+            return
+        }
+    }
+    let tools = mcp.Catalog.tools(catalog)
+    let reg_schema = mcp.Schema.as_str(tools[1].input_schema)
+    assert tools[1].name == "board_register_asset"
+    assert reg_schema.contains("film/materials.blood")
+    assert reg_schema.contains("Project-relative path")
+
+    let cat_schema = mcp.Schema.as_str(tools[2].input_schema)
+    assert tools[2].name == "board_bloodshot_catalog"
+    assert cat_schema.contains("\"queries\"")
+    assert cat_schema.contains("\"maxItems\":16")
+    assert cat_schema.contains("\"query\"")
+}
+
+test "valid_catalog_args and parse_batch_queries enforce 1..=16 valid mutually exclusive queries" {
+    assert valid_catalog_args(cb_args("{\"query\":\"Mesh3D\"}"))
+    assert valid_catalog_args(cb_args("{\"query\":\"Mesh3D\",\"limit\":5}"))
+    assert valid_catalog_args(cb_args("{\"queries\":[\"Mesh3D\",\"Camera3D\"]}"))
+    assert valid_catalog_args(cb_args("{\"queries\":${cb_query_list_json(CATALOG_BATCH_MAX)},\"limit\":4}"))
+
+    assert !valid_catalog_args(cb_args("{}"))
+    assert !valid_catalog_args(cb_args("{\"query\":\"Mesh3D\",\"queries\":[\"Camera3D\"]}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":[]}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":${cb_query_list_json(CATALOG_BATCH_MAX + 1)}}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":[\"Mesh3D\",42]}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":[\"Mesh3D\",\"\"]}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":[\"-bad\"]}"))
+    assert !valid_catalog_args(cb_args("{\"queries\":\"Mesh3D\"}"))
+    assert !valid_catalog_args(cb_args("{\"query\":\"-bad\"}"))
+    assert !valid_catalog_args(cb_args("{\"query\":\"\"}"))
+}
+
+test "bloodshot_catalog_with batches queries in order, deduplicates, caches, and stays backwards-compatible" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        cb_seed_workspace(root)?
+        let calls: u64 = 0
+
+        // Single query without limit defaults to CATALOG_DEFAULT_LIMIT and returns raw JSON unchanged.
+        let single = cb_args("{\"query\":\"Camera3D\"}")
+        let r_single = bloodshot_catalog_with(root, single) { cmd, _max =>
+            calls += 1
+            assert cmd.args[3] == "${CATALOG_DEFAULT_LIMIT}"
+            .Ok(cb_ok("{\"ok\":true,\"query\":\"Camera3D\",\"results\":[]}"))
+        }
+        assert r_single == .Ok("{\"ok\":true,\"query\":\"Camera3D\",\"results\":[]}")
+        assert calls == 1
+
+        // Batched call with a duplicate entry executes only missing unique queries.
+        let batch = cb_args("{\"queries\":[\"Mesh3D\",\"Camera3D\",\"Mesh3D\"],\"limit\":5}")
+        let r_batch = bloodshot_catalog_with(root, batch) { cmd, _max =>
+            calls += 1
+            let q = cmd.args[1].clone()
+            assert cmd.args[3] == "5"
+            .Ok(cb_ok("{\"ok\":true,\"query\":\"${q}\",\"results\":[]}"))
+        }
+        assert calls == 3
+        let raw = match r_batch {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let parsed = std.json.Value.parse(raw)?
+        assert parsed.get("ok")?.as_bool() == .Some(true)
+        assert parsed.get("total")?.as_u64() == .Some(3)
+        let results = parsed.get("results")?
+        assert results.len() == 3
+        assert results.at(0)?.get("query")?.as_str() == .Some("Mesh3D")
+        assert results.at(0)?.get("result")?.get("ok")?.as_bool() == .Some(true)
+        assert results.at(1)?.get("query")?.as_str() == .Some("Camera3D")
+        assert results.at(2)?.get("query")?.as_str() == .Some("Mesh3D")
+
+        // Repeated batch serves completely from the persistent disk cache.
+        let r_cached = bloodshot_catalog_with(root, batch) { _cmd, _max =>
+            calls += 1
+            .Ok(cb_ok("{\"ok\":true,\"query\":\"unexpected\",\"results\":[]}"))
+        }
+        assert r_cached == .Ok(raw)
+        assert calls == 3
+    }
+}
+
+test "bloodshot_catalog_with reports partial failures cleanly and refuses invalid batches before exec" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = "/demo"
+        cb_seed_workspace(root)?
+        let calls: u64 = 0
+
+        let mixed = cb_args("{\"queries\":[\"GoodSym\",\"BadSym\",\"PlainSym\"],\"limit\":2}")
+        let res = bloodshot_catalog_with(root, mixed) { cmd, _max =>
+            calls += 1
+            let q = cmd.args[1].clone()
+            if q == "BadSym" {
+                .Ok(cb_err("lookup failed"))
+            } else if q == "PlainSym" {
+                .Ok(cb_ok("plain output"))
+            } else {
+                .Ok(cb_ok("{\"ok\":true,\"query\":\"GoodSym\",\"results\":[]}"))
+            }
+        }
+        assert calls == 3
+        let raw = match res {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let parsed = std.json.Value.parse(raw)?
+        assert parsed.get("ok")?.as_bool() == .Some(false)
+        assert parsed.get("total")?.as_u64() == .Some(3)
+        let results = parsed.get("results")?
+        assert results.at(0)?.get("ok")?.as_bool() == .Some(true)
+        assert results.at(1)?.get("ok")?.as_bool() == .Some(false)
+        assert results.at(1)?.get("error")?.as_str() == .Some("lookup failed")
+        assert results.at(2)?.get("ok")?.as_bool() == .Some(true)
+        assert results.at(2)?.get("result")?.as_str() == .Some("plain output")
+
+        let bad_calls: u64 = 0
+        let r_both = bloodshot_catalog_with(root, cb_args("{\"query\":\"A\",\"queries\":[\"B\"]}")) { _cmd, _max =>
+            bad_calls += 1
+            .Ok(cb_ok("{}"))
+        }
+        let r_over = bloodshot_catalog_with(root, cb_args("{\"queries\":${cb_query_list_json(CATALOG_BATCH_MAX + 1)}}")) { _cmd, _max =>
+            bad_calls += 1
+            .Ok(cb_ok("{}"))
+        }
+        let r_bad_item = bloodshot_catalog_with(root, cb_args("{\"queries\":[\"Good\",\"-evil\"]}")) { _cmd, _max =>
+            bad_calls += 1
+            .Ok(cb_ok("{}"))
+        }
+        let r_bad_limit = bloodshot_catalog_with(root, cb_args("{\"queries\":[\"Good\"],\"limit\":0}")) { _cmd, _max =>
+            bad_calls += 1
+            .Ok(cb_ok("{}"))
+        }
+        assert r_both is .Err(_)
+        assert r_over is .Err(_)
+        assert r_bad_item is .Err(_)
+        assert r_bad_limit is .Err(_)
+        assert bad_calls == 0
+    }
+}

@@ -1,0 +1,128 @@
+/// Batched `board_bloodshot_catalog` helpers and `board_register_asset` path resolution
+/// (kept separate so `mcp_tools.blood` stays concise and under the module LOC budget).
+namespace cutaway.board
+
+/// Maximum number of queries permitted in a single batched `board_bloodshot_catalog` call.
+pub const CATALOG_BATCH_MAX: u64 = 16
+
+/// Default per-query result limit when `limit` is omitted from a `board_bloodshot_catalog` call.
+pub const CATALOG_DEFAULT_LIMIT: i64 = 10
+
+/// True when `obj` is a JSON object containing `key`.
+pub fn has_json_key(obj: std.json.Value, key: str) -> bool {
+    try {
+        let _ = obj.get(key)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Parses optional integer `limit`, defaulting to `CATALOG_DEFAULT_LIMIT` when absent.
+pub fn arg_opt_limit(obj: std.json.Value) -> Result<i64, str> {
+    if !has_json_key(obj, "limit") {
+        return .Ok(CATALOG_DEFAULT_LIMIT)
+    }
+    arg_i64(obj, "limit")
+}
+
+/// Validates and extracts `1..=CATALOG_BATCH_MAX` non-empty catalogue query strings from `obj.queries`.
+pub fn parse_batch_queries(obj: std.json.Value) -> Result<Vec<str>, str> {
+    let v = obj.get("queries") catch {
+        _ => return .Err("missing argument: queries"),
+    }
+    if !v.is_array() {
+        return .Err("queries must be an array of strings")
+    }
+    let n = v.len()
+    if n == 0 || n > CATALOG_BATCH_MAX {
+        return .Err("queries must contain 1..=${CATALOG_BATCH_MAX} items")
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..n {
+        let item = v.at(i) catch {
+            _ => return .Err("queries entry out of bounds"),
+        }
+        let .Some(s) = item.as_str() else {
+            return .Err("queries entries must be strings")
+        }
+        if !valid_catalog_query(s) {
+            return .Err("invalid query or limit (1..=${CATALOG_LIMIT_MAX})")
+        }
+        out.push(s.clone())
+    }
+    .Ok(out)
+}
+
+/// Validates ACP/MCP arguments for `board_bloodshot_catalog`: accepts either a non-empty `query`
+/// string or a `queries` array of `1..=CATALOG_BATCH_MAX` non-empty valid query strings (not both).
+pub fn valid_catalog_args(raw: std.json.Value) -> bool {
+    let has_single = has_json_key(raw, "query")
+    let has_batch = has_json_key(raw, "queries")
+    if has_single == has_batch {
+        return false
+    }
+    if has_single {
+        let q = raw.get("query") catch { _ => return false }
+        let .Some(s) = q.as_str() else { return false }
+        return valid_catalog_query(s)
+    }
+    parse_batch_queries(raw) is .Ok(_)
+}
+
+/// Formats one successful batched catalogue lookup entry, embedding valid JSON without double-encoding.
+pub fn format_batch_item_ok(query: str, body: str) -> str {
+    let parsed = try {
+        let _ = std.json.Value.parse(body)?
+        true
+    } catch {
+        _ => false,
+    }
+    let value_json = if parsed { body.clone() } else { json_str(body) }
+    "{\"query\":${json_str(query)},\"ok\":true,\"result\":${value_json}}"
+}
+
+/// Formats one failed batched catalogue lookup entry.
+pub fn format_batch_item_err(query: str, why: str) -> str {
+    "{\"query\":${json_str(query)},\"ok\":false,\"error\":${json_str(why)}}"
+}
+
+/// Wraps formatted per-query entries into the top-level batched catalogue JSON reply.
+pub fn format_batch_reply(all_ok: bool, items: Vec<str>) -> str {
+    let out = "{\"ok\":${all_ok},\"total\":${items.len()},\"results\":["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(items[i])
+    }
+    out.push("]}")
+    out
+}
+
+/// Resolves `local` for `board_register_asset`: accepts either a valid project-relative path
+/// (e.g. `film/materials.blood`) or an absolute path strictly inside `project/` whose stripped
+/// suffix passes `valid_rel_path`. Fails closed on traversal, control bytes, empty segments, or escapes.
+pub fn resolve_asset_in_project(project: str, local: str) -> Result<str, str> {
+    if project.len() == 0 || local.len() == 0 || has_control_byte(project) || has_control_byte(local) {
+        return .Err("local_path must stay inside the project")
+    }
+    if project.len() > 1 && project.ends_with("/") {
+        return .Err("project path must not end with '/'")
+    }
+    if local.starts_with("/") {
+        let prefix = if project == "/" { "/" } else { "${project}/" }
+        if !local.starts_with(prefix) || local.len() <= prefix.len() {
+            return .Err("local_path must stay inside the project")
+        }
+        let suffix = local[prefix.len()..local.len()].clone()
+        if !valid_rel_path(suffix) {
+            return .Err("local_path must be a valid project-relative path")
+        }
+        return .Ok(local.clone())
+    }
+    if !valid_rel_path(local) {
+        return .Err("local_path must be a valid project-relative path")
+    }
+    resolve_in_project(project, local)
+}

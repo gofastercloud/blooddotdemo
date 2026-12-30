@@ -210,7 +210,7 @@ priv fn mcp_tool_permitted(cfg: AcpConfig, tc: std.json.Value) -> bool {
     let .Some(tool) = resolved_mcp_tool(tc) else { return false }
     let .Some(raw) = get_obj(tc, "rawInput") else { return false }
     let args = if is_mcp_envelope(tc) { match get_obj(raw, "Arguments") { .Some(a) => a, .None => return false } } else { raw }
-    if !mcp_raw_input_ok(tool, args) { return false }
+    if !mcp_raw_input_ok(cfg, tool, args) { return false }
     let .Some(paths) = collect_paths(tc) else { return false }
     for p in paths { if !is_read_path_allowed(cfg, p) { return false } }
     true
@@ -239,25 +239,50 @@ priv fn match_cutaway_tool(raw: str) -> Option<str> {
         else { raw.clone() }
     if is_cutaway_tool(n) { .Some(n) } else { .None }
 }
-priv fn mcp_raw_input_ok(tool: str, raw: std.json.Value) -> bool {
+priv fn mcp_raw_input_ok(cfg: AcpConfig, tool: str, raw: std.json.Value) -> bool {
     let .Object { keys, values: _ } = raw else { return false }
     for i in 0..keys.len() { if !is_allowed_mcp_arg(tool, keys[i]) { return false } }
-    if tool == "board_register_asset" { return cutaway.board.valid_rel_path(opt_str(raw, "local_path")) && opt_str(raw, "kind").len() > 0 }
-    if tool == "board_bloodshot_catalog" { return opt_str(raw, "query").len() > 0 }
+    if tool == "board_register_asset" { return register_asset_path_ok(cfg, opt_str(raw, "local_path")) && opt_str(raw, "kind").len() > 0 }
+    if tool == "board_bloodshot_catalog" { return cutaway.board.valid_catalog_args(raw) }
     cutaway.board.valid_slot_id(opt_str(raw, "slot_id"))
 }
 priv fn is_allowed_mcp_arg(tool: str, k: str) -> bool {
     if tool == "board_get_lease" || tool == "board_check_module" { return k == "slot_id" }
     if tool == "board_register_asset" { return k == "local_path" || k == "kind" || k == "meta_json" }
-    if tool == "board_bloodshot_catalog" { return k == "query" || k == "limit" }
+    if tool == "board_bloodshot_catalog" { return k == "query" || k == "queries" || k == "limit" }
     if tool == "board_commit_receipt" { return k == "slot_id" || k == "expected_rev" || k == "artifact_sha256" || k == "metrics_json" || k == "verdict" }
     false
 }
+priv fn register_asset_path_ok(cfg: AcpConfig, local: str) -> bool {
+    if local.starts_with("/") { return abs_path_within_valid_rel(cfg.work_dir, local) || abs_path_within_valid_rel(cfg.project_dir, local) }
+    cutaway.board.valid_rel_path(local)
+}
+priv fn abs_path_within_valid_rel(root: str, abs: str) -> bool {
+    if !safe_abs_path(root) || !safe_abs_path(abs) { return false }
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if !abs.starts_with(prefix) || abs.len() <= prefix.len() { return false }
+    cutaway.board.valid_rel_path(abs[prefix.len()..abs.len()].clone())
+}
+priv fn mcp_asset_symlink_safe(cfg: AcpConfig, tc: std.json.Value) -> bool needs { std.sys.Fs } {
+    if resolved_mcp_tool(tc) != .Some("board_register_asset") { return true }
+    let .Some(raw) = get_obj(tc, "rawInput") else { return false }
+    let args = if is_mcp_envelope(tc) { match get_obj(raw, "Arguments") { .Some(a) => a, .None => return false } } else { raw }
+    let local = opt_str(args, "local_path")
+    if local.starts_with("/") {
+        let ok_work = abs_path_within_valid_rel(cfg.work_dir, local) && has_no_symlink_below(cfg.work_dir, local, true)
+        let ok_proj = abs_path_within_valid_rel(cfg.project_dir, local) && has_no_symlink_below(cfg.project_dir, local, true)
+        if !ok_work && !ok_proj { return false }
+        if path_within(local, cfg.project_dir) && !ok_proj { return false }
+        if path_within(local, cfg.work_dir) && !ok_work { return false }
+        return true
+    }
+    cutaway.board.valid_rel_path(local) && has_no_symlink_below(cfg.project_dir, join_abs(cfg.project_dir, local), true)
+}
 priv fn tool_paths_symlink_safe(cfg: AcpConfig, tc: std.json.Value, kind: str) -> bool needs { std.sys.Fs } {
     if kind == "edit" || kind == "write" { return paths_symlink_safe(cfg, tc, true) }
-    if kind == "execute" { return if is_mcp_envelope(tc) { mcp_tool_permitted(cfg, tc) && opt_paths_symlink_safe(cfg, tc) } else { execute_locations_safe(cfg, tc) } }
-    if kind == "read" { return paths_symlink_safe(cfg, tc, false) || (match collect_paths(tc) { .Some(ps) if ps.len() == 0 => mcp_tool_permitted(cfg, tc), _ => false }) }
-    opt_paths_symlink_safe(cfg, tc)
+    if kind == "execute" { return if is_mcp_envelope(tc) { mcp_tool_permitted(cfg, tc) && opt_paths_symlink_safe(cfg, tc) && mcp_asset_symlink_safe(cfg, tc) } else { execute_locations_safe(cfg, tc) } }
+    if kind == "read" { return paths_symlink_safe(cfg, tc, false) || (match collect_paths(tc) { .Some(ps) if ps.len() == 0 => mcp_tool_permitted(cfg, tc) && mcp_asset_symlink_safe(cfg, tc), _ => false }) }
+    opt_paths_symlink_safe(cfg, tc) && mcp_asset_symlink_safe(cfg, tc)
 }
 priv fn opt_paths_symlink_safe(cfg: AcpConfig, tc: std.json.Value) -> bool needs { std.sys.Fs } {
     let .Some(paths) = collect_paths(tc) else { return false }
