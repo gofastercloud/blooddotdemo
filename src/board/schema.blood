@@ -4,6 +4,15 @@ namespace cutaway.board
 /// Schema version recorded in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = 2
 
+/// SQLite busy timeout applied to whiteboard connections (milliseconds).
+pub const BOARD_BUSY_TIMEOUT_MS: i64 = 5000
+
+/// Maximum attempts for read-only whiteboard opens under transient WAL/SHM contention.
+pub const BOARD_OPEN_MAX_ATTEMPTS: u64 = 55
+
+priv const BOARD_OPEN_BACKOFF_BASE_NS: u64 = 1_000_000
+priv const BOARD_OPEN_BACKOFF_MAX_NS: u64 = 100_000_000
+
 /// Returns the `CREATE TABLE IF NOT EXISTS` DDL for `cas_assets` targeting `table_name`.
 priv fn cas_assets_ddl(table_name: str) -> str {
     "CREATE TABLE IF NOT EXISTS ${table_name} (sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ScreenshotPng', 'CaptureMov', 'CaptureWebm', 'AudioWav', 'TimestampsJson', 'StillPng', 'BloodModule')), rel_path TEXT NOT NULL, byte_size INTEGER NOT NULL, meta_json TEXT NOT NULL)"
@@ -38,11 +47,55 @@ pub fn migrate(move db: bsqlite.Database) -> bsqlite.Database needs { std.sys.Fs
     }
 }
 
-/// Opens an existing whiteboard database strictly read-only with the WAL busy timeout.
-/// Never creates directories or files and never runs migrations.
+/// Computes the bounded exponential backoff (nanoseconds) for a 0-based retry index, capped at 100 ms.
+pub fn board_open_backoff_ns(retry_index: u64) -> u64 {
+    let wait = BOARD_OPEN_BACKOFF_BASE_NS
+    let steps = if retry_index > 7 { 7 } else { retry_index }
+    for _ in 0..steps {
+        wait = if wait * 2 > BOARD_OPEN_BACKOFF_MAX_NS { BOARD_OPEN_BACKOFF_MAX_NS } else { wait * 2 }
+    }
+    wait
+}
+
+/// Opens a read-only database using `open_once`, retrying strictly on `bsqlite.Error.Busy` up to
+/// `max_attempts` total attempts and calling `on_retry(retry_index, backoff_ns)` between retries.
+/// Non-`Busy` errors fail immediately without retrying.
+pub fn open_board_ro_with(max_attempts: u64, open_once: () -> Result<bsqlite.Database, bsqlite.Error>, on_retry: (u64, u64) -> ()) -> Result<bsqlite.Database, bsqlite.Error> {
+    let limit = if max_attempts == 0 { 1 } else { max_attempts }
+    let attempt: u64 = 0
+    loop {
+        match open_once() {
+            .Ok(db) => return .Ok(db),
+            .Err(e) => {
+                if !(e is .Busy) || attempt + 1 >= limit {
+                    return .Err(e)
+                }
+                let raw_ns = board_open_backoff_ns(attempt)
+                let wait_ns = if raw_ns > BOARD_OPEN_BACKOFF_MAX_NS { BOARD_OPEN_BACKOFF_MAX_NS } else { raw_ns }
+                on_retry(attempt, wait_ns)
+                attempt += 1
+            }
+        }
+    }
+}
+
+/// Waits briefly via `WaitFlag` (matching `bsqlite`'s internal guard backoff) without needing `std.sys.Clock`.
+priv fn wait_board_backoff(ns: u64) {
+    if ns == 0 { return }
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(ns)
+}
+
+/// Opens an existing whiteboard database strictly read-only with bounded `Busy` retry for
+/// concurrent WAL/SHM opens, then configures the busy timeout. Never creates files or migrates.
 pub fn open_board_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    db.set_busy_timeout(std.time.millis(5000))
+    let db = open_board_ro_with(
+        BOARD_OPEN_MAX_ATTEMPTS,
+        { => try bsqlite.Database.open(path) },
+        { _idx, ns => wait_board_backoff(ns) },
+    )?
+    db.set_busy_timeout(std.time.millis(BOARD_BUSY_TIMEOUT_MS))
     db
 }
 
@@ -107,7 +160,7 @@ priv fn apply_ddl(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { b
     db.exec("PRAGMA journal_mode = WAL")?
     db.exec("PRAGMA synchronous = NORMAL")?
     db.exec("PRAGMA foreign_keys = ON")?
-    db.set_busy_timeout(std.time.millis(5000))
+    db.set_busy_timeout(std.time.millis(BOARD_BUSY_TIMEOUT_MS))
     let version = read_user_version(mut db)?
     for stmt in ddl_statements() {
         db.exec(stmt)?
