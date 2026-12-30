@@ -24,6 +24,10 @@ pub enum AudioBackend {
     Auto
 }
 
+/// Default and maximum frame radius for `cutaway render --temporal-merge`.
+pub const DEFAULT_TEMPORAL_MERGE: u64 = 1
+pub const MAX_TEMPORAL_MERGE: u64 = 4
+
 /// Every option `cutaway` understands, normalised into one record. Fields a subcommand does not
 /// use keep their defaults from `defaults`.
 pub struct Invocation {
@@ -49,6 +53,9 @@ pub struct Invocation {
     pub spp: u64
     pub bounces: u64
     pub denoise: str
+    pub temporal_merge: u64
+    pub ris_candidates: u64
+    pub ris_candidates_given: bool
     pub from_frame: u64
     pub to_frame: u64
     pub to_given: bool
@@ -66,6 +73,7 @@ pub enum ArgError {
     MissingRequired { flag: str, command: str }
     BadChoice { flag: str, value: str, allowed: str }
     BadNumber { flag: str, value: str }
+    BadRange { flag: str, value: u64, min: u64, max: u64 }
     BadSet { value: str }
     BadSize { value: str }
     UnexpectedArg { arg: str }
@@ -85,6 +93,7 @@ pub fn message(e: ArgError) -> str {
         .MissingRequired { flag, command } => "'cutaway ${command}' requires ${flag}",
         .BadChoice { flag, value, allowed } => "${flag} must be one of ${allowed}, got '${value}'",
         .BadNumber { flag, value } => "${flag} needs a whole number, got '${value}'",
+        .BadRange { flag, value, min, max } => "${flag} must be between ${min} and ${max}, got '${value}'",
         .BadSet { value } => "--set needs key=value, got '${value}'",
         .BadSize { value } => "--size needs WIDTHxHEIGHT with positive whole numbers, got '${value}'",
         .UnexpectedArg { arg } => "unexpected argument '${arg}'",
@@ -183,6 +192,9 @@ pub fn defaults(move command: Command) -> Invocation {
         spp: default_spp,
         bounces: 8,
         denoise: "oidn",
+        temporal_merge: DEFAULT_TEMPORAL_MERGE,
+        ris_candidates: 0,
+        ris_candidates_given: false,
         from_frame: 0,
         to_frame: 0,
         to_given: false,
@@ -224,10 +236,15 @@ fn accepts(command: Command, flag: str) -> bool {
     match command {
         .Build => build_flag(flag) || telltale_flag(flag),
         .Preview => flag == "--mode" || flag == "--shot" || flag == "--spp" || flag == "--size" || flag == "--set" || flag == "--save-params" || telltale_flag(flag),
-        .Render => flag == "--preset" || flag == "--spp" || flag == "--bounces" || flag == "--denoise" || flag == "--from" || flag == "--to" || telltale_flag(flag),
+        .Render => render_flag(flag) || telltale_flag(flag),
         .Doctor => false,
         .McpBoard => false,
     }
+}
+
+/// The option set of `cutaway render`.
+fn render_flag(flag: str) -> bool {
+    flag == "--preset" || flag == "--spp" || flag == "--bounces" || flag == "--denoise" || flag == "--temporal-merge" || flag == "--ris-candidates" || flag == "--from" || flag == "--to"
 }
 
 /// Optional Telltale UDS telemetry flags accepted by build, preview and render.
@@ -253,6 +270,9 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
     if !accepts(inv.command, flag) {
         fail .NotForCommand { flag: flag.clone(), command: command_label(inv.command) }
     }
+    if render_flag(flag) {
+        return apply_render_flag(move inv, flag, value)?
+    }
     if flag == "--prompt" { inv.prompt = value.clone() }
     if flag == "--url" { inv.url = value.clone() }
     if flag == "--name" { inv.name = value.clone() }
@@ -268,17 +288,27 @@ fn apply(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgE
     if flag == "--size" { inv.size = frame_size(value)? }
     if flag == "--set" { inv.sets.push(key_value(value)?) }
     if flag == "--save-params" { inv.save_params = value == "true" }
+    if flag == "--telltale-uds" { inv.telltale_uds = value.clone() }
+    if flag == "--no-telltale" { inv.no_telltale = value == "true" }
+    inv
+}
+
+/// Applies one option accepted by `cutaway render` (plus shared `--spp`).
+fn apply_render_flag(move inv: Invocation, flag: str, value: str) -> Invocation fails { ArgError } {
     if flag == "--preset" { inv.preset = value.clone() }
     if flag == "--spp" { inv.spp = count(flag, value)? }
     if flag == "--bounces" { inv.bounces = count(flag, value)? }
     if flag == "--denoise" { inv.denoise = value.clone() }
+    if flag == "--temporal-merge" { inv.temporal_merge = count(flag, value)? }
+    if flag == "--ris-candidates" {
+        inv.ris_candidates = count(flag, value)?
+        inv.ris_candidates_given = true
+    }
     if flag == "--from" { inv.from_frame = frame_index(flag, value)? }
     if flag == "--to" {
         inv.to_frame = frame_index(flag, value)?
         inv.to_given = true
     }
-    if flag == "--telltale-uds" { inv.telltale_uds = value.clone() }
-    if flag == "--no-telltale" { inv.no_telltale = value == "true" }
     inv
 }
 
@@ -319,6 +349,12 @@ fn validate(move inv: Invocation) -> Invocation fails { ArgError } {
         }
         if inv.bounces == 0 {
             fail .BadNumber { flag: "--bounces", value: "0" }
+        }
+        if inv.temporal_merge > MAX_TEMPORAL_MERGE {
+            fail .BadRange { flag: "--temporal-merge", value: inv.temporal_merge, min: 0, max: MAX_TEMPORAL_MERGE }
+        }
+        if inv.ris_candidates_given && inv.ris_candidates == 0 {
+            fail .BadNumber { flag: "--ris-candidates", value: "0" }
         }
         // Only an explicit `--to` bounds the render, so `--to 0` is checked like any other end frame.
         if inv.to_given && inv.from_frame > inv.to_frame {

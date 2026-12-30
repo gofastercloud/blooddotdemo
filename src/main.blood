@@ -172,6 +172,8 @@ pub fn build_render_config(project_dir: str, inv: cutaway.cli.Invocation) -> Res
     cfg.spp = inv.spp
     cfg.bounces = inv.bounces
     cfg.denoise = denoise
+    cfg.temporal_merge = inv.temporal_merge
+    cfg.ris_candidates = inv.ris_candidates
     cfg.from_frame = inv.from_frame
     cfg.to_frame = inv.to_frame
     cfg.to_given = inv.to_given

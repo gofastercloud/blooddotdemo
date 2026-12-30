@@ -257,13 +257,19 @@ test "render preset, denoise, validation and command builders wire MetalRT and O
             && c.args.contains("--render")
             && c.args.contains("--preset")
             && c.args.contains("print")
+            && c.args.contains("--temporal-merge")
+            && c.args.contains("1")
             && c.args.contains("--deep")
             && c.args.contains("--agx")
             && c.args.contains("f0")
             && c.args.contains("f1800")
             && mk_has_env(c.env, "BLOODSHOT_SPP=64")
             && mk_has_env(c.env, "BLOODSHOT_DENOISE=oidn")
-            && mk_has_env(c.env, "BLOODSHOT_GPU_INFO=1"),
+            && mk_has_env(c.env, "BLOODSHOT_GPU_INFO=1")
+            && match c.env {
+                .Some(entries) => !entries.any { e => e.starts_with("BLOODSHOT_RIS_CANDIDATES=") },
+                .None => true,
+            },
         .Err(_) => false,
     }
     assert parse_render_preset("prores") is .Ok(.Prores)
@@ -273,6 +279,48 @@ test "render preset, denoise, validation and command builders wire MetalRT and O
     assert default_render_output("demo_one", .Prores) is .Ok("dist/demo_one.mov")
     assert validate_render_config(bad_order) is .Err(_)
     assert cmd_ok
+}
+
+test "render_cmd wires temporal_merge, BLOODSHOT_RIS_CANDIDATES and qa_cmd passes --flicker" {
+    let cfg = default_render_config("/proj", "demo_one", "dist/demo_one.mp4")
+    cfg.temporal_merge = 3
+    cfg.ris_candidates = 16
+    let cmd = render_cmd(cfg, "", [("PATH", "/usr/bin"), ("BLOODSHOT_RIS_CANDIDATES", "4")])
+    let cmd_ok = match cmd {
+        .Ok(c) => {
+            let tm_ok = false
+            for i in 0..c.args.len() {
+                if c.args[i] == "--temporal-merge" && i + 1 < c.args.len() && c.args[i + 1] == "3" {
+                    tm_ok = true
+                }
+            }
+            tm_ok
+                && mk_has_env(c.env, "BLOODSHOT_RIS_CANDIDATES=16")
+                && !mk_has_env(c.env, "BLOODSHOT_RIS_CANDIDATES=4")
+        }
+        .Err(_) => false,
+    }
+    let zero_tm = default_render_config("/proj", "demo_one", "dist/demo_one.mp4")
+    zero_tm.temporal_merge = 0
+    let bad_tm = default_render_config("/proj", "demo_one", "dist/demo_one.mp4")
+    bad_tm.temporal_merge = 5
+    let qa_ok = provide { std.sys.MemFs, std.sys.Env.Test } {
+        let q = qa_cmd("/proj", "dist/demo_one.mp4")
+        let bad_q = qa_cmd("/proj", "../evil.mp4")
+        match q {
+            .Ok(c) => c.args.len() == 4
+                && c.args[0] == "qa"
+                && c.args[1] == "dist/demo_one.mp4"
+                && c.args[2] == "--flicker"
+                && c.args[3] == "--json"
+                && bad_q is .Err(_),
+            .Err(_) => false,
+        }
+    }
+    assert cmd_ok
+    assert validate_render_config(zero_tm) is .Ok(_)
+    assert validate_render_config(bad_tm) is .Err(_)
+    assert qa_ok
 }
 
 test "parse_and_check_qa enforces flash, loudness, true peak and clip thresholds" {

@@ -13,6 +13,8 @@ pub enum DenoiseBackend { Oidn, Builtin }
 /// Defaults for SPEC.md §9.4 rendering and mandatory post-render QA thresholds.
 pub const DEFAULT_RENDER_SPP: u64 = 64
 pub const DEFAULT_RENDER_BOUNCES: u64 = 8
+pub const DEFAULT_TEMPORAL_MERGE: u64 = 1
+pub const MAX_TEMPORAL_MERGE: u64 = 4
 pub const DEFAULT_LUFS_MIN: f64 = -24.0
 pub const DEFAULT_LUFS_MAX: f64 = -12.0
 pub const DEFAULT_TRUE_PEAK_MAX_DB: f64 = -1.0
@@ -28,6 +30,8 @@ pub struct RenderConfig {
     pub spp: u64
     pub bounces: u64
     pub denoise: DenoiseBackend
+    pub temporal_merge: u64
+    pub ris_candidates: u64
     pub from_frame: u64
     pub to_frame: u64
     pub to_given: bool
@@ -120,6 +124,8 @@ pub fn default_render_config(project_dir: str, demo_slug: str, output_path: str)
         spp: DEFAULT_RENDER_SPP,
         bounces: DEFAULT_RENDER_BOUNCES,
         denoise: DenoiseBackend.Oidn,
+        temporal_merge: DEFAULT_TEMPORAL_MERGE,
+        ris_candidates: 0,
         from_frame: 0,
         to_frame: 0,
         to_given: false,
@@ -146,6 +152,9 @@ pub fn validate_render_config(cfg: RenderConfig) -> Result<(), str> {
     if cfg.spp == 0 || cfg.bounces == 0 {
         return .Err("render --spp and --bounces must be positive")
     }
+    if cfg.temporal_merge > MAX_TEMPORAL_MERGE {
+        return .Err("render --temporal-merge must be between 0 and ${MAX_TEMPORAL_MERGE}")
+    }
     if cfg.to_given && cfg.from_frame > cfg.to_frame {
         return .Err("--from ${cfg.from_frame} cannot exceed --to ${cfg.to_frame}")
     }
@@ -165,6 +174,9 @@ pub fn render_env_overrides(cfg: RenderConfig) -> Vec<(str, str)> {
     env.push(("BLOODSHOT_BOUNCES", "${cfg.bounces}"))
     env.push(("BLOODSHOT_DENOISE", denoise_label(cfg.denoise)))
     env.push(("BLOODSHOT_GPU_INFO", "1"))
+    if cfg.ris_candidates > 0 {
+        env.push(("BLOODSHOT_RIS_CANDIDATES", "${cfg.ris_candidates}"))
+    }
     env
 }
 
@@ -181,6 +193,8 @@ pub fn render_cmd(cfg: RenderConfig, params_path: str, base_env: [(str, str)]) -
     args.push("${cfg.spp}")
     args.push("--bounces")
     args.push("${cfg.bounces}")
+    args.push("--temporal-merge")
+    args.push("${cfg.temporal_merge}")
     args.push("--deep")
     args.push("--agx")
     if params_path.len() > 0 {
@@ -197,13 +211,13 @@ pub fn render_cmd(cfg: RenderConfig, params_path: str, base_env: [(str, str)]) -
     .Ok(runner_cmd(cfg.project_dir, bin, args, .Some(env), RENDER_TIMEOUT_NS))
 }
 
-/// Builds the mandatory post-render `scripts/bloodshot qa <output> --json` command.
+/// Builds the mandatory post-render `scripts/bloodshot qa <output> --flicker --json` command.
 pub fn qa_cmd(project_dir: str, output_path: str) -> Result<std.sys.Command, str> needs { std.sys.Env, std.sys.Fs } {
     if !valid_output_path(output_path) {
         return .Err("invalid output path for QA gate: ${output_path}")
     }
     let script = resolve_bloodshot_script(project_dir)
-    .Ok(runner_cmd(project_dir, script, ["qa", output_path.clone(), "--json"], .None, QA_TIMEOUT_NS))
+    .Ok(runner_cmd(project_dir, script, ["qa", output_path.clone(), "--flicker", "--json"], .None, QA_TIMEOUT_NS))
 }
 
 /// Parses QA JSON and evaluates WCAG 2.3.1 flash, BS.1770-4 loudness, true peak and clip gates.

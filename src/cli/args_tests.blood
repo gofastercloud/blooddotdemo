@@ -111,9 +111,30 @@ test "render defaults match SPEC and frame bounds accept f-prefixed frames" {
     assert r.preset == "print"
     assert r.denoise == "oidn"
     assert r.bounces == 8
+    assert r.temporal_merge == 1
+    assert r.ris_candidates == 0
+    assert !r.ris_candidates_given
     assert r.spp == 128
     assert r.from_frame == 0
     assert r.to_frame == 1800
+}
+
+test "render parses --temporal-merge and --ris-candidates and enforces bounds" {
+    let zero = parse(["render", "--temporal-merge", "0"])?
+    assert zero.temporal_merge == 0
+    let max = parse(["render", "--temporal-merge=4", "--ris-candidates", "16"])?
+    assert max.temporal_merge == 4
+    assert max.ris_candidates == 16
+    assert max.ris_candidates_given
+    let inline = parse(["render", "--ris-candidates=32"])?
+    assert inline.ris_candidates == 32
+    assert args_error(["render", "--temporal-merge", "5"]) == "--temporal-merge must be between 0 and 4, got '5'"
+    assert args_error(["render", "--temporal-merge", "-1"]) == "--temporal-merge needs a whole number, got '-1'"
+    assert args_error(["render", "--temporal-merge", "hi"]) == "--temporal-merge needs a whole number, got 'hi'"
+    assert args_error(["render", "--ris-candidates", "0"]) == "--ris-candidates needs a whole number, got '0'"
+    assert args_error(["render", "--ris-candidates", "x2"]) == "--ris-candidates needs a whole number, got 'x2'"
+    assert args_error(["preview", "--temporal-merge", "2"]) == "option '--temporal-merge' does not apply to 'cutaway preview'"
+    assert args_error(["preview", "--ris-candidates", "8"]) == "option '--ris-candidates' does not apply to 'cutaway preview'"
 }
 
 test "render rejects unknown presets and denoisers" {
@@ -165,7 +186,7 @@ test "preview rejects zero spp and invalid size" {
 }
 
 test "demo.toml values populate a build invocation" {
-    let text = "[project]\nname = \"wasmshark_demo\"\nprompt = \"Launch\"\nwebapp_url = \"http://127.0.0.1:4173\"\nstart_cmd = \"npm run dev\"\nduration_s = 24\n\n[harness]\ndriver = \"claude\"\nconcurrency = 3\n\n[render]\npreset = \"master\"\nspp = 32\nbounces = 4\ndenoise = \"builtin\"\n"
+    let text = "[project]\nname = \"wasmshark_demo\"\nprompt = \"Launch\"\nwebapp_url = \"http://127.0.0.1:4173\"\nstart_cmd = \"npm run dev\"\nduration_s = 24\n\n[harness]\ndriver = \"claude\"\nconcurrency = 3\n\n[render]\npreset = \"master\"\nspp = 32\nbounces = 4\ndenoise = \"builtin\"\ntemporal_merge = 3\nris_candidates = 16\n"
     let inv = parse_demo_toml(text)?
     assert inv.command is .Build
     assert inv.name == "wasmshark_demo"
@@ -179,6 +200,28 @@ test "demo.toml values populate a build invocation" {
     assert inv.spp == 32
     assert inv.bounces == 4
     assert inv.denoise == "builtin"
+    assert inv.temporal_merge == 3
+    assert inv.ris_candidates == 16
+}
+
+test "demo.toml render temporal_merge and ris_candidates validate bounds" {
+    let off = parse_demo_toml("[render]\ntemporal_merge = 0\n")?
+    assert off.temporal_merge == 0
+    let tm_hi = match parse_demo_toml_result("[render]\ntemporal_merge = 5\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert tm_hi == "demo.toml key 'render.temporal_merge': must be between 0 and 4"
+    let tm_neg = match parse_demo_toml_result("[render]\ntemporal_merge = -1\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert tm_neg == "demo.toml key 'render.temporal_merge': must be between 0 and 4"
+    let ris_zero = match parse_demo_toml_result("[render]\nris_candidates = 0\n") {
+        .Ok(_) => "",
+        .Err(e) => message(e),
+    }
+    assert ris_zero == "demo.toml key 'render.ris_candidates': must be a positive integer"
 }
 
 test "demo.toml audio.backend parses valid values and rejects unknown ones" {
@@ -206,6 +249,8 @@ test "demo.toml missing sections fall back to SPEC defaults" {
     assert inv.spp == 64
     assert inv.bounces == 8
     assert inv.denoise == "oidn"
+    assert inv.temporal_merge == 1
+    assert inv.ris_candidates == 0
 }
 
 test "demo.toml syntax errors carry their position" {

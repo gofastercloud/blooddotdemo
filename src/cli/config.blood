@@ -32,6 +32,8 @@ pub fn parse_demo_toml(text: str) -> Invocation fails { ArgError } {
     inv.spp = positive(render, "render", "spp", 64)?
     inv.bounces = positive(render, "render", "bounces", 8)?
     inv.denoise = render.get_str("denoise") ?? inv.denoise
+    inv.temporal_merge = bounded_u64(render, "render", "temporal_merge", DEFAULT_TEMPORAL_MERGE, 0, MAX_TEMPORAL_MERGE.to_i64())?
+    inv.ris_candidates = optional_positive(render, "render", "ris_candidates")?
     validate_config(move inv)?
 }
 
@@ -54,6 +56,32 @@ fn positive(table: toml.Value, section: str, key: str, fallback: u64) -> u64 fai
         .Some(n) => {
             if n <= 0 {
                 fail .BadConfig { key: "${section}.${key}", reason: "must be a positive integer" }
+            }
+            n.to_u64()
+        }
+    }
+}
+
+/// Reads an optional positive integer key, returning `0` when absent.
+fn optional_positive(table: toml.Value, section: str, key: str) -> u64 fails { ArgError } {
+    match table.get_int(key) {
+        .None => 0,
+        .Some(n) => {
+            if n <= 0 {
+                fail .BadConfig { key: "${section}.${key}", reason: "must be a positive integer" }
+            }
+            n.to_u64()
+        }
+    }
+}
+
+/// Reads a whole-number key constrained to `[lo, hi]`, falling back to `fallback` when absent.
+fn bounded_u64(table: toml.Value, section: str, key: str, fallback: u64, lo: i64, hi: i64) -> u64 fails { ArgError } {
+    match table.get_int(key) {
+        .None => fallback,
+        .Some(n) => {
+            if n < lo || n > hi {
+                fail .BadConfig { key: "${section}.${key}", reason: "must be between ${lo} and ${hi}" }
             }
             n.to_u64()
         }
