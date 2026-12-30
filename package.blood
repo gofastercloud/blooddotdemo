@@ -1,13 +1,13 @@
 Package {
     name: "bordersquirrel_cutaway"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     entry: "cutaway.main"
     // bandage-ignore-next-line new-access -- .Scheduler is the task-pool capability 1P pkg/http needs for the Fal queue client (SPEC §7.2); blood check requires it in the package ceiling to grant it to the http Dep.
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         // bandage-ignore-next-line new-access -- bsqlite is the SQLite driver for the SPEC §4.2 whiteboard: it needs Fs (WAL db file), Clock (busy_timeout) and Stdio (diagnostics); its declared caps are required by blood pkg lock.
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
         Dep { name: "toml", source: .Blood },
         // bandage-ignore-next-line new-access -- 1P pkg/mcp is the stdio MCP server core for `cutaway mcp-board` (SPEC §4.3); it declares no capabilities.
         Dep { name: "mcp", source: .Blood },
@@ -20,10 +20,10 @@ Package {
     ]
     grants: [
         // bandage-ignore-next-line new-access -- transitive dep of 1P pkg/http
-        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] },
         // bandage-ignore-next-line new-access -- transitive dep of 1P pkg/http
-        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] },
         // bandage-ignore-next-line new-access -- transitive dep of 1P pkg/http
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ]
 }
