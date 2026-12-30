@@ -116,16 +116,9 @@ pub fn format_frame_list(shots: [ShotFrameSpec]) -> str {
 }
 
 /// Builds the Tier 2 `--stills` command (with optional `--params-json` override path).
-pub fn stills_cmd(config: VerifierConfig, shots: [ShotFrameSpec], out_dir: str, params_path: str) -> Result<std.sys.Command, str> {
+pub fn stills_cmd(config: VerifierConfig, shots: [ShotFrameSpec], out_dir: str, params_path: str) -> Result<std.sys.Command, str> needs { std.sys.Env } {
     if shots.len() == 0 { return .Err("at least one shot is required for --stills") }
-    if config.spp == 0 || config.width == 0 || config.height == 0 { return .Err("still spp and dimensions must be positive") }
-    let args: Vec<str> = ["--stills", out_dir.clone(), "--at", format_frame_list(shots)]
-    if params_path.len() > 0 {
-        args.push("--params-json")
-        args.push(params_path.clone())
-    }
-    args.push("--json")
-    target_cmd(config.project_dir, config.demo_slug, args, STILL_TIMEOUT_NS)
+    build_stills_cmd(config, out_dir, format_frame_list(shots), params_path)
 }
 
 /// Builds the Tier 2 `./scripts/bloodshot sheet` contact-sheet command.
@@ -151,9 +144,9 @@ pub fn pick_cmd(config: VerifierConfig, frame: u64) -> Result<std.sys.Command, s
 }
 
 /// Builds the Tier 3 candidate verification still command against `params_path`.
-pub fn verify_still_with_params_cmd(config: VerifierConfig, out_dir: str, frame: u64, params_path: str) -> Result<std.sys.Command, str> {
+pub fn verify_still_with_params_cmd(config: VerifierConfig, out_dir: str, frame: u64, params_path: str) -> Result<std.sys.Command, str> needs { std.sys.Env } {
     if params_path.len() == 0 { return .Err("params_path is required for Tier 3 verification") }
-    target_cmd(config.project_dir, config.demo_slug, ["--stills", out_dir.clone(), "--at", "f${frame}", "--params-json", params_path.clone(), "--json"], STILL_TIMEOUT_NS)
+    build_stills_cmd(config, out_dir, "f${frame}", params_path)
 }
 
 /// Parses `--lint --json` output into structured defects, failing closed on malformed or contradictory JSON.
@@ -284,7 +277,7 @@ pub fn apply_tier3_override_with(project_dir: str, candidate_json: str, verify_s
 }
 
 /// Fail-closed Tier 3 override promotion running `--params-json` verification still before rename.
-pub fn apply_tier3_override(config: VerifierConfig, candidate_json: str, frame: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn apply_tier3_override(config: VerifierConfig, candidate_json: str, frame: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     apply_tier3_override_with(config.project_dir, candidate_json) { temp_path => verify_candidate_still(config, frame, temp_path) }
 }
 
@@ -305,7 +298,7 @@ pub fn run_tier1(config: VerifierConfig) -> Result<Tier1Report, str> needs { std
 }
 
 /// Runs Tier 2: `--stills`, `sheet`, image probe, and per-3D-shot `scout` + multi-point `--pick`.
-pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2Report, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2Report, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let stills_dir = "${config.project_dir}/${STILLS_DIR}"
     let sheet_path = "${config.project_dir}/${CONTACT_SHEET_PATH}"
     ensure_dir(stills_dir)?
@@ -314,18 +307,15 @@ pub fn run_tier2(config: VerifierConfig, shots: [ShotFrameSpec]) -> Result<Tier2
     let _ = run_checked(with_program(sheet_cmd(config.project_dir, stills_dir, sheet_path), script), "sheet")?
     let img_probe = parse_image_probe_json(CONTACT_SHEET_PATH, run_checked(with_program(image_probe_cmd(config.project_dir, CONTACT_SHEET_PATH)?, script), "image probe")?)?
     let failed = if !img_probe.ok { "contact_sheet" } else { "" }
-    let probes = Vec.new()
+    let probes: Vec<PickProbe> = Vec.new()
     let points = default_pick_points(config)
     for i in 0..shots.len() {
         if !shots[i].is_3d { continue }
         let scout = parse_scout_json(run_checked(with_program(scout_cmd(config.project_dir, config.demo_slug, shots[i].hero_frame)?, script), "scout")?)?
         if failed.len() == 0 && !scout.ok { failed = shots[i].shot_id.clone() }
-        for j in 0..points.len() {
-            let raw = run_checked(pick_point_cmd(config, points[j], shots[i].hero_frame)?, "pick")?
-            let probe = parse_pick_json(shots[i].shot_id, shots[i].hero_frame, points[j].x, points[j].y, raw)?
-            if failed.len() == 0 && j == 0 && !is_valid_pick_hit(probe) { failed = shots[i].shot_id.clone() }
-            probes.push(probe)
-        }
+        let shot_probes = run_pick_sweep(config, shots[i].shot_id, shots[i].hero_frame, points)?
+        if failed.len() == 0 && shot_probes.len() > 0 && !is_valid_pick_hit(shot_probes[0]) { failed = shots[i].shot_id.clone() }
+        for p in shot_probes { probes.push(p.clone()) }
     }
     if failed.len() == 0 && probes.len() > 0 && count_valid_pick_hits(probes) == 0 { failed = probes[0].shot_id.clone() }
     .Ok(Tier2Report { ok: failed.len() == 0, stills_dir: stills_dir, contact_sheet: sheet_path, probes: probes, failed_probe: failed })
@@ -338,7 +328,7 @@ pub fn run_qa_checks(project_dir: str, media_path: str) -> Result<QaChecksReport
 }
 
 /// Evaluates one Tier 3 Visual Critic action under the parameter-first and `<= 2` bounce rules.
-pub fn evaluate_tier3(config: VerifierConfig, action: CriticAction, current_bounces: i64) -> Result<VerifyOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn evaluate_tier3(config: VerifierConfig, action: CriticAction, current_bounces: i64) -> Result<VerifyOutcome, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let sheet = "${config.project_dir}/${CONTACT_SHEET_PATH}"
     match action {
         .Clean => .Ok(VerifyOutcome.Verified { contact_sheet: sheet, params_applied: false }),
@@ -352,6 +342,29 @@ pub fn evaluate_tier3(config: VerifierConfig, action: CriticAction, current_boun
             .Ok(VerifyOutcome.Failed { tier: 3, reason: "bounce limit (${MAX_SLOT_BOUNCES}) exceeded for ${slot_id}: ${reason}" })
         },
     }
+}
+
+priv fn build_stills_cmd(config: VerifierConfig, out_dir: str, at_frames: str, params_path: str) -> Result<std.sys.Command, str> needs { std.sys.Env } {
+    if config.spp == 0 || config.width == 0 || config.height == 0 { return .Err("still spp and dimensions must be positive") }
+    let args: Vec<str> = ["--stills", out_dir.clone(), "--at", at_frames.clone(), "--size", "${config.width}x${config.height}", "--scale", "1"]
+    if params_path.len() > 0 {
+        args.push("--params-json")
+        args.push(params_path.clone())
+    }
+    args.push("--json")
+    let cmd = target_cmd(config.project_dir, config.demo_slug, args, STILL_TIMEOUT_NS)?
+    cmd.env = .Some(merge_env_overrides(std.sys.Env.vars(), [("BLOODSHOT_SPP", "${config.spp}")]))
+    .Ok(cmd)
+}
+
+priv fn run_pick_sweep(config: VerifierConfig, shot_id: str, hero_frame: u64, points: [PickPoint]) -> Result<Vec<PickProbe>, str> needs { std.sys.Process, std.tasks.Tasks } {
+    let cmds = Vec.with_capacity(points.len())
+    for p in points { cmds.push(pick_point_cmd(config, p, hero_frame)?) }
+    let width = if cmds.len() == 0 { 1 } else { cmds.len() }
+    let raw = std.tasks.for_n_bounded(cmds.len(), width) { j => run_checked(cmds[j], "pick") }
+    let out = Vec.with_capacity(raw.len())
+    for j in 0..raw.len() { out.push(parse_pick_json(shot_id, hero_frame, points[j].x, points[j].y, raw[j].clone()?)?) }
+    .Ok(out)
 }
 
 priv fn target_cmd(project_dir: str, demo_slug: str, extra: [str], timeout_ns: u64) -> Result<std.sys.Command, str> {
@@ -397,7 +410,7 @@ priv fn stage_candidate_override(project_dir: str, candidate_json: str) -> Resul
     }
 }
 
-priv fn verify_candidate_still(config: VerifierConfig, frame: u64, temp_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+priv fn verify_candidate_still(config: VerifierConfig, frame: u64, temp_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let scratch_dir = "${config.project_dir}/${STILLS_VERIFY_TMP_DIR}"
     ensure_dir(scratch_dir)?
     let _ = run_checked(verify_still_with_params_cmd(config, scratch_dir, frame, temp_path)?, "tier3 verify still")?

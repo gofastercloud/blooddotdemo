@@ -239,30 +239,68 @@ test "regression: attach_verify_receipt falls back to committed Verify receipt a
 }
 
 test "regression: verify_override_cmd threads verify_frame instead of hardcoding frame 0" {
-    let ver_cfg = default_config("/proj", "demo_one")
-    let temp_path = "/proj/.cutaway/params.override.tmp.json"
-    let cmd = match verify_override_cmd(ver_cfg, temp_path, 144) {
-        .Ok(c) => c,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            return
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("BLOODSHOT_SPP", "64")
+        let ver_cfg = default_config("/proj", "demo_one")
+        let temp_path = "/proj/.cutaway/params.override.tmp.json"
+        let cmd = match verify_override_cmd(ver_cfg, temp_path, 144) {
+            .Ok(c) => c,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
         }
-    }
-    assert cmd.program == "./target/demo_one"
-    assert cmd.args[0] == "--stills"
-    assert cmd.args[1] == "/proj/${STILLS_VERIFY_TMP_DIR}"
-    assert cmd.args[2] == "--at"
-    assert cmd.args[3] == "f144"
-    assert cmd.args[4] == "--params-json"
-    assert cmd.args[5] == temp_path
-    assert cmd.args[6] == "--json"
+        assert cmd.program == "./target/demo_one"
+        assert cmd.args == ["--stills", "/proj/${STILLS_VERIFY_TMP_DIR}", "--at", "f144", "--size", "640x360", "--scale", "1", "--params-json", temp_path.clone(), "--json"]
+        assert cmd.env is .Some(env) && env.contains("BLOODSHOT_SPP=8") && env.contains("PATH=/usr/bin:/bin") && !env.contains("BLOODSHOT_SPP=64")
 
-    let zero_cmd = match verify_override_cmd(ver_cfg, temp_path, 0) {
-        .Ok(c) => c,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            return
+        let zero_cmd = match verify_override_cmd(ver_cfg, temp_path, 0) {
+            .Ok(c) => c,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
         }
+        assert zero_cmd.args[3] == "f0"
     }
-    assert zero_cmd.args[3] == "f0"
+}
+
+test "stills_cmd and verify_still_with_params_cmd pass custom size, scale 1 and BLOODSHOT_SPP preserving env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("BLOODSHOT_SPP", "32")
+        let cfg = VerifierConfig { project_dir: "/proj", demo_slug: "demo_one", spp: 4, width: 320, height: 180, pick_x: 960, pick_y: 540 }
+        let shots = [ShotFrameSpec { shot_id: "S01", mid_frame: 12, hero_frame: 48, is_3d: true }]
+
+        let s = match stills_cmd(cfg, shots, "/proj/.cutaway/stills", "/proj/.cutaway/params.override.json") {
+            .Ok(c) => c,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert s.args == ["--stills", "/proj/.cutaway/stills", "--at", "f12,f48", "--size", "320x180", "--scale", "1", "--params-json", "/proj/.cutaway/params.override.json", "--json"]
+        assert s.env is .Some(s_env) && s_env.contains("BLOODSHOT_SPP=4") && s_env.contains("PATH=/usr/bin:/bin") && !s_env.contains("BLOODSHOT_SPP=32")
+
+        let v = match verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 48, "/proj/.cutaway/params.override.tmp.json") {
+            .Ok(c) => c,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert v.args == ["--stills", "/proj/.cutaway/stills-verify-tmp", "--at", "f48", "--size", "320x180", "--scale", "1", "--params-json", "/proj/.cutaway/params.override.tmp.json", "--json"]
+        assert v.env is .Some(v_env) && v_env.contains("BLOODSHOT_SPP=4") && v_env.contains("PATH=/usr/bin:/bin") && !v_env.contains("BLOODSHOT_SPP=32")
+
+        // Reject zero dimensions/spp on Tier 3 command as well.
+        cfg.width = 0
+        assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 48, "/proj/.cutaway/params.override.tmp.json").is_err()
+        cfg.width = 320
+        cfg.height = 0
+        assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 48, "/proj/.cutaway/params.override.tmp.json").is_err()
+        cfg.height = 180
+        cfg.spp = 0
+        assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 48, "/proj/.cutaway/params.override.tmp.json").is_err()
+    }
 }

@@ -58,12 +58,12 @@ pub fn attach_verify_receipt(project_dir: str, p: SlotPlan, before_id: i64, move
 }
 
 /// Builds the Tier 3 live verification command for `temp_path` at the requested `verify_frame`.
-pub fn verify_override_cmd(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<std.sys.Command, str> {
+pub fn verify_override_cmd(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<std.sys.Command, str> needs { std.sys.Env } {
     verify_still_with_params_cmd(ver_cfg, "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}", verify_frame, temp_path)
 }
 
 /// Runs Tier 1, Tier 2, and the live Wave 4 Visual Critic step with upstream `receipts`.
-pub fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig, receipts: Vec<cutaway.harness.Receipt>) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+pub fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig, receipts: Vec<cutaway.harness.Receipt>) -> Result<CriticAction, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
     let t1 = run_tier1(ver_cfg)?
     let _ = cutaway.telemetry.emit_lint_defects(telltale_cfg(cfg), cfg.demo_slug, t1.defects.len())
     if !t1.ok { return .Ok(CriticAction.BounceSlot { slot_id: t1.bounce_slot, reason: if t1.defects.len() > 0 { t1.defects[0].detail.clone() } else { "lint defect" } }) }
@@ -82,7 +82,7 @@ pub fn run_live_verify_step(cfg: OrchestratorConfig, ver_cfg: VerifierConfig, re
 }
 
 /// Verifies a staged Tier 3 override file by rendering `verify_frame` with `--params-json`.
-pub fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+pub fn verify_override_live(ver_cfg: VerifierConfig, temp_path: str, verify_frame: u64) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let out_dir = "${ver_cfg.project_dir}/${STILLS_VERIFY_TMP_DIR}"
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => return .Err("cannot create ${out_dir}") }
     let out = std.sys.run_bytes(verify_override_cmd(ver_cfg, temp_path, verify_frame)?, VERIFIER_MAX_OUTPUT_BYTES) catch { _ => return .Err("tier3 override verification failed to start") }

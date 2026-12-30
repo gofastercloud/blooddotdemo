@@ -95,19 +95,18 @@ test "Tier 2 stills, sheet and pick command builders format frames and options" 
     let shots = sample_shots()
     assert format_frame_list(shots) == "f30,f90,f150,f210"
 
-    let s = match stills_cmd(cfg, shots, "/proj/.cutaway/stills", "") {
-        .Ok(c) => c,
+    let s = provide { std.sys.Env.Empty } { stills_cmd(cfg, shots, "/proj/.cutaway/stills", "") }
+    match s {
+        .Ok(c) => {
+            assert c.program == "./target/demo_one"
+            assert c.args == ["--stills", "/proj/.cutaway/stills", "--at", "f30,f90,f150,f210", "--size", "640x360", "--scale", "1", "--json"]
+            assert c.env is .Some(env) && env.contains("BLOODSHOT_SPP=8")
+        }
         .Err(why) => {
             std.test.fail_msg(why)
             return
         }
     }
-    assert s.program == "./target/demo_one"
-    assert s.args[0] == "--stills"
-    assert s.args[1] == "/proj/.cutaway/stills"
-    assert s.args[2] == "--at"
-    assert s.args[3] == "f30,f90,f150,f210"
-    assert s.args[4] == "--json"
 
     let sh = sheet_cmd("/proj", "/proj/.cutaway/stills", "/proj/.cutaway/stills/contact_sheet.png")
     assert sh.program == "./scripts/bloodshot"
@@ -128,11 +127,13 @@ test "Tier 2 stills, sheet and pick command builders format frames and options" 
 }
 
 test "stills_cmd rejects empty shots and zero spp" {
-    let cfg = default_config("/proj", "demo_one")
-    let empty: Vec<ShotFrameSpec> = Vec.new()
-    assert stills_cmd(cfg, empty, "/proj/.cutaway/stills", "").is_err()
-    cfg.spp = 0
-    assert stills_cmd(cfg, sample_shots(), "/proj/.cutaway/stills", "").is_err()
+    provide { std.sys.Env.Empty } {
+        let cfg = default_config("/proj", "demo_one")
+        let empty: Vec<ShotFrameSpec> = Vec.new()
+        assert stills_cmd(cfg, empty, "/proj/.cutaway/stills", "").is_err()
+        cfg.spp = 0
+        assert stills_cmd(cfg, sample_shots(), "/proj/.cutaway/stills", "").is_err()
+    }
 }
 
 test "parse_pick_json and is_valid_pick_hit accept screen geometry and reject sky" {
@@ -283,7 +284,7 @@ test "evaluate_tier3 returns Verified on Clean and enforces bounded slot bounces
 }
 
 test "run_tier1 and run_tier2 fail closed when compiled film binary is absent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         let dir = std.test.TempDir.with_prefix("verifier-missing")?
         defer std.test.TempDir.close_quiet(move dir)
         let cfg = default_config(dir.path(), "missing_demo_bin")
@@ -294,19 +295,20 @@ test "run_tier1 and run_tier2 fail closed when compiled film binary is absent" {
     }
 }
 
-test "verify_still_with_params_cmd requires params_path and passes it via --params-json" {
-    let cfg = default_config("/proj", "demo_one")
-    assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "").is_err()
-    let cmd = match verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "/proj/.cutaway/params.override.tmp.json") {
-        .Ok(c) => c,
-        .Err(why) => {
-            std.test.fail_msg(why)
-            return
+test "verify_still_with_params_cmd requires params_path and passes size, scale and BLOODSHOT_SPP" {
+    provide { std.sys.Env.Empty } {
+        let cfg = default_config("/proj", "demo_one")
+        assert verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "").is_err()
+        let cmd = match verify_still_with_params_cmd(cfg, "/proj/.cutaway/stills-verify-tmp", 90, "/proj/.cutaway/params.override.tmp.json") {
+            .Ok(c) => c,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
         }
+        assert cmd.args == ["--stills", "/proj/.cutaway/stills-verify-tmp", "--at", "f90", "--size", "640x360", "--scale", "1", "--params-json", "/proj/.cutaway/params.override.tmp.json", "--json"]
+        assert cmd.env is .Some(env) && env.contains("BLOODSHOT_SPP=8")
     }
-    assert cmd.args[0] == "--stills"
-    assert cmd.args[4] == "--params-json"
-    assert cmd.args[5] == "/proj/.cutaway/params.override.tmp.json"
 }
 
 test "scout_cmd and parse_scout_json validate slugs and fail closed" {
