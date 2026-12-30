@@ -5,6 +5,10 @@
 ///   - Default flat-plastic `roughness: 0.55` on OpenPBR materials.
 ///   - Missing `CinemaGrade` / AgX grading in `film/main.blood`.
 ///   - Raw un-beveled `Mesh3D.box` / `Mesh3D.cube` calls lacking bevel or creased normals.
+///   - Double shutter tap (`SubSamples > 1` combined with `Scene3D`).
+///   - Chromatic `dispersion` applied to liquid or blood materials.
+///   - `Mesh3D.obj` imports without `creased_normals`.
+///   - Non-zero `emission` without an `emissive_map`.
 /// Pure functions run without filesystem or clock access; `prelint_film_dir` refuses symlinks.
 namespace cutaway.pipeline
 
@@ -17,6 +21,10 @@ pub const PRELINT_SMOOTHSTEP_KIND: str = "prelint_smoothstep_camera"
 pub const PRELINT_ROUGHNESS_KIND: str = "prelint_default_roughness"
 pub const PRELINT_MISSING_GRADE_KIND: str = "prelint_missing_cinemagrade"
 pub const PRELINT_UNBEVELED_BOX_KIND: str = "prelint_unbeveled_box"
+pub const PRELINT_DOUBLE_SHUTTER_KIND: str = "prelint_double_shutter_tap"
+pub const PRELINT_LIQUID_DISPERSION_KIND: str = "prelint_liquid_dispersion"
+pub const PRELINT_FLAT_OBJ_NORMALS_KIND: str = "prelint_flat_obj_normals"
+pub const PRELINT_UNMAPPED_EMISSION_KIND: str = "prelint_unmapped_emission"
 
 /// One static pre-lint finding located at a 1-based source line.
 pub struct PrelintFinding { pub file: str, pub line: u64, pub kind: str, pub detail: str }
@@ -31,6 +39,7 @@ pub fn prelint_source(file_name: str, src: str) -> Vec<PrelintFinding> {
         stripped.push(strip_comment_and_strings(line))
     }
     let findings: Vec<PrelintFinding> = Vec.new()
+    let has_scene3d = file_has_scene3d(stripped)
     for i in 0..stripped.len() {
         if findings.len() >= PRELINT_MAX_FINDINGS { break }
         let line_no = i + 1
@@ -43,6 +52,18 @@ pub fn prelint_source(file_name: str, src: str) -> Vec<PrelintFinding> {
         }
         if has_raw_box_call(code) && !window_has_bevel(stripped, i) {
             findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_UNBEVELED_BOX_KIND.clone(), detail: "raw un-beveled Mesh3D box/cube; apply Mesh3D.beveled or creased_normals" })
+        }
+        if has_scene3d && has_double_shutter_tap(code) && findings.len() < PRELINT_MAX_FINDINGS {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_DOUBLE_SHUTTER_KIND.clone(), detail: "SubSamples > 1 with Scene3D causes double shutter tap; use SubSamples(1) with Scene3D.begin_shutter" })
+        }
+        if has_liquid_dispersion(stripped, i) && findings.len() < PRELINT_MAX_FINDINGS {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_LIQUID_DISPERSION_KIND.clone(), detail: "dispersion enabled on liquid/blood material; disable dispersion to prevent rainbow fringing" })
+        }
+        if has_obj_mesh_call(code) && !window_has_creased_normals(stripped, i) && findings.len() < PRELINT_MAX_FINDINGS {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_FLAT_OBJ_NORMALS_KIND.clone(), detail: "Mesh3D.obj loaded without creased_normals; apply creased_normals to avoid faceted shading" })
+        }
+        if has_unmapped_emission(stripped, i) && findings.len() < PRELINT_MAX_FINDINGS {
+            findings.push(PrelintFinding { file: file_name.clone(), line: line_no, kind: PRELINT_UNMAPPED_EMISSION_KIND.clone(), detail: "non-zero emission without emissive_map; bind emissive_map or zero emission" })
         }
     }
     if is_main_module(file_name) && findings.len() < PRELINT_MAX_FINDINGS {
@@ -191,6 +212,210 @@ priv fn window_has_bevel(stripped: [str], idx: u64) -> bool {
     false
 }
 
+priv fn file_has_scene3d(stripped: [str]) -> bool {
+    for line in stripped {
+        if has_ident_token(line, "Scene3D") { return true }
+    }
+    false
+}
+
+priv fn has_double_shutter_tap(code: str) -> bool {
+    let pos: u64 = 0
+    while pos < code.len() {
+        let hit = code.find_from("SubSamples", pos) catch { NotFound => return false }
+        let left_ok = hit == 0 || !is_ident_byte(code.byte(hit - 1))
+        let after = hit + 10
+        if left_ok {
+            let open = skip_spaces(code, after)
+            if open < code.len() && code.byte(open) == 40 && leading_u64_gt_one(code, open + 1) { return true }
+        }
+        pos = after
+    }
+    false
+}
+
+priv fn leading_u64_gt_one(s: str, start: u64) -> bool {
+    let i = skip_spaces(s, start)
+    if i >= s.len() || !is_ascii_digit(s.byte(i)) { return false }
+    let val: u64 = 0
+    while i < s.len() && is_ascii_digit(s.byte(i)) {
+        if val < 2 { val = val * 10 + (s.byte(i) - 48).to_u64() }
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == 46 { return false }
+    val > 1
+}
+
+priv fn has_obj_mesh_call(code: str) -> bool {
+    code.contains("Mesh3D.obj(") || code.contains("Mesh3D::obj(")
+}
+
+priv fn window_has_creased_normals(stripped: [str], idx: u64) -> bool {
+    if ascii_lower(stripped[idx]).contains("creased_normals") { return true }
+    let end = if idx + 4 < stripped.len() { idx + 4 } else { stripped.len() }
+    for j in (idx + 1)..end {
+        if has_obj_mesh_call(stripped[j]) { break }
+        if ascii_lower(stripped[j]).contains("creased_normals") { return true }
+    }
+    false
+}
+
+priv fn has_liquid_dispersion(stripped: [str], idx: u64) -> bool {
+    let low = ascii_lower(stripped[idx])
+    if !has_nonzero_field(low, "dispersion", false) { return false }
+    has_liquid_context(stripped, idx)
+}
+
+priv fn has_liquid_context(stripped: [str], idx: u64) -> bool {
+    if line_has_liquid_word(ascii_lower(stripped[idx])) { return true }
+    if line_starts_binding(stripped[idx]) { return false }
+    let start = if idx > 8 { idx - 8 } else { 0 }
+    let j = idx
+    while j > start {
+        j -= 1
+        let s = stripped[j]
+        if s.trim() == "}" { break }
+        if line_has_liquid_word(ascii_lower(s)) { return true }
+        if line_starts_binding(s) { break }
+    }
+    false
+}
+
+priv fn line_has_liquid_word(low: str) -> bool {
+    has_alpha_word(low, "liquid") || has_alpha_word(low, "blood") || has_alpha_word(low, "fluid") || has_alpha_word(low, "water") || has_alpha_word(low, "wine") || has_alpha_word(low, "coffee") || has_alpha_word(low, "serum") || has_alpha_word(low, "ink")
+}
+
+priv fn has_unmapped_emission(stripped: [str], idx: u64) -> bool {
+    let low = ascii_lower(stripped[idx])
+    let pos: u64 = 0
+    while pos < low.len() {
+        let .Some((hit, after, val)) = find_field_value_start(low, "emission", pos) else { return false }
+        if !is_zero_emission(low, val) && !material_block_has_emissive_map(stripped, idx, hit, after) {
+            return true
+        }
+        pos = after
+    }
+    false
+}
+
+priv fn material_block_has_emissive_map(stripped: [str], idx: u64, hit: u64, after: u64) -> bool {
+    if has_ident_token(ascii_lower(stripped[idx]), "emissive_map") { return true }
+    let cur = stripped[idx]
+    let back_depth = brace_delta(cur[0..hit], 125, 123)
+    let start = if idx > 12 { idx - 12 } else { 0 }
+    let j = idx
+    while back_depth >= 0 && j > start {
+        j -= 1
+        let s = stripped[j]
+        if has_ident_token(ascii_lower(s), "emissive_map") { return true }
+        if back_depth == 0 && line_starts_binding(s) { break }
+        back_depth += brace_delta(s, 125, 123)
+    }
+    let fwd_depth = brace_delta(cur[after..cur.len()], 123, 125)
+    let end = if idx + 12 < stripped.len() { idx + 12 } else { stripped.len() }
+    for k in (idx + 1)..end {
+        if fwd_depth < 0 { break }
+        let s = stripped[k]
+        if fwd_depth == 0 && line_starts_binding(s) { break }
+        if has_ident_token(ascii_lower(s), "emissive_map") { return true }
+        fwd_depth += brace_delta(s, 123, 125)
+    }
+    false
+}
+
+priv fn has_nonzero_field(low: str, field: str, check_v3: bool) -> bool {
+    let pos: u64 = 0
+    while pos < low.len() {
+        let .Some((_, after, val)) = find_field_value_start(low, field, pos) else { return false }
+        let is_zero = if check_v3 { is_zero_emission(low, val) } else { is_zero_literal(low, val) }
+        if !is_zero { return true }
+        pos = after
+    }
+    false
+}
+
+priv fn find_field_value_start(low: str, field: str, from: u64) -> Option<(u64, u64, u64)> {
+    let pos = from
+    while pos < low.len() {
+        let hit = low.find_from(field, pos) catch { NotFound => return .None }
+        let left_ok = hit == 0 || !is_ident_byte(low.byte(hit - 1))
+        let after = hit + field.len()
+        if left_ok {
+            let sep = skip_spaces(low, after)
+            if sep < low.len() && (low.byte(sep) == 58 || low.byte(sep) == 61) {
+                return .Some((hit, after, skip_spaces(low, sep + 1)))
+            }
+        }
+        pos = after
+    }
+    .None
+}
+
+priv fn is_zero_emission(low: str, start: u64) -> bool {
+    if is_zero_literal(low, start) { return true }
+    let rest = low[start..low.len()]
+    if rest.starts_with("v3.zero(") || rest.starts_with("v3::zero(") || rest.starts_with("vec3.zero(") { return true }
+    if !rest.starts_with("v3(") { return false }
+    let inner = start + 3
+    let close = low.find_from(")", inner) catch { NotFound => return false }
+    let inner_str = low[inner..close].clone()
+    let parts = inner_str.split(",")
+    if parts.len() == 0 { return false }
+    for part in parts {
+        if !is_zero_literal(part, 0) { return false }
+    }
+    true
+}
+
+priv fn is_zero_literal(s: str, start: u64) -> bool {
+    let i = skip_spaces(s, start)
+    if i >= s.len() || !is_ascii_digit(s.byte(i)) { return false }
+    let seen_zero = false
+    while i < s.len() && s.byte(i) == 48 { seen_zero = true; i += 1 }
+    if !seen_zero { return false }
+    if i < s.len() && s.byte(i) == 46 {
+        i += 1
+        let frac = false
+        while i < s.len() && s.byte(i) == 48 { frac = true; i += 1 }
+        if !frac { return false }
+    }
+    if i < s.len() && (s.byte(i) == 102 || s.byte(i) == 117 || s.byte(i) == 105) {
+        i += 1
+        while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1 }
+    }
+    let next = skip_spaces(s, i)
+    if next >= s.len() { return true }
+    let b = s.byte(next)
+    b == 44 || b == 125 || b == 41 || b == 59
+}
+
+priv fn line_starts_binding(s: str) -> bool {
+    let t = s.trim()
+    t.starts_with("let ") || t.starts_with("const ") || t.starts_with("fn ") || t.starts_with("pub ") || t.starts_with("priv ")
+}
+
+priv fn brace_delta(s: str, inc: u8, dec: u8) -> i64 {
+    let d: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == inc { d += 1 } else if b == dec { d -= 1 }
+    }
+    d
+}
+
+priv fn has_alpha_word(text: str, tok: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let hit = text.find_from(tok, pos) catch { NotFound => return false }
+        let left_ok = hit == 0 || !is_ascii_alpha(text.byte(hit - 1))
+        let after = hit + tok.len()
+        let right_ok = after >= text.len() || !is_ascii_alpha(text.byte(after))
+        if left_ok && right_ok { return true }
+        pos = after
+    }
+    false
+}
+
 priv fn has_ident_token(text: str, tok: str) -> bool {
     let pos: u64 = 0
     while pos < text.len() {
@@ -239,5 +464,6 @@ priv fn skip_spaces(s: str, start: u64) -> u64 {
     i
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
 priv fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
 priv fn is_ident_byte(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }

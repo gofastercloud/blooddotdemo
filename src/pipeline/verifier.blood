@@ -169,8 +169,8 @@ pub fn parse_lint_defects(json: str) -> Result<Vec<LintDefect>, str> {
 /// Routes a Tier 1 lint or pre-lint defect kind to its owning whiteboard slot domain (SPEC.md §6).
 pub fn owner_slot_for_defect(kind: str) -> str {
     if kind.contains("audio") || kind.contains("lufs") || kind.contains("loudness") || kind.contains("peak") { return "Audio" }
-    if kind.contains("geo") || kind.contains("mesh") || kind.contains("bbox") || kind.contains("occlud") || kind.contains("bevel") || kind.contains("box") { return "Geo" }
-    if kind.contains("material") || kind.contains("roughness") || kind.contains("contrast") || kind.contains("exposure") { return "Materials" }
+    if kind.contains("geo") || kind.contains("mesh") || kind.contains("bbox") || kind.contains("occlud") || kind.contains("bevel") || kind.contains("box") || kind.contains("normals") { return "Geo" }
+    if kind.contains("material") || kind.contains("roughness") || kind.contains("contrast") || kind.contains("exposure") || kind.contains("dispersion") || kind.contains("emission") { return "Materials" }
     if kind.contains("camera") || kind.contains("light") || kind.contains("pop") || kind.contains("jump") || kind.contains("dof") || kind.contains("smoothstep") { return "Lighting" }
     if kind.contains("capture") || kind.contains("video") || kind.contains("route") { return "Capture" }
     "Composite"

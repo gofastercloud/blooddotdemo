@@ -169,3 +169,94 @@ test "prelint_film_dir refuses symlinked film source files" {
     }
     assert refused
 }
+
+test "prelint catches double shutter tap when SubSamples > 1 with Scene3D" {
+    let bad = "let spec = CanvasSpec { shutter: SubSamples(8u8) }\nlet s = Scene3D.begin_shutter(t)\n"
+    let found = prelint_source("film/main.blood", bad)
+    assert path_has_kind(found, PRELINT_DOUBLE_SHUTTER_KIND)
+    assert owner_slot_for_defect(PRELINT_DOUBLE_SHUTTER_KIND) == "Composite"
+    assert found[0].line == 1
+
+    let bad_bare = "let s = Scene3D {}\nlet sh = SubSamples(4)\n"
+    assert path_has_kind(prelint_source("film/main.blood", bad_bare), PRELINT_DOUBLE_SHUTTER_KIND)
+
+    let ok_single = "let g = CinemaGrade.studio_neutral()\nlet sh = SubSamples(1u8)\nlet s = Scene3D {}\n"
+    assert prelint_source("film/main.blood", ok_single).len() == 0
+
+    let ok_2d = "let g = CinemaGrade.apple_dark()\nlet sh = SubSamples(8u8)\n"
+    assert prelint_source("film/main.blood", ok_2d).len() == 0
+
+    let ok_comment = "let g = CinemaGrade.studio_neutral()\n// SubSamples(8u8)\nlet s = Scene3D {}\n"
+    assert prelint_source("film/main.blood", ok_comment).len() == 0
+}
+
+test "prelint catches dispersion on liquid or blood materials and routes to Materials" {
+    let bad_blood = "let blood = Material3D {\n    roughness: 0.08,\n    dispersion: 0.04,\n}\n"
+    let found = prelint_source("film/materials.blood", bad_blood)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_LIQUID_DISPERSION_KIND
+    assert found[0].line == 3
+    assert owner_slot_for_defect(found[0].kind) == "Materials"
+
+    let bad_liquid = "let liquid_mat = Material3D { dispersion: 0.02, roughness: 0.05 }\n"
+    assert path_has_kind(prelint_source("film/materials.blood", bad_liquid), PRELINT_LIQUID_DISPERSION_KIND)
+
+    let ok_zero = "let blood = Material3D { roughness: 0.08, dispersion: 0.0 }\n"
+    assert prelint_source("film/materials.blood", ok_zero).len() == 0
+
+    let ok_glass = "let glass = Material3D {\n    roughness: 0.02,\n    dispersion: 0.04,\n}\n"
+    assert prelint_source("film/materials.blood", ok_glass).len() == 0
+
+    let ok_after_blood = "let blood = Material3D { roughness: 0.08 }\nlet glass = Material3D { dispersion: 0.04 }\n"
+    assert prelint_source("film/materials.blood", ok_after_blood).len() == 0
+
+    let ok_bloodshot = "let glass = bloodshot.Material3D { dispersion: 0.04 }\n"
+    assert prelint_source("film/materials.blood", ok_bloodshot).len() == 0
+}
+
+test "prelint catches Mesh3D.obj without creased_normals and routes to Geo" {
+    let bad = "fn build() {\n    let m = Mesh3D.obj(bytes)\n}\n"
+    let found = prelint_source("film/geo.blood", bad)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_FLAT_OBJ_NORMALS_KIND
+    assert found[0].line == 2
+    assert owner_slot_for_defect(found[0].kind) == "Geo"
+
+    let bad_sep = "let a = Mesh3D.obj(bytes_a)\nlet b = Mesh3D::obj(bytes_b).creased_normals(35.0)\n"
+    let sep_found = prelint_source("film/geo.blood", bad_sep)
+    assert sep_found.len() == 1
+    assert sep_found[0].line == 1
+
+    let bad_bevel_only = "let m = Mesh3D.obj(bytes).beveled(opts)\n"
+    assert path_has_kind(prelint_source("film/geo.blood", bad_bevel_only), PRELINT_FLAT_OBJ_NORMALS_KIND)
+
+    let ok_inline = "let m = Mesh3D.obj(bytes).creased_normals(35.0)\n"
+    assert prelint_source("film/geo.blood", ok_inline).len() == 0
+
+    let ok_chain = "let m = Mesh3D::obj(bytes)\n    .scaled(v3(1.0, 1.0, 1.0))\n    .creased_normals(40.0)\n"
+    assert prelint_source("film/geo.blood", ok_chain).len() == 0
+}
+
+test "prelint catches unmapped emission without emissive_map and routes to Materials" {
+    let bad = "let screen = Material3D {\n    roughness: 0.1,\n    emission: v3(1.5, 1.2, 1.0),\n}\n"
+    let found = prelint_source("film/materials.blood", bad)
+    assert found.len() == 1
+    assert found[0].kind == PRELINT_UNMAPPED_EMISSION_KIND
+    assert found[0].line == 3
+    assert owner_slot_for_defect(found[0].kind) == "Materials"
+
+    let bad_split = "let a = Material3D { emission: v3(1.0, 1.0, 1.0) }\nlet b = Material3D { emissive_map: tex }\n"
+    assert prelint_source("film/materials.blood", bad_split).len() == 1
+
+    let ok_mapped = "let screen = Material3D {\n    emission: v3(1.5, 1.5, 1.5),\n    emissive_map: tex,\n}\n"
+    assert prelint_source("film/materials.blood", ok_mapped).len() == 0
+
+    let ok_nested = "let screen = Material3D {\n    emission: v3(1.5, 1.5, 1.5),\n    weather: Weathering {\n        wear: 0.1,\n    },\n    emissive_map: tex,\n}\n"
+    assert prelint_source("film/materials.blood", ok_nested).len() == 0
+
+    let ok_zero_v3 = "let matte = Material3D { emission: v3(0.0, 0.0, 0.0), roughness: 0.4 }\n"
+    assert prelint_source("film/materials.blood", ok_zero_v3).len() == 0
+
+    let ok_zero_call = "let matte = Material3D { emission: V3.zero(), roughness: 0.4 }\n"
+    assert prelint_source("film/materials.blood", ok_zero_call).len() == 0
+}
