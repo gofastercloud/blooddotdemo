@@ -1,0 +1,219 @@
+/// Isolated per-slot Wave 2 staging, confinement and serial atomic commit (SPEC.md §3.2, §4.1).
+///
+/// Prevents concurrent Wave 2 workers (`Capture`, `Geo`, `Materials`, `Audio`) from racing on
+/// shared `film/` snapshots and `confine` rollbacks. Before fan-out, the parent snapshots shared
+/// `film/` once and materialises an isolated `<project>/.cutaway/stage/<slot_id>/film` (plus a
+/// per-slot `cas/` directory) for each worker. Workers run and confine strictly inside their own
+/// staging directory. After the task group joins, `commit_wave2_live` commits only each slot's
+/// `owned_file` into shared `film/` serially and atomically, then removes the staging directory.
+namespace cutaway.pipeline
+
+/// Directory holding isolated per-slot Wave 2 staging trees, relative to the project root.
+pub const STAGE_DIR: str = ".cutaway/stage"
+
+/// Isolated per-slot directories assigned to one concurrent Wave 2 worker.
+pub struct Wave2Stage { pub root: str, pub film_dir: str, pub cas_dir: str }
+
+/// Returns the isolated staging paths for `slot_id`, rejecting traversal or control bytes.
+pub fn stage_paths_for(project_dir: str, slot_id: str) -> Result<Wave2Stage, str> {
+    if project_dir.len() == 0 || cutaway.harness.has_ctrl_byte(project_dir) {
+        return .Err("project_dir is invalid for Wave 2 staging")
+    }
+    if !cutaway.board.valid_slot_id(slot_id) || slot_id == "." || slot_id == ".." {
+        return .Err("invalid slot_id for Wave 2 staging: ${slot_id}")
+    }
+    let root = "${project_dir}/${STAGE_DIR}/${slot_id}"
+    .Ok(Wave2Stage { root: root.clone(), film_dir: "${root}/film", cas_dir: "${root}/cas" })
+}
+
+/// Materialises a clean isolated staging tree for one slot from a pre-captured `film/` snapshot.
+pub fn prepare_slot_stage(project_dir: str, slot_id: str, snap: cutaway.board.Snapshot) -> Result<Wave2Stage, str> needs { std.sys.Fs } {
+    let stage = stage_paths_for(project_dir, slot_id)?
+    ensure_stage_parent(project_dir)?
+    cutaway.board.reset_stage_dir(stage.root)?
+    cutaway.board.populate_stage(stage.film_dir, snap)?
+    cutaway.board.ensure_film_dir(stage.cas_dir)?
+    cutaway.harness.stage_skills_from(project_dir, stage.root)?
+    .Ok(stage)
+}
+
+/// Snapshots shared `film/` once and materialises an isolated staging tree per Wave 2 slot.
+/// Rolls back any already-created staging trees if preparing a later slot fails.
+pub fn prepare_wave2_stages(project_dir: str, slots: [SlotPlan]) -> Result<Vec<Wave2Stage>, str> needs { std.sys.Fs } {
+    let snap = cutaway.board.snapshot("${project_dir}/film", "${project_dir}/.cutaway/cas")?
+    let stages = Vec.with_capacity(slots.len())
+    for p in slots {
+        match prepare_slot_stage(project_dir, p.slot_id, snap) {
+            .Ok(stage) => stages.push(stage),
+            .Err(why) => {
+                cleanup_wave2_stages(stages)
+                return .Err(why)
+            }
+        }
+    }
+    .Ok(stages)
+}
+
+/// Best-effort removal of every isolated Wave 2 staging directory after commit or failure.
+pub fn cleanup_wave2_stages(stages: [Wave2Stage]) -> () needs { std.sys.Fs } {
+    for stage in stages {
+        let _ = cutaway.board.cleanup_stage_dir(stage.root)
+    }
+}
+
+/// Appends the slot's isolated staging directory instruction to a Wave 2 prompt.
+pub fn staged_prompt(base: str, stage: Wave2Stage, owned_file: str) -> Result<str, str> {
+    if owned_file.len() == 0 {
+        return .Ok(base.clone())
+    }
+    let out = base.clone()
+    out.push("\nStaging root: ${stage.root} (write ONLY ${stage.root}/${owned_file}; shared film/ is updated after Wave 2 joins).\n")
+    if out.len() > cutaway.harness.PROMPT_MAX_BYTES {
+        return .Err("staged prompt exceeds ${cutaway.harness.PROMPT_MAX_BYTES} bytes")
+    }
+    .Ok(out)
+}
+
+/// Validates `owned_file` and atomically commits only that file from `stage.film_dir` into `shared_film`.
+pub fn commit_staged_owned_file(stage: Wave2Stage, shared_film: str, owned_file: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if owned_file.len() == 0 {
+        return .Ok(false)
+    }
+    let .Some(rel) = cutaway.harness.owned_rel_in_film(owned_file) else {
+        return .Err("invalid owned_file for stage commit: ${owned_file}")
+    }
+    if rel.len() == 0 {
+        return .Ok(false)
+    }
+    cutaway.board.commit_owned_from_stage(stage.film_dir, shared_film, rel)
+}
+
+/// Validates a completed slot's receipt before committing staged output or recording `Ready`.
+pub fn validate_completed_receipt(p: SlotPlan, maybe_receipt: Option<cutaway.harness.Receipt>) -> Result<cutaway.harness.Receipt, str> {
+    let .Some(r) = maybe_receipt else { return .Err("completed slot ${p.slot_id} returned no receipt") }
+    let _ = cutaway.harness.format_receipt(r)?
+    .Ok(r.clone())
+}
+
+/// Builds per-slot Wave 2 worker inputs annotated with each slot's isolated staging root.
+pub fn prepare_wave2_inputs_staged(cfg: OrchestratorConfig, slots: [SlotPlan], stages: [Wave2Stage], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<Vec<Wave2Input>, PipelineOutcome> {
+    if stages.len() != slots.len() {
+        return .Err(fail_outcome(2, "Wave2", "Wave 2 stage count mismatch", mut state, on_progress))
+    }
+    let inputs = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let p = slots[i]
+        let attempt = current_bounces(state.bounces, p.slot_id).to_u64() + 1
+        let base = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) {
+            .Ok(text) => text,
+            .Err(why) => return .Err(fail_outcome(2, p.slot_id, why, mut state, on_progress)),
+        }
+        let prompt = match staged_prompt(base, stages[i], p.owned_file) {
+            .Ok(text) => text,
+            .Err(why) => return .Err(fail_outcome(2, p.slot_id, why, mut state, on_progress)),
+        }
+        record_event(mut state, 2, p.slot_id, cutaway.harness.role_name(p.role), .Running, attempt, "started", on_progress)
+        inputs.push(Wave2Input { cfg: clone_config(cfg), plan: clone_plan(p), prompt: prompt, attempt: attempt })
+    }
+    .Ok(inputs)
+}
+
+/// Validates and atomically commits a completed staged slot's `owned_file`, then applies its outcome.
+/// Bounced and failed outcomes never commit files from staging into shared `film/`.
+pub fn commit_completed_staged(cfg: OrchestratorConfig, p: SlotPlan, stage: Wave2Stage, res: SlotResult, attempt: u64, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Result<bool, PipelineOutcome> needs { std.sys.Fs } {
+    if res.outcome is .Completed {
+        if validate_completed_receipt(p, res.receipt) is .Err(why) {
+            return .Err(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress))
+        }
+        if commit_staged_owned_file(stage, "${cfg.project_dir}/film", p.owned_file) is .Err(why) {
+            return .Err(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress))
+        }
+    }
+    handle_slot_outcome(cfg, p, res, attempt, mut state, on_progress)
+}
+
+/// Serially validates and commits all joined Wave 2 worker results into shared `film/`.
+/// Retries bounced slots inside a fresh isolated staging directory so partial writes never leak.
+pub fn commit_wave2_live(cfg: OrchestratorConfig, slots: [SlotPlan], inputs: [Wave2Input], stages: [Wave2Stage], results: [(SlotResult, u64)], mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    if stages.len() != slots.len() || inputs.len() != slots.len() || results.len() != slots.len() {
+        return .Some(fail_outcome(2, "Wave2", "Wave 2 result count mismatch", mut state, on_progress))
+    }
+    for i in 0..slots.len() {
+        let p = slots[i]
+        let (res, ms) = results[i]
+        emit_slot_ms(cfg, p, ms)
+        emit_capture_receipt(cfg, p, res)
+        match commit_completed_staged(cfg, p, stages[i], res, inputs[i].attempt, mut state, on_progress) {
+            .Ok(retry) => if retry {
+                if run_live_slot_retries_staged(cfg, p, mut state, on_progress) is .Some(e) { return .Some(e) }
+            },
+            .Err(e) => return .Some(e),
+        }
+    }
+    .None
+}
+
+/// Retries one bounced Wave 2 slot sequentially inside a freshly snapshotted isolated stage.
+pub fn run_live_slot_retries_staged(cfg: OrchestratorConfig, p: SlotPlan, mut state: RunState, on_progress: (ProgressEvent) -> ()) -> Option<PipelineOutcome> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    let base = match cutaway.harness.build_prompt(p.role, p.slot_id, p.shot_id, state.receipts.clone()) {
+        .Ok(t) => t,
+        .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)),
+    }
+    loop {
+        let attempt = next_slot_attempt(p, mut state, on_progress)
+        let snap = match cutaway.board.snapshot("${cfg.project_dir}/film", "${cfg.project_dir}/.cutaway/cas") {
+            .Ok(s) => s,
+            .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)),
+        }
+        let stage = match prepare_slot_stage(cfg.project_dir, p.slot_id, snap) {
+            .Ok(s) => s,
+            .Err(why) => return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)),
+        }
+        let prompt = match staged_prompt(base, stage, p.owned_file) {
+            .Ok(t) => t,
+            .Err(why) => { let _ = cutaway.board.cleanup_stage_dir(stage.root); return .Some(fail_outcome(p.wave, p.slot_id, why, mut state, on_progress)) },
+        }
+        let s_start = std.sys.Clock.now()
+        let res = run_harness_slot_in(cfg, p, prompt, stage.film_dir, stage.cas_dir, stage.root)
+        emit_slot_ms(cfg, p, ms_since(s_start))
+        emit_capture_receipt(cfg, p, res)
+        let outcome = commit_completed_staged(cfg, p, stage, res, attempt, mut state, on_progress)
+        let _ = cutaway.board.cleanup_stage_dir(stage.root)
+        match outcome {
+            .Ok(retry) => if !retry { return .None },
+            .Err(e) => return .Some(e),
+        }
+    }
+}
+
+/// Ensures `.cutaway` and `.cutaway/stage` exist as real directories (never symlinks).
+priv fn ensure_stage_parent(project_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_real_dir_or_create("${project_dir}/.cutaway", ".cutaway directory")?
+    ensure_real_dir_or_create("${project_dir}/${STAGE_DIR}", "Wave 2 staging directory")
+}
+
+/// Creates `path` if missing and verifies it is a real directory (not a symlink or file).
+priv fn ensure_real_dir_or_create(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .None,
+        _ => return .Err("cannot inspect ${label}: ${path}"),
+    }
+    if st is .Some(existing) {
+        if existing.kind != std.sys.FileKind.Dir {
+            return .Err("unsafe ${label}: ${path}")
+        }
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        let created = std.sys.Fs.lstat(path)?
+        if created.kind != std.sys.FileKind.Dir {
+            return .Err("unsafe ${label}: ${path}")
+        }
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create ${label}: ${path}"),
+    }
+}

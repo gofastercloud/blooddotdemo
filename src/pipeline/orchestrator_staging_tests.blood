@@ -1,0 +1,303 @@
+/// Deterministic regression tests for isolated per-slot Wave 2 staging, CAS confinement and
+/// serial atomic commit (SPEC.md §3.2, §4.1).
+///
+/// Uses `std.sys.MemFs` and `std.tasks.Tasks.Deterministic`: zero wall-clock sleeps, zero timing
+/// assertions, zero live agents and zero `pub` items.
+namespace cutaway.pipeline
+
+/// Valid 64-character SHA-256 digest used for synthetic Wave 2 receipts in staging tests.
+priv const STAGE_TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// Builds a single-shot list as an owned `Vec` for orchestrator configs.
+priv fn stage_test_shots() -> Vec<ShotFrameSpec> {
+    let shots = Vec.new()
+    shots.push(ShotFrameSpec { shot_id: "S01", mid_frame: 30, hero_frame: 90, is_3d: true })
+    shots
+}
+
+/// Builds a canonical Wave 2 slot plan list (`Capture`, `Geo`, `Materials`, `Audio`).
+priv fn stage_test_wave2_slots() -> Vec<SlotPlan> {
+    let shots = stage_test_shots()
+    let plan = match build_wave_plan(shots) { .Ok(p) => p, .Err(_) => Vec.new() }
+    plans_for_wave(plan, 2)
+}
+
+/// Builds a valid completed `SlotResult` for `p`.
+priv fn stage_ok_result(p: SlotPlan) -> SlotResult {
+    let receipt = cutaway.harness.Receipt {
+        shot_id: p.shot_id.clone(),
+        domain: cutaway.harness.domain_of(p.role),
+        artifact_sha256: STAGE_TEST_SHA.clone(),
+        metrics_json: "{\"ok\":true}",
+        verdict: "Ready",
+    }
+    SlotResult { slot_id: p.slot_id.clone(), outcome: .Completed, receipt: .Some(receipt), critic_json: "" }
+}
+
+/// Seeds a shared `film/` tree with `spec.blood` and baseline Wave 2 module files.
+priv fn seed_shared_film(project: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${project}/film")?
+    std.sys.write_text("${project}/film/spec.blood", "v0:spec")?
+    std.sys.write_text("${project}/film/captures.blood", "v0:Capture")?
+    std.sys.write_text("${project}/film/geo.blood", "v0:Geo")?
+    std.sys.write_text("${project}/film/materials.blood", "v0:Materials")?
+    std.sys.write_text("${project}/film/audio.blood", "v0:Audio")?
+}
+
+/// True when nothing (not even a symlink) exists at `path`.
+priv fn stage_path_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => true,
+        err => fail err,
+    }
+}
+
+/// Extracts the owned filename relative to `film/` for test assertions.
+priv fn stage_owned_rel(owned_file: str) -> str {
+    cutaway.harness.owned_rel_in_film(owned_file) ?? ""
+}
+
+/// Runs one simulated worker inside its isolated stage and returns whether `guard_end` accepted it.
+priv fn run_guarded_stage_worker(slot_id: str, owned_file: str, stage: Wave2Stage, body: str, tamper_spec: bool, plant_extra: bool) -> bool needs { std.sys.Fs } {
+    let driver = match cutaway.harness.open_driver(.Agy, slot_id.clone(), owned_file.clone(), stage.film_dir.clone(), stage.cas_dir.clone()) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let snap = match cutaway.harness.guard_begin(cutaway.harness.AgentDriver { kind: .Agy, slot_id: slot_id.clone(), owned_file: owned_file.clone(), film_dir: stage.film_dir.clone(), cas_dir: stage.cas_dir.clone() }) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let rel = stage_owned_rel(owned_file)
+    if rel.len() > 0 {
+        std.sys.write_text("${stage.film_dir}/${rel}", body) catch { _ => return false }
+    }
+    if tamper_spec {
+        std.sys.write_text("${stage.film_dir}/spec.blood", "tampered:${slot_id}") catch { _ => return false }
+    }
+    if plant_extra {
+        std.sys.write_text("${stage.film_dir}/rogue.blood", "evil:${slot_id}") catch { _ => return false }
+    }
+    cutaway.harness.guard_end(move driver, snap) is .Accepted
+}
+
+test "stage_paths_for validates safe slot ids and rejects traversal" {
+    assert stage_paths_for("/proj", "Geo") is .Ok(Wave2Stage { root: "/proj/.cutaway/stage/Geo", film_dir: "/proj/.cutaway/stage/Geo/film", cas_dir: "/proj/.cutaway/stage/Geo/cas" })
+    assert stage_paths_for("", "Geo") is .Err(_)
+    assert stage_paths_for("/bad\nproj", "Geo") is .Err(_)
+    assert stage_paths_for("/proj", "..") is .Err(_)
+    assert stage_paths_for("/proj", ".") is .Err(_)
+    assert stage_paths_for("/proj", "../escape") is .Err(_)
+    assert stage_paths_for("/proj", "") is .Err(_)
+}
+
+test "concurrent Wave 2 fan-out isolates per-slot staging and commits owned files serially" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let project = "/wave2-concurrent"
+        seed_shared_film(project)?
+        std.sys.Fs.make_dir_all("${project}/.agents/skills/demo")?
+        std.sys.write_text("${project}/.agents/skills/demo/SKILL.md", "skill")?
+
+        let slots = stage_test_wave2_slots()
+        assert slots.len() == 4
+        let stages = match prepare_wave2_stages(project, slots) {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert stages.len() == 4
+        // Skills are staged alongside each isolated film/ tree.
+        assert std.sys.Fs.read_text("${stages[0].root}/.agents/skills/demo/SKILL.md")? == "skill"
+        assert std.sys.Fs.read_link("${stages[0].root}/.claude/skills")? == "../.agents/skills"
+
+        // All four Wave 2 workers execute concurrently inside their own isolated staging dirs.
+        let accepted = std.tasks.for_n_bounded(slots.len(), MAX_CONCURRENCY) { i =>
+            let p = slots[i]
+            let st = stages[i]
+            run_guarded_stage_worker(p.slot_id, p.owned_file, st, "v1:${p.slot_id}", false, false)
+        }
+        for i in 0..accepted.len() {
+            assert accepted[i]
+        }
+
+        // Shared film/ must remain completely untouched until serial commit runs.
+        assert std.sys.Fs.read_text("${project}/film/spec.blood")? == "v0:spec"
+        assert std.sys.Fs.read_text("${project}/film/captures.blood")? == "v0:Capture"
+        assert std.sys.Fs.read_text("${project}/film/geo.blood")? == "v0:Geo"
+        assert std.sys.Fs.read_text("${project}/film/materials.blood")? == "v0:Materials"
+        assert std.sys.Fs.read_text("${project}/film/audio.blood")? == "v0:Audio"
+
+        // Commit each slot serially through commit_completed_staged.
+        let cfg = default_orchestrator_config(project, "demo_stage", .Agy, "/usr/local/bin/cutaway", stage_test_shots())
+        let state = new_state(slots, { _ => () })
+        for i in 0..slots.len() {
+            let committed = commit_completed_staged(cfg, slots[i], stages[i], stage_ok_result(slots[i]), 1, mut state, { _ => () })
+            assert committed is .Ok(false)
+        }
+        assert std.sys.Fs.read_text("${project}/film/spec.blood")? == "v0:spec"
+        assert std.sys.Fs.read_text("${project}/film/captures.blood")? == "v1:Capture"
+        assert std.sys.Fs.read_text("${project}/film/geo.blood")? == "v1:Geo"
+        assert std.sys.Fs.read_text("${project}/film/materials.blood")? == "v1:Materials"
+        assert std.sys.Fs.read_text("${project}/film/audio.blood")? == "v1:Audio"
+
+        cleanup_wave2_stages(stages)
+        for st in stages {
+            assert stage_path_absent(st.root)?
+        }
+    }
+}
+
+test "out-of-scope edit bounces only offending Wave 2 slot and never leaks to shared film" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let project = "/wave2-bounce"
+        seed_shared_film(project)?
+        let slots = stage_test_wave2_slots()
+        let stages = match prepare_wave2_stages(project, slots) {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        // Index 1 (Geo) tampers with spec.blood and plants rogue.blood; sibling slots stay clean.
+        let accepted = std.tasks.for_n_bounded(slots.len(), MAX_CONCURRENCY) { i =>
+            let p = slots[i]
+            let bad = i == 1
+            run_guarded_stage_worker(p.slot_id, p.owned_file, stages[i], "v1:${p.slot_id}", bad, bad)
+        }
+        assert accepted[0]
+        assert !accepted[1]
+        assert accepted[2]
+        assert accepted[3]
+
+        // Offending stage had its tampered spec.blood restored and rogue.blood removed.
+        assert std.sys.Fs.read_text("${stages[1].film_dir}/spec.blood")? == "v0:spec"
+        assert stage_path_absent("${stages[1].film_dir}/rogue.blood")?
+
+        let cfg = default_orchestrator_config(project, "demo_bounce_stage", .Agy, "/usr/local/bin/cutaway", stage_test_shots())
+        let state = new_state(slots, { _ => () })
+        for i in 0..slots.len() {
+            let res = if accepted[i] {
+                stage_ok_result(slots[i])
+            } else {
+                SlotResult { slot_id: slots[i].slot_id.clone(), outcome: .Bounced { reason: "out-of-scope mutation" }, receipt: .None, critic_json: "" }
+            }
+            let out = commit_completed_staged(cfg, slots[i], stages[i], res, 1, mut state, { _ => () })
+            if accepted[i] { assert out is .Ok(false) } else { assert out is .Ok(true) }
+        }
+        // Clean siblings committed; bounced Geo and shared spec.blood stayed untouched.
+        assert std.sys.Fs.read_text("${project}/film/spec.blood")? == "v0:spec"
+        assert std.sys.Fs.read_text("${project}/film/captures.blood")? == "v1:Capture"
+        assert std.sys.Fs.read_text("${project}/film/geo.blood")? == "v0:Geo"
+        assert std.sys.Fs.read_text("${project}/film/materials.blood")? == "v1:Materials"
+        assert std.sys.Fs.read_text("${project}/film/audio.blood")? == "v1:Audio"
+        assert stage_path_absent("${project}/film/rogue.blood")?
+
+        // Retry re-snapshots shared film/ (preserving Capture/Materials/Audio) in a fresh stage.
+        let retry_snap = match cutaway.board.snapshot("${project}/film", "${project}/.cutaway/cas") {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let retry_stage = match prepare_slot_stage(project, "Geo", retry_snap) {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert std.sys.Fs.read_text("${retry_stage.film_dir}/captures.blood")? == "v1:Capture"
+        assert run_guarded_stage_worker("Geo", "film/geo.blood", retry_stage, "v2:Geo", false, false)
+        assert commit_completed_staged(cfg, slots[1], retry_stage, stage_ok_result(slots[1]), 2, mut state, { _ => () }) is .Ok(false)
+        assert std.sys.Fs.read_text("${project}/film/geo.blood")? == "v2:Geo"
+        cleanup_wave2_stages(stages)
+    }
+}
+
+test "commit_staged_owned_file ignores extra staged files and refuses unsafe entries" {
+    provide { std.sys.MemFs } {
+        let project = "/wave2-defend"
+        seed_shared_film(project)?
+        let slots = stage_test_wave2_slots()
+        let stages = match prepare_wave2_stages(project, slots) {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let geo_stage = stages[1]
+        // Even if unowned files exist inside stage, only owned_file is committed.
+        std.sys.write_text("${geo_stage.film_dir}/geo.blood", "v1:Geo")?
+        std.sys.write_text("${geo_stage.film_dir}/spec.blood", "hijack")?
+        std.sys.write_text("${geo_stage.film_dir}/extra.blood", "evil")?
+        assert commit_staged_owned_file(geo_stage, "${project}/film", "film/geo.blood") is .Ok(true)
+        assert std.sys.Fs.read_text("${project}/film/geo.blood")? == "v1:Geo"
+        assert std.sys.Fs.read_text("${project}/film/spec.blood")? == "v0:spec"
+        assert stage_path_absent("${project}/film/extra.blood")?
+
+        // Symlinked staged owned file fails closed.
+        let sym_stage = stages[2]
+        std.sys.Fs.remove_tree("${sym_stage.film_dir}/materials.blood")?
+        std.sys.write_text("/outside_secret.blood", "secret")?
+        std.sys.Fs.symlink("/outside_secret.blood", "${sym_stage.film_dir}/materials.blood")?
+        assert commit_staged_owned_file(sym_stage, "${project}/film", "film/materials.blood") is .Err(_)
+        assert std.sys.Fs.read_text("${project}/film/materials.blood")? == "v0:Materials"
+
+        // Traversal and unsafe extensions fail closed.
+        assert commit_staged_owned_file(geo_stage, "${project}/film", "film/../evil.blood") is .Err(_)
+        assert commit_staged_owned_file(geo_stage, "${project}/film", "film/run.sh") is .Err(_)
+        assert commit_staged_owned_file(geo_stage, "${project}/film", "") is .Ok(false)
+
+        // Missing owned file in stage returns .Ok(false) without touching shared film/.
+        std.sys.Fs.remove_tree("${stages[3].film_dir}/audio.blood")?
+        assert commit_staged_owned_file(stages[3], "${project}/film", "film/audio.blood") is .Ok(false)
+        assert std.sys.Fs.read_text("${project}/film/audio.blood")? == "v0:Audio"
+
+        // Symlinked destination in shared film/ fails closed.
+        std.sys.Fs.remove_tree("${project}/film/geo.blood")?
+        std.sys.Fs.symlink("/outside_secret.blood", "${project}/film/geo.blood")?
+        assert commit_staged_owned_file(geo_stage, "${project}/film", "film/geo.blood") is .Err(_)
+        cleanup_wave2_stages(stages)
+    }
+}
+
+test "prepare_wave2_stages refuses symlinked staging parent and staged_prompt enforces cap" {
+    provide { std.sys.MemFs } {
+        let project = "/wave2-symparent"
+        seed_shared_film(project)?
+        std.sys.Fs.make_dir_all("/evil-stage")?
+        std.sys.Fs.make_dir_all("${project}/.cutaway")?
+        std.sys.Fs.symlink("/evil-stage", "${project}/.cutaway/stage")?
+        assert prepare_wave2_stages(project, stage_test_wave2_slots()) is .Err(_)
+
+        let st = match stage_paths_for("/proj", "Geo") {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        let annotated = match staged_prompt("hello", st, "film/geo.blood") {
+            .Ok(s) => s,
+            .Err(why) => {
+                std.test.fail_msg(why)
+                return
+            }
+        }
+        assert annotated.contains("/proj/.cutaway/stage/Geo")
+        assert annotated.contains("/proj/.cutaway/stage/Geo/film/geo.blood")
+        assert staged_prompt("readonly", st, "") is .Ok("readonly")
+
+        let huge = std.bytes.Bytes.with_capacity(cutaway.harness.PROMPT_MAX_BYTES)
+        for _ in 0..cutaway.harness.PROMPT_MAX_BYTES { huge.push_byte('a') }
+        let huge_str = huge.to_str()?
+        assert staged_prompt(huge_str, st, "film/geo.blood") is .Err(_)
+    }
+}

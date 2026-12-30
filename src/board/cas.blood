@@ -168,6 +168,94 @@ pub fn is_clean(report: ConfineReport) -> bool {
     report.violations.len() == 0 && report.failures.len() == 0
 }
 
+/// Ensures `stage_dir` is a clean, empty real directory (refusing symlinks and non-directories).
+pub fn reset_stage_dir(stage_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    remove_stage_if_present(stage_dir, "clear")?
+    ensure_film_dir(stage_dir)
+}
+
+/// Removes an isolated staging directory tree if it exists as a real directory (fails closed on symlinks).
+pub fn cleanup_stage_dir(stage_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    remove_stage_if_present(stage_dir, "remove")
+}
+
+/// Materialises `snap` into a fresh isolated `stage_film` directory without reading shared `film/`.
+pub fn populate_stage(stage_film: str, snap: Snapshot) -> Result<(), str> needs { std.sys.Fs } {
+    reset_stage_dir(stage_film)?
+    for e in snap.entries {
+        if !valid_rel_path(e.rel) || !is_safe_ext(ext_of(e.rel)) { return .Err("unsafe snapshot entry for stage: ${e.rel}") }
+        let data = read_blob(e.cas_path, e.sha256)?
+        if data.len() > FILM_MAX_FILE_BYTES { return .Err("snapshot entry exceeds film size limit: ${e.rel}") }
+        check_rel_dirs(stage_film, dir_part(e.rel), true)?
+        try { std.sys.Fs.write_atomic(join_rel(stage_film, e.rel), data)? } catch { _ => return .Err("cannot stage file: ${e.rel}") }
+    }
+    .Ok(())
+}
+
+/// Atomically commits only `owned_rel` (relative to `film/`) from `stage_film` into `shared_film`.
+/// Fails closed on traversal paths, unsafe extensions, symlinks or non-regular files.
+pub fn commit_owned_from_stage(stage_film: str, shared_film: str, owned_rel: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !valid_rel_path(owned_rel) || !is_safe_ext(ext_of(owned_rel)) { return .Err("unsafe owned file path for stage commit: ${owned_rel}") }
+    require_real_dir(stage_film, "stage directory")?
+    ensure_film_dir(shared_film)?
+    let parent_rel = dir_part(owned_rel)
+    if parent_rel.len() > 0 { check_rel_dirs(stage_film, parent_rel, false)? }
+    let src_path = join_rel(stage_film, owned_rel)
+    let .Some(existing) = stat_optional(src_path, "staged owned file: ${owned_rel}")? else { return .Ok(false) }
+    if existing.kind != std.sys.FileKind.File { return .Err("refusing non-regular staged owned file: ${owned_rel}") }
+    let data = read_file_bounded(src_path, FILM_MAX_FILE_BYTES)?
+    check_rel_dirs(shared_film, parent_rel, true)?
+    let dst_path = join_rel(shared_film, owned_rel)
+    if stat_optional(dst_path, "destination in film/: ${owned_rel}")? is .Some(d) && d.kind != std.sys.FileKind.File {
+        return .Err("refusing to overwrite non-regular entry in film/: ${owned_rel}")
+    }
+    try { std.sys.Fs.write_atomic(dst_path, data)? } catch { _ => return .Err("cannot commit staged file into film/: ${owned_rel}") }
+    .Ok(true)
+}
+
+/// Removes `stage_dir` only when it exists as a real directory (never following symlinks).
+priv fn remove_stage_if_present(stage_dir: str, verb: str) -> Result<(), str> needs { std.sys.Fs } {
+    if stage_dir.len() == 0 { return .Err("unsafe stage directory: empty path") }
+    if stat_optional(stage_dir, "unsafe stage directory: ${stage_dir}")? is .Some(existing) {
+        if existing.kind != std.sys.FileKind.Dir { return .Err("unsafe stage directory: ${stage_dir}") }
+        try { std.sys.Fs.remove_tree(stage_dir)? } catch { _ => return .Err("cannot ${verb} stage directory: ${stage_dir}") }
+    }
+    .Ok(())
+}
+
+/// Returns `lstat` metadata for `path`, or `.Ok(.None)` when absent.
+priv fn stat_optional(path: str, label: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try { .Ok(.Some(std.sys.Fs.lstat(path)?)) } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => .Ok(.None),
+        _ => .Err("cannot inspect ${label}"),
+    }
+}
+
+/// Verifies `path` exists as a real directory (never a symlink).
+priv fn require_real_dir(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return .Err("cannot inspect ${label}: ${path}") }
+    if st.kind != std.sys.FileKind.Dir { return .Err("unsafe ${label}: ${path}") }
+    .Ok(())
+}
+
+/// Walks every directory component in `rel_dir` under `root`, refusing symlinks and non-directories.
+priv fn check_rel_dirs(root: str, rel_dir: str, create: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if rel_dir.len() == 0 { return .Ok(()) }
+    let cur = root.clone()
+    for seg in rel_dir.split("/") {
+        cur = "${cur}/${seg}"
+        match stat_optional(cur, "directory in film/: ${cur}")? {
+            .None => {
+                if !create { return .Err("missing staged directory: ${cur}") }
+                try { std.sys.Fs.make_dir_all(cur)? } catch { _ => return .Err("cannot create directory: ${cur}") }
+                require_real_dir(cur, "directory in film/")?
+            }
+            .Some(existing) => if existing.kind != std.sys.FileKind.Dir { return .Err("unsafe non-directory in film/: ${cur}") }
+        }
+    }
+    .Ok(())
+}
+
 /// Extensions a worker may leave under `film/`. Anything else counts as unsafe.
 priv fn is_safe_ext(ext: str) -> bool {
     ext == "blood" || ext == "json" || ext == "toml" || ext == "md"
