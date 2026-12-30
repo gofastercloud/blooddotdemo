@@ -1,7 +1,7 @@
 Package {
     name: "bordersquirrel_cutaway"
     version: "0.1.0"
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     entry: "cutaway.main"
     // bandage-ignore-next-line new-access -- .Scheduler is the task-pool capability 1P pkg/http needs for the Fal queue client (SPEC §7.2); blood check requires it in the package ceiling to grant it to the http Dep.
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
